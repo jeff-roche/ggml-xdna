@@ -1,0 +1,35 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# CMake / llama.cpp local build
+/build/
+
+# Compiled NPU / AIE2P binaries (distribute via Releases or ~/.cache/ggml-xdna/kernels/)
+*.xclbin
+*.pdi
+*insts.bin
+kernels/aie2p/**/*.elf
+kernels/aie2p/**/*.o
+kernels/aie2p/**/*.mlir.out
+kernels/aie2p/build/
+kernels/aie2p/__pycache__/
+
+# Model weights & pre-repacked weight caches
+*.gguf
+*.q4x
+*.safetensors
+*.bin
+!crates/**/test_data/*.bin
+
+# Python / local tooling
+.venv*
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+*.swp
