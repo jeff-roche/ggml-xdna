@@ -1,0 +1,47 @@
+# syntax=docker/dockerfile:1
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_NO_CACHE_DIR=1 \
+    VENV_PATH=/opt/iron-venv
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    clang \
+    cmake \
+    curl \
+    git \
+    jq \
+    lld \
+    ninja-build \
+    python3 \
+    python3-dev \
+    python3-pip \
+    python3-venv \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m venv ${VENV_PATH}
+ENV PATH="${VENV_PATH}/bin:${PATH}"
+
+# Pin versions at build time if desired: --build-arg MLIR_AIE_TAG=v1.2.0
+ARG MLIR_AIE_TAG=""
+
+RUN pip install --upgrade pip wheel setuptools numpy && \
+    if [ -z "${MLIR_AIE_TAG}" ]; then \
+      MLIR_AIE_TAG=$(curl -fsSL https://api.github.com/repos/Xilinx/mlir-aie/releases/latest | jq -r '.tag_name'); \
+    fi && \
+    MLIR_AIE_VER="${MLIR_AIE_TAG#v}" && \
+    pip install "mlir_aie==${MLIR_AIE_VER}" \
+      -f "https://github.com/Xilinx/mlir-aie/releases/expanded_assets/${MLIR_AIE_TAG}" && \
+    pip install llvm-aie \
+      -f "https://github.com/Xilinx/llvm-aie/releases/expanded_assets/nightly"
+
+# Ensure Peano (llvm-aie) and mlir-aie binaries are on PATH
+RUN MLIR_AIE_DIR=$(python3 -c 'import mlir_aie, pathlib; print(pathlib.Path(mlir_aie.__file__).parent)') && \
+    PEANO_DIR=$(python3 -c 'import llvm_aie, pathlib; print(pathlib.Path(llvm_aie.__file__).parent)') && \
+    ln -sf "${MLIR_AIE_DIR}/bin/"* /usr/local/bin/ 2>/dev/null || true && \
+    ln -sf "${PEANO_DIR}/bin/"* /usr/local/bin/ 2>/dev/null || true
+
+WORKDIR /workspace
+ENTRYPOINT ["/bin/bash", "-c"]
