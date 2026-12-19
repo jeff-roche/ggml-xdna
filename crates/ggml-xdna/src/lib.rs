@@ -11,6 +11,7 @@
 )]
 
 mod compute;
+mod fusion;
 mod vk_interop;
 
 mod sys {
@@ -22,7 +23,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use q4_xdna2_abi::{tile_count, Q4Xdna2Tile};
-use xdna_driver::{BoWindowManager, XdnaDevice, DEFAULT_MAX_BO_BYTES};
+use xdna_driver::{BoWindowManager, DynamicDmaPatcher, GemmDispatchParams, XdnaDevice, DEFAULT_MAX_BO_BYTES};
 
 use crate::compute::{mul_mat_q4_xdna2_i8, quantize_activations_i8, watchdog_verify_finite};
 use crate::vk_interop::{export_buffer_dmabuf, export_tensor_dmabuf, tensor_is_q4_xdna2, DmabufMmapCache};
@@ -69,6 +70,7 @@ fn global_state() -> &'static XdnaGlobalState {
 
 struct XdnaBackendCtx {
     bo_window: Mutex<BoWindowManager<Arc<XdnaDevice>>>,
+    dma_patcher: Mutex<DynamicDmaPatcher>,
     mmap_cache: DmabufMmapCache,
 }
 
@@ -234,11 +236,26 @@ unsafe fn compute_mul_mat_node(ctx: &XdnaBackendCtx, dst: *mut sys::ggml_tensor)
         return false;
     };
 
-    // Acquire weight BO handle through the 18 GiB LRU BoWindowManager on /dev/accel/accel0.
+    // Acquire weight BO handle through the 18 GiB LRU BoWindowManager and patch DMA BDs with 0 .xclbin reloads.
     if let Ok(mut bo_mgr) = ctx.bo_window.lock() {
-        if let Err(e) = bo_mgr.acquire(w_key, exp_w.dmabuf_fd, slab_w.byte_size) {
-            eprintln!("[ggml-xdna] WARN: BoWindowManager acquire failed: {e}");
-            return false;
+        match bo_mgr.acquire(w_key, exp_w.dmabuf_fd, slab_w.byte_size) {
+            Ok(mapped_bo) => {
+                if let Ok(mut patcher) = ctx.dma_patcher.lock() {
+                    let _insts = patcher.patch_gemm(GemmDispatchParams {
+                        m: m as u32,
+                        k: k as u32,
+                        n: n as u32,
+                        a_xdna_addr: exp_a.byte_offset,
+                        w_xdna_addr: mapped_bo.xdna_addr.wrapping_add(exp_w.byte_offset),
+                        c_xdna_addr: exp_d.byte_offset,
+                        num_cols: 8,
+                    });
+                }
+            }
+            Err(e) => {
+                eprintln!("[ggml-xdna] WARN: BoWindowManager acquire failed: {e}");
+                return false;
+            }
         }
     }
 
@@ -347,6 +364,7 @@ unsafe extern "C" fn xdna_dev_init_backend(
     };
     let ctx = Box::new(XdnaBackendCtx {
         bo_window: Mutex::new(BoWindowManager::from_env(xdna_dev)),
+        dma_patcher: Mutex::new(DynamicDmaPatcher::new()),
         mmap_cache: DmabufMmapCache::new(),
     });
     let iface = sys::ggml_backend_i {

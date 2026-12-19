@@ -1,3 +1,5 @@
+mod telemetry;
+
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
@@ -603,6 +605,22 @@ fn bench_prime_roundtrip(
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--telemetry") {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let model = args
+            .get(2)
+            .cloned()
+            .unwrap_or_else(|| format!("{home}/.cache/ggml-xdna/models/gemma-4-E2B-it-Q4_K_M.gguf"));
+        telemetry::run_telemetry_sweep(
+            "./build/llama.cpp/bin/llama-bench",
+            "./build/llama.cpp/bin/libggml-xdna.so",
+            &model,
+        )
+        .expect("telemetry sweep failed");
+        return;
+    }
+
     let xdna = Arc::new(XdnaDevice::open_default().expect("failed to open /dev/accel/accel0"));
 
     println!("=== XDNA 2 Device Discovery ===");

@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 libc.workspace = true
+q4-xdna2-abi = { path = "../q4-xdna2-abi" }
 thiserror.workspace = true

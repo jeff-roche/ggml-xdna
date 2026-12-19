@@ -713,6 +713,7 @@ name = "xdna-driver"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "q4-xdna2-abi",
  "thiserror",
 ]
 

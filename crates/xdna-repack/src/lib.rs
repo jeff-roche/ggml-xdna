@@ -1,5 +1,7 @@
 //! Streaming, parallelized GGUF (`Q4_0` / `Q4_K`) -> `Q4_XDNA2` weight repacker
-//! with zero RAM duplication (`madvise(..., MADV_DONTNEED)`).
+//! with zero RAM duplication (`madvise(..., MADV_DONTNEED)`) and optional `.q4x` disk cache.
+
+pub mod cache;
 
 use half::f16;
 use q4_xdna2_abi::{
@@ -482,12 +484,32 @@ pub unsafe extern "C" fn xdna_repack_q4_0_to_xdna2(
     k: usize,
     release_src_pages: bool,
 ) -> bool {
-    if src.is_null() || dst.is_null() || dst_tiles < tile_count(n, k) {
+    let need = tile_count(n, k);
+    if src.is_null() || dst.is_null() || dst_tiles < need {
         return false;
     }
     let src_slice = core::slice::from_raw_parts(src, src_len);
-    let dst_slice = core::slice::from_raw_parts_mut(dst, dst_tiles);
-    let ok = repack_q4_0_to_xdna2(src_slice, dst_slice, n, k).is_ok();
+    let dst_slice = core::slice::from_raw_parts_mut(dst, need);
+
+    let ok = if cache::cache_enabled() {
+        let fp = cache::tensor_fingerprint(0, n, k, src_slice);
+        if let Some(dir) = cache::default_cache_dir() {
+            if cache::try_load_cached(&dir, 0, n, k, fp, dst_slice) {
+                true
+            } else {
+                let res = repack_q4_0_to_xdna2(src_slice, dst_slice, n, k).is_ok();
+                if res {
+                    let _ = cache::save_cached(&dir, 0, n, k, fp, dst_slice);
+                }
+                res
+            }
+        } else {
+            repack_q4_0_to_xdna2(src_slice, dst_slice, n, k).is_ok()
+        }
+    } else {
+        repack_q4_0_to_xdna2(src_slice, dst_slice, n, k).is_ok()
+    };
+
     if ok && release_src_pages {
         madvise_dontneed(src, src_len);
     }
@@ -509,12 +531,32 @@ pub unsafe extern "C" fn xdna_repack_q4_k_to_xdna2(
     k: usize,
     release_src_pages: bool,
 ) -> bool {
-    if src.is_null() || dst.is_null() || dst_tiles < tile_count(n, k) {
+    let need = tile_count(n, k);
+    if src.is_null() || dst.is_null() || dst_tiles < need {
         return false;
     }
     let src_slice = core::slice::from_raw_parts(src, src_len);
-    let dst_slice = core::slice::from_raw_parts_mut(dst, dst_tiles);
-    let ok = repack_q4_k_to_xdna2(src_slice, dst_slice, n, k).is_ok();
+    let dst_slice = core::slice::from_raw_parts_mut(dst, need);
+
+    let ok = if cache::cache_enabled() {
+        let fp = cache::tensor_fingerprint(1, n, k, src_slice);
+        if let Some(dir) = cache::default_cache_dir() {
+            if cache::try_load_cached(&dir, 1, n, k, fp, dst_slice) {
+                true
+            } else {
+                let res = repack_q4_k_to_xdna2(src_slice, dst_slice, n, k).is_ok();
+                if res {
+                    let _ = cache::save_cached(&dir, 1, n, k, fp, dst_slice);
+                }
+                res
+            }
+        } else {
+            repack_q4_k_to_xdna2(src_slice, dst_slice, n, k).is_ok()
+        }
+    } else {
+        repack_q4_k_to_xdna2(src_slice, dst_slice, n, k).is_ok()
+    };
+
     if ok && release_src_pages {
         madvise_dontneed(src, src_len);
     }
