@@ -19,12 +19,23 @@ build-rust:
 test-rust:
     cargo test --workspace
 
-# Configure and build patched llama.cpp with dynamic backends + Vulkan
+# Configure and build patched llama.cpp with dynamic backends + Vulkan (Zen 4+ CPU)
 build-llama:
     cmake -S third_party/llama.cpp -B {{llama_build_dir}} -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DBUILD_SHARED_LIBS=ON \
         -DGGML_BACKEND_DL=ON \
+        -DGGML_NATIVE=OFF \
+        -DGGML_SSE42=ON \
+        -DGGML_AVX=ON \
+        -DGGML_F16C=ON \
+        -DGGML_FMA=ON \
+        -DGGML_AVX2=ON \
+        -DGGML_BMI2=ON \
+        -DGGML_AVX512=ON \
+        -DGGML_AVX512_VBMI=ON \
+        -DGGML_AVX512_VNNI=ON \
+        -DGGML_AVX512_BF16=ON \
         -DGGML_VULKAN=ON
     cmake --build {{llama_build_dir}} --target llama-cli llama-bench test-backend-ops -j
 
