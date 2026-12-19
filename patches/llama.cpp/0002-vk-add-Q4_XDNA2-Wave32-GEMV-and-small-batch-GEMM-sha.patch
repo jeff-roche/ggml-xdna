@@ -1,7 +1,7 @@
 From c8a3cf41a1149b16ed116d2b394991e621199f95 Mon Sep 17 00:00:00 2001
 From: Jeff Roche <jwroche44@gmail.com>
 Date: Fri, 18 Dec 2026 22:04:12 -0500
-Subject: [PATCH 2/2] vk: add Q4_XDNA2 Wave32 GEMV and small-batch GEMM shaders
+Subject: [PATCH 2/3] vk: add Q4_XDNA2 Wave32 GEMV and small-batch GEMM shaders
 
 ---
  ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 109 +++++++++++-
