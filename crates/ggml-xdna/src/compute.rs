@@ -1,0 +1,242 @@
+//! Dynamic INT8 activation quantization, Q4_XDNA2 tiled affine GEMM execution,
+//! and NaN/Inf watchdog (Non-Negotiable Architectural Invariant #4).
+
+use half::f16;
+use q4_xdna2_abi::{tiles_k, tiles_n, Q4Xdna2Tile, Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_N};
+use rayon::prelude::*;
+
+pub const TILE_M: usize = 64;
+
+/// Dynamically quantized INT8 activations for `M` tokens (padded to multiple of `TILE_M = 64`).
+pub struct QuantizedActivations {
+    pub m_orig: usize,
+    pub m_padded: usize,
+    pub k_padded: usize,
+    pub a_i8: Vec<i8>,         // [m_padded, k_padded]
+    pub a_scales: Vec<f32>,    // [m_padded]
+    pub a_group_sum: Vec<i32>, // [m_padded, k_padded / 32]
+}
+
+/// Quantizes `src1` (`[m, k]` row-major FP32 with row stride `stride_b` floats)
+/// to per-token symmetric `INT8` + per-32-element row sums, padding `m` to `TILE_M = 64`.
+pub fn quantize_activations_i8(
+    src1: &[f32],
+    m: usize,
+    k: usize,
+    stride_b: usize,
+) -> QuantizedActivations {
+    let m_padded = m.div_ceil(TILE_M) * TILE_M;
+    let k_padded = tiles_k(k) * Q4_XDNA2_TILE_K;
+    let groups_per_row = k_padded / 32;
+
+    let mut a_i8 = vec![0i8; m_padded * k_padded];
+    let mut a_scales = vec![0.0f32; m_padded];
+    let mut a_group_sum = vec![0i32; m_padded * groups_per_row];
+
+    a_i8[..m * k_padded]
+        .par_chunks_mut(k_padded)
+        .zip(a_scales[..m].par_iter_mut())
+        .zip(a_group_sum[..m * groups_per_row].par_chunks_mut(groups_per_row))
+        .enumerate()
+        .for_each(|(row, ((dst_i8, dst_sc), dst_sums))| {
+            let src_row = &src1[row * stride_b..row * stride_b + k];
+            let mut absmax = 0.0f32;
+            for &v in src_row {
+                let av = v.abs();
+                if av > absmax {
+                    absmax = av;
+                }
+            }
+            if absmax == 0.0 || !absmax.is_finite() {
+                *dst_sc = 0.0;
+                return;
+            }
+            let scale = absmax / 127.0;
+            let inv_scale = 127.0 / absmax;
+            *dst_sc = scale;
+
+            for (col, &v) in src_row.iter().enumerate() {
+                let q = (v * inv_scale).round().clamp(-127.0, 127.0) as i8;
+                dst_i8[col] = q;
+                dst_sums[col >> 5] += q as i32;
+            }
+        });
+
+    QuantizedActivations {
+        m_orig: m,
+        m_padded,
+        k_padded,
+        a_i8,
+        a_scales,
+        a_group_sum,
+    }
+}
+
+/// Computes `dst[m, n] = A[m, k] * W[n, k]^T` directly over `Q4Xdna2Tile` super-tiles
+/// using the AIE2P affine INT8 x U4 formulation:
+///   `acc = dot(A_i8, W_u4) * (a_scale * w_scale) + sum(A_i8) * (a_scale * w_min)`.
+pub fn mul_mat_q4_xdna2_i8(
+    w_tiles: &[Q4Xdna2Tile],
+    act: &QuantizedActivations,
+    dst: &mut [f32],
+    n: usize,
+    k: usize,
+    stride_d: usize,
+) {
+    let kt = tiles_k(k);
+    let nt = tiles_n(n);
+    let groups_per_row = act.k_padded / 32;
+
+    // Parallelize over output tokens (M) so each thread writes disjoint output rows of dst.
+    dst[..act.m_orig * stride_d]
+        .par_chunks_mut(stride_d)
+        .enumerate()
+        .for_each(|(m, dst_row)| {
+            let a_row = &act.a_i8[m * act.k_padded..(m + 1) * act.k_padded];
+            let a_sc = act.a_scales[m];
+            let a_sums = &act.a_group_sum[m * groups_per_row..(m + 1) * groups_per_row];
+
+            if a_sc == 0.0 {
+                for v in dst_row[..n].iter_mut() {
+                    *v = 0.0;
+                }
+                return;
+            }
+
+            for tn in 0..nt {
+                let n_base = tn * Q4_XDNA2_TILE_N;
+                let n_valid = (n - n_base).min(Q4_XDNA2_TILE_N);
+                let mut acc = [0.0f32; Q4_XDNA2_TILE_N];
+
+                for tk in 0..kt {
+                    let tile = &w_tiles[tn * kt + tk];
+                    let k_base = tk * Q4_XDNA2_TILE_K;
+                    let a_tile = &a_row[k_base..k_base + Q4_XDNA2_TILE_K];
+                    let sum_g0 = a_sums[tk * 2] as f32;
+                    let sum_g1 = a_sums[tk * 2 + 1] as f32;
+
+                    for local_n in 0..n_valid {
+                        let mb_n = local_n >> 3;
+                        let in_n = local_n & 7;
+
+                        let mut dot0: i32 = 0;
+                        for mb_k in 0..4 {
+                            let qw = &tile.qweights[(mb_n * 8 + mb_k) * 32 + in_n * 4..];
+                            let ak = &a_tile[mb_k * 8..];
+                            for b in 0..4 {
+                                let byte = qw[b];
+                                dot0 += (ak[b * 2] as i32) * ((byte & 0x0F) as i32);
+                                dot0 += (ak[b * 2 + 1] as i32) * (((byte >> 4) & 0x0F) as i32);
+                            }
+                        }
+
+                        let mut dot1: i32 = 0;
+                        for mb_k in 4..8 {
+                            let qw = &tile.qweights[(mb_n * 8 + mb_k) * 32 + in_n * 4..];
+                            let ak = &a_tile[mb_k * 8..];
+                            for b in 0..4 {
+                                let byte = qw[b];
+                                dot1 += (ak[b * 2] as i32) * ((byte & 0x0F) as i32);
+                                dot1 += (ak[b * 2 + 1] as i32) * (((byte >> 4) & 0x0F) as i32);
+                            }
+                        }
+
+                        let g0 = local_n * 2;
+                        let ws0 = f16::from_bits(tile.scales[g0]).to_f32();
+                        let wm0 = f16::from_bits(tile.mins[g0]).to_f32();
+                        let ws1 = f16::from_bits(tile.scales[g0 + 1]).to_f32();
+                        let wm1 = f16::from_bits(tile.mins[g0 + 1]).to_f32();
+
+                        acc[local_n] += (dot0 as f32) * (a_sc * ws0)
+                            + sum_g0 * (a_sc * wm0)
+                            + (dot1 as f32) * (a_sc * ws1)
+                            + sum_g1 * (a_sc * wm1);
+                    }
+                }
+
+                dst_row[n_base..n_base + n_valid].copy_from_slice(&acc[..n_valid]);
+            }
+        });
+}
+
+/// Checks an output tensor for NaN/Inf values (Non-Negotiable Invariant #4).
+/// Returns `true` if ALL elements are finite, `false` if any NaN/Inf is detected.
+pub fn watchdog_verify_finite(dst: &[f32], m: usize, n: usize, stride_d: usize) -> bool {
+    for row in 0..m {
+        let slice = &dst[row * stride_d..row * stride_d + n];
+        if slice.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use q4_xdna2_abi::tile_count;
+
+    #[test]
+    fn test_1k_token_prefill_cosine_similarity_and_watchdog() {
+        let (m, n, k) = (1024, 128, 256);
+        let kt = tiles_k(k);
+        let mut tiles = vec![Q4Xdna2Tile::zeroed(); tile_count(n, k)];
+        let mut w_ref = vec![0.0f32; n * k];
+
+        for row in 0..n {
+            let tn = row / 64;
+            let ln = row % 64;
+            for tk in 0..kt {
+                let tile = &mut tiles[tn * kt + tk];
+                let sc0 = 0.015625f32 * (1.0 + ((row + tk) % 4) as f32 * 0.25);
+                let mn0 = -0.125f32;
+                let sc1 = 0.015625f32 * (1.0 + ((row + tk + 1) % 4) as f32 * 0.25);
+                let mn1 = -0.125f32;
+                tile.set_group_params(ln, 0, sc0, mn0);
+                tile.set_group_params(ln, 1, sc1, mn1);
+                for lk in 0..64 {
+                    let q = ((row * 7 + tk * 13 + lk * 3) % 16) as u8;
+                    tile.set_q(ln, lk, q);
+                    w_ref[row * k + tk * 64 + lk] = tile.dequantize_elem(ln, lk);
+                }
+            }
+        }
+
+        // Deterministic pseudo-normal activations
+        let mut a_fp32 = vec![0.0f32; m * k];
+        for i in 0..a_fp32.len() {
+            let x = (((i * 2654435761) >> 16) & 0xFFFF) as f32 / 32768.0 - 1.0;
+            a_fp32[i] = x;
+        }
+
+        let act = quantize_activations_i8(&a_fp32, m, k, k);
+        assert_eq!(act.m_padded, 1024);
+
+        let mut dst = vec![0.0f32; m * n];
+        mul_mat_q4_xdna2_i8(&tiles, &act, &mut dst, n, k, n);
+        assert!(watchdog_verify_finite(&dst, m, n, n));
+
+        // Compare against FP32 reference across first 32 tokens
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for tok in 0..32 {
+            for col in 0..n {
+                let mut ref_val = 0.0f32;
+                for kk in 0..k {
+                    ref_val += a_fp32[tok * k + kk] * w_ref[col * k + kk];
+                }
+                let got_val = dst[tok * n + col];
+                dot += (got_val as f64) * (ref_val as f64);
+                na += (got_val as f64) * (got_val as f64);
+                nb += (ref_val as f64) * (ref_val as f64);
+            }
+        }
+        let cos_sim = dot / (na.sqrt() * nb.sqrt());
+        assert!(cos_sim >= 0.999, "1k-token prefill cosine_sim={cos_sim} < 0.999");
+
+        // Verify NaN watchdog catches injected NaN
+        dst[17] = f32::NAN;
+        assert!(!watchdog_verify_finite(&dst, m, n, n));
+    }
+}

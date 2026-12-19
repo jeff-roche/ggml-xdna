@@ -4,6 +4,7 @@ members = [
     "crates/q4-xdna2-abi",
     "crates/xdna-driver",
     "crates/xdna-repack",
+    "crates/ggml-xdna",
     "tools/interop-bench",
 ]
 

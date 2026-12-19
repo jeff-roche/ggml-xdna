@@ -1,0 +1,19 @@
+[package]
+name = "ggml-xdna"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+half.workspace = true
+libc.workspace = true
+q4-xdna2-abi = { path = "../q4-xdna2-abi" }
+rayon.workspace = true
+xdna-driver = { path = "../xdna-driver" }
+
+[build-dependencies]
+bindgen = "0.72"

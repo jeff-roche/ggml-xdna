@@ -52,7 +52,7 @@ build-kernels:
     mkdir -p "{{kernel_out_dir}}"
     {{container_engine}} run --rm \
         -v "$(pwd)/kernels/aie2p:/workspace/kernels{{vol_opt}}" \
-        -v "$(pwd)/crates/q4-xdna2-abi/include:/workspace/include:ro{{vol_opt}}" \
+        -v "$(pwd)/crates/q4-xdna2-abi/include:/workspace/include:ro,Z" \
         -v "{{kernel_out_dir}}:/out{{vol_opt}}" \
         -e NPU_CACHE_HOME=/tmp/iron_cache \
         {{iron_image}} \
@@ -68,7 +68,7 @@ test-ops: build-llama install-plugin
 
 # Run llama-bench against a local GGUF model
 bench model=(cache_dir + "/models/gemma-4-E2B-it-Q4_K_M.gguf"): build-llama install-plugin
-    ./{{llama_build_dir}}/bin/llama-bench -m "{{model}}" -p 512,2048 -n 128
+    GGML_BACKEND_PATH="./{{llama_build_dir}}/bin/libggml-xdna.so" ./{{llama_build_dir}}/bin/llama-bench -m "{{model}}" -p 512,2048 -n 128
 
 # Export commits from third_party/llama.cpp branch into patches/llama.cpp/
 export-patches:
