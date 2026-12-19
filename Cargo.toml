@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/q4-xdna2-abi",
+    "crates/xdna-driver",
+    "tools/interop-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+libc = "0.2"
+thiserror = "2.0"
+ash = "0.38"
+half = { version = "2.4", default-features = false }
+cbindgen = "0.27"

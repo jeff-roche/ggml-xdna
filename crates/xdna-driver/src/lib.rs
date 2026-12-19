@@ -1,0 +1,16 @@
+//! Safe Rust wrapper over Linux `/dev/accel/accel0` (`amdxdna`) ioctls,
+//! PRIME `dma-buf` import with 18 GiB LRU BO windowing, and `drm_syncobj` fences.
+
+pub mod bo_window;
+pub mod device;
+pub mod error;
+pub mod syncobj;
+pub mod sys;
+
+pub use bo_window::{BoBackend, BoWindowManager, BoWindowStats, MappedBo, SlabKey, DEFAULT_MAX_BO_BYTES};
+pub use device::{
+    dmabuf_sync, mmap_fd, AieMetadata, BoInfo, FirmwareVersion, MmapRegion, ResourceInfo,
+    XdnaDevice, DEFAULT_DEVICE_PATH,
+};
+pub use error::{Result, XdnaError};
+pub use syncobj::DrmSyncobj;

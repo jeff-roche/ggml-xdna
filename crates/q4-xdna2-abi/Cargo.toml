@@ -1,0 +1,12 @@
+[package]
+name = "q4-xdna2-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+half.workspace = true
+
+[build-dependencies]
+cbindgen.workspace = true
