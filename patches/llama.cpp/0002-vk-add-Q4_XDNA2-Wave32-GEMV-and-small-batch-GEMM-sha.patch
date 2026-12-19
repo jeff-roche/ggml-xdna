@@ -1,0 +1,501 @@
+From c8a3cf41a1149b16ed116d2b394991e621199f95 Mon Sep 17 00:00:00 2001
+From: Jeff Roche <jwroche44@gmail.com>
+Date: Fri, 18 Dec 2026 22:04:12 -0500
+Subject: [PATCH 2/2] vk: add Q4_XDNA2 Wave32 GEMV and small-batch GEMM shaders
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 109 +++++++++++-
+ .../vulkan-shaders/mul_mat_q4_xdna2.comp      | 160 ++++++++++++++++++
+ .../vulkan-shaders/mul_mat_vec_q4_xdna2.comp  | 139 +++++++++++++++
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   2 +
+ 4 files changed, 409 insertions(+), 1 deletion(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_q4_xdna2.comp
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_xdna2.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 56359d25b..5c6a8627c 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -11,6 +11,8 @@
+ extern "C" {
+ bool xdna_repack_q4_0_to_xdna2(const uint8_t * src, size_t src_len, q4_xdna2_tile_t * dst, size_t dst_tiles, size_t n, size_t k, bool release_src_pages);
+ bool xdna_repack_q4_k_to_xdna2(const uint8_t * src, size_t src_len, q4_xdna2_tile_t * dst, size_t dst_tiles, size_t n, size_t k, bool release_src_pages);
++bool xdna_unpack_xdna2_to_q4_0(const q4_xdna2_tile_t * src, size_t src_tiles, uint8_t * dst, size_t dst_len, size_t n, size_t k);
++bool xdna_unpack_xdna2_to_q4_k(const q4_xdna2_tile_t * src, size_t src_tiles, uint8_t * dst, size_t dst_len, size_t n, size_t k);
+ }
+ 
+ static bool ggml_vk_is_q4_xdna2_eligible(const vk_device & device, const ggml_tensor * tensor) {
+@@ -4762,6 +4764,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         ggml_vk_create_pipeline(device, device->pipeline_top_k_rows[2], "top_k_rows_f32", top_k_rows_f32_len, top_k_rows_f32_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {vk_top_k_rows_wg, vk_top_k_rows_max_top}, 1, true, true);
+     }
+ 
++    if (device->external_memory_dmabuf) {
++        const uint32_t force_wave32 = device->subgroup_size_control ? 32u : 0u;
++        ggml_vk_create_pipeline(
++            device, device->pipeline_mul_mat_vec_q4_xdna2, "mul_mat_vec_q4_xdna2_f32_f32",
++            mul_mat_vec_q4_xdna2_f32_f32_len, mul_mat_vec_q4_xdna2_f32_f32_data,
++            "main", 3, 8 * sizeof(uint32_t), {1, 1, 1}, {}, 1, false, true, force_wave32);
++        ggml_vk_create_pipeline(
++            device, device->pipeline_mul_mat_q4_xdna2, "mul_mat_q4_xdna2_f32_f32",
++            mul_mat_q4_xdna2_f32_f32_len, mul_mat_q4_xdna2_f32_f32_data,
++            "main", 3, 8 * sizeof(uint32_t), {1, 1, 1}, {}, 1, false, true, force_wave32);
++    }
++
+     for (auto &s : device->pipeline_solve_tri_f32) {
+         const vk_solve_tri_pipeline_state &state = s.first;
+ 
+@@ -9497,6 +9511,62 @@ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const
+     return VK_MUL_MAT_MAT;
+ }
+ 
++#ifdef GGML_VULKAN_XDNA_SHARED
++struct vk_q4_xdna2_push_constants {
++    uint32_t N;
++    uint32_t M;
++    uint32_t K;
++    uint32_t kt;
++    uint32_t stride_b;
++    uint32_t stride_d;
++    uint32_t batch_b;
++    uint32_t batch_d;
++};
++
++static void ggml_vk_mul_mat_q4_xdna2(ggml_backend_vk_context * ctx, vk_context & subctx,
++                                     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    const uint32_t K = (uint32_t) src0->ne[0];
++    const uint32_t N = (uint32_t) src0->ne[1];
++    const uint32_t M = (uint32_t) src1->ne[1];
++    const uint32_t kt = (K + Q4_XDNA2_TILE_K - 1) / Q4_XDNA2_TILE_K;
++    const uint32_t batches = (uint32_t) (src1->ne[2] * src1->ne[3]);
++
++    const vk_subbuffer a_buf = {
++        ((ggml_backend_vk_buffer_context *) src0->buffer->context)->dev_buffer,
++        vk_tensor_offset(src0) + src0->view_offs,
++        ggml_vk_q4_xdna2_alloc_size(src0)
++    };
++    const vk_subbuffer b_buf = ggml_vk_tensor_subbuffer(ctx, src1, true);
++    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
++
++    const vk_q4_xdna2_push_constants pc = {
++        N,
++        M,
++        K,
++        kt,
++        (uint32_t) (src1->nb[1] / sizeof(float)),
++        (uint32_t) (dst->nb[1] / sizeof(float)),
++        (uint32_t) (src1->nb[2] / sizeof(float)),
++        (uint32_t) (dst->nb[2] / sizeof(float)),
++    };
++
++    const uint32_t groups_x = CEIL_DIV(N, 4u);
++    if (M == 1u) {
++        vk_pipeline pipeline = ctx->device->pipeline_mul_mat_vec_q4_xdna2;
++        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++            { a_buf, b_buf, d_buf }, pc, { groups_x, 1u, batches });
++    } else {
++        const uint32_t groups_y = CEIL_DIV(M, 4u);
++        vk_pipeline pipeline = ctx->device->pipeline_mul_mat_q4_xdna2;
++        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++            { a_buf, b_buf, d_buf }, pc, { groups_x, groups_y, batches });
++    }
++}
++#endif
++
+ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+     ggml_tensor * dst = cgraph->nodes[node_idx];
+     ggml_tensor * src0 = dst->src[0];
+@@ -9505,6 +9575,16 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
+ 
+     bool folded = false;
+ 
++#ifdef GGML_VULKAN_XDNA_SHARED
++    if (ggml_vk_tensor_is_repacked_q4_xdna2(src0) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
++        ggml_vk_mul_mat_q4_xdna2(ctx, subctx, src0, src1, dst);
++        if (dst->src[2] != nullptr) {
++            ggml_vk_mul_mat_scale(ctx, subctx, dst);
++        }
++        return;
++    }
++#endif
++
+     switch (ggml_vk_mul_mat_path(ctx, dst)) {
+         case VK_MUL_MAT_SPLIT_M: {
+             const bool fp8 = src0->type == GGML_TYPE_F8_E4M3 && (ctx->device->coopmat_fp8_support || ctx->device->coopmat2_fp8_support);
+@@ -16192,6 +16272,28 @@ void ggml_backend_vk_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_
+ 
+     vk_buffer buf = buf_ctx->dev_buffer;
+ 
++#ifdef GGML_VULKAN_XDNA_SHARED
++    if (offset == 0 && size == ggml_nbytes(tensor) && ggml_vk_tensor_is_repacked_q4_xdna2(tensor)) {
++        const size_t k = (size_t) tensor->ne[0];
++        const size_t n = (size_t) tensor->ne[1];
++        const size_t nt = (n + Q4_XDNA2_TILE_N - 1) / Q4_XDNA2_TILE_N;
++        const size_t kt = (k + Q4_XDNA2_TILE_K - 1) / Q4_XDNA2_TILE_K;
++        const size_t src_tiles = nt * kt;
++        const size_t tensor_offs = vk_tensor_offset(tensor) + tensor->view_offs;
++        if (buf->ptr != nullptr) {
++            const auto * src_ptr = reinterpret_cast<const q4_xdna2_tile_t *>((const uint8_t *) buf->ptr + tensor_offs);
++            if (tensor->type == GGML_TYPE_Q4_0 &&
++                xdna_unpack_xdna2_to_q4_0(src_ptr, src_tiles, (uint8_t *) data, size, n, k)) {
++                return;
++            }
++            if (tensor->type == GGML_TYPE_Q4_K &&
++                xdna_unpack_xdna2_to_q4_k(src_ptr, src_tiles, (uint8_t *) data, size, n, k)) {
++                return;
++            }
++        }
++    }
++#endif
++
+     ggml_vk_buffer_read(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, size);
+ }
+ 
+@@ -16345,12 +16447,17 @@ size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buf
+ }
+ 
+ #ifdef GGML_VULKAN_XDNA_SHARED
++extern "C" {
++bool ggml_vk_export_tensor_dmabuf(const void * ggml_tensor_ptr, xdna_vk_slab_export_t * out);
++bool ggml_vk_tensor_is_q4_xdna2(const void * ggml_tensor_ptr);
++}
++
+ extern "C" __attribute__((visibility("default")))
+ bool ggml_vk_export_dmabuf(const void * ggml_buffer, xdna_vk_slab_export_t * out) {
+     if (!ggml_buffer || !out) {
+         return false;
+     }
+-    auto buffer = (ggml_backend_buffer_t) ggml_buffer;
++    auto buffer = const_cast<ggml_backend_buffer_t>(static_cast<const ggml_backend_buffer *>(ggml_buffer));
+     if (!ggml_backend_buffer_is_vk(buffer)) {
+         return false;
+     }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_q4_xdna2.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_q4_xdna2.comp
+new file mode 100644
+index 000000000..9d51240d3
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_q4_xdna2.comp
+@@ -0,0 +1,160 @@
++#version 450
++
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++
++// Small-batch (1 < M < 32) and NaN-watchdog fallback GEMM shader reading Q4Xdna2Tile.
++// Each Wave32 computes 1 output row across up to 4 tokens simultaneously to amortize weight loads.
++layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
++
++layout(binding = 0) readonly buffer A { uint data_a[]; };
++layout(binding = 1) readonly buffer B { float data_b[]; };
++layout(binding = 2) writeonly buffer D { float data_d[]; };
++
++layout(push_constant) uniform PushConstants {
++    uint N;        // src0->ne[1] (output rows)
++    uint M;        // src1->ne[1] (tokens)
++    uint K;        // src0->ne[0] (reduction dim)
++    uint kt;       // ceil_div(K, 64)
++    uint stride_b; // src1->nb[1] / 4
++    uint stride_d; // dst->nb[1] / 4
++    uint batch_b;  // src1->nb[2] / 4
++    uint batch_d;  // dst->nb[2] / 4
++} p;
++
++void main() {
++    const uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
++    const uint col0 = gl_WorkGroupID.y * 4u;
++    if (row >= p.N || col0 >= p.M) {
++        return;
++    }
++
++    const uint lane = gl_LocalInvocationID.x;
++    const uint tn = row >> 6u;
++    const uint local_n = row & 63u;
++    const uint mb_n = local_n >> 3u;
++    const uint in_n = local_n & 7u;
++    const uint b_batch = gl_WorkGroupID.z * p.batch_b;
++    const uint d_batch = gl_WorkGroupID.z * p.batch_d;
++
++    const uint n_cols = min(4u, p.M - col0);
++    float acc[4];
++    acc[0] = 0.0;
++    acc[1] = 0.0;
++    acc[2] = 0.0;
++    acc[3] = 0.0;
++
++    for (uint tk = lane; tk < p.kt; tk += 32u) {
++        const uint tile_word = (tn * p.kt + tk) * 640u;
++        const vec2 sc = unpackHalf2x16(data_a[tile_word + 512u + local_n]);
++        const vec2 mn = unpackHalf2x16(data_a[tile_word + 576u + local_n]);
++        const uint k_base = tk << 6u;
++
++        // Preload the 8 packed u32 weight words for this row's 64-element tile.
++        uint w_g0[4];
++        uint w_g1[4];
++        for (uint j = 0u; j < 4u; ++j) {
++            w_g0[j] = data_a[tile_word + (mb_n * 8u + j) * 8u + in_n];
++            w_g1[j] = data_a[tile_word + (mb_n * 8u + j + 4u) * 8u + in_n];
++        }
++
++        if (k_base + 64u <= p.K) {
++            for (uint c = 0u; c < n_cols; ++c) {
++                const uint b_row = b_batch + (col0 + c) * p.stride_b + k_base;
++                float dot0 = 0.0;
++                float sumx0 = 0.0;
++                for (uint j = 0u; j < 4u; ++j) {
++                    const uint w = w_g0[j];
++                    const uint k0 = b_row + (j << 3u);
++                    const float x0 = data_b[k0 + 0u];
++                    const float x1 = data_b[k0 + 1u];
++                    const float x2 = data_b[k0 + 2u];
++                    const float x3 = data_b[k0 + 3u];
++                    const float x4 = data_b[k0 + 4u];
++                    const float x5 = data_b[k0 + 5u];
++                    const float x6 = data_b[k0 + 6u];
++                    const float x7 = data_b[k0 + 7u];
++
++                    dot0 = fma(float(bitfieldExtract(w,  0, 4)), x0, dot0);
++                    dot0 = fma(float(bitfieldExtract(w,  4, 4)), x1, dot0);
++                    dot0 = fma(float(bitfieldExtract(w,  8, 4)), x2, dot0);
++                    dot0 = fma(float(bitfieldExtract(w, 12, 4)), x3, dot0);
++                    dot0 = fma(float(bitfieldExtract(w, 16, 4)), x4, dot0);
++                    dot0 = fma(float(bitfieldExtract(w, 20, 4)), x5, dot0);
++                    dot0 = fma(float(bitfieldExtract(w, 24, 4)), x6, dot0);
++                    dot0 = fma(float(bitfieldExtract(w, 28, 4)), x7, dot0);
++                    sumx0 += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
++                }
++                acc[c] = fma(dot0, sc.x, fma(sumx0, mn.x, acc[c]));
++
++                float dot1 = 0.0;
++                float sumx1 = 0.0;
++                for (uint j = 0u; j < 4u; ++j) {
++                    const uint w = w_g1[j];
++                    const uint k0 = b_row + 32u + (j << 3u);
++                    const float x0 = data_b[k0 + 0u];
++                    const float x1 = data_b[k0 + 1u];
++                    const float x2 = data_b[k0 + 2u];
++                    const float x3 = data_b[k0 + 3u];
++                    const float x4 = data_b[k0 + 4u];
++                    const float x5 = data_b[k0 + 5u];
++                    const float x6 = data_b[k0 + 6u];
++                    const float x7 = data_b[k0 + 7u];
++
++                    dot1 = fma(float(bitfieldExtract(w,  0, 4)), x0, dot1);
++                    dot1 = fma(float(bitfieldExtract(w,  4, 4)), x1, dot1);
++                    dot1 = fma(float(bitfieldExtract(w,  8, 4)), x2, dot1);
++                    dot1 = fma(float(bitfieldExtract(w, 12, 4)), x3, dot1);
++                    dot1 = fma(float(bitfieldExtract(w, 16, 4)), x4, dot1);
++                    dot1 = fma(float(bitfieldExtract(w, 20, 4)), x5, dot1);
++                    dot1 = fma(float(bitfieldExtract(w, 24, 4)), x6, dot1);
++                    dot1 = fma(float(bitfieldExtract(w, 28, 4)), x7, dot1);
++                    sumx1 += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
++                }
++                acc[c] = fma(dot1, sc.y, fma(sumx1, mn.y, acc[c]));
++            }
++        } else {
++            for (uint c = 0u; c < n_cols; ++c) {
++                const uint b_row = b_batch + (col0 + c) * p.stride_b;
++                float dot0 = 0.0;
++                float sumx0 = 0.0;
++                for (uint j = 0u; j < 4u; ++j) {
++                    const uint w = w_g0[j];
++                    for (uint i = 0u; i < 8u; ++i) {
++                        const uint k_idx = k_base + (j << 3u) + i;
++                        if (k_idx < p.K) {
++                            const float x = data_b[b_row + k_idx];
++                            dot0 = fma(float(bitfieldExtract(w, int(i * 4u), 4)), x, dot0);
++                            sumx0 += x;
++                        }
++                    }
++                }
++                acc[c] = fma(dot0, sc.x, fma(sumx0, mn.x, acc[c]));
++
++                if (k_base + 32u < p.K) {
++                    float dot1 = 0.0;
++                    float sumx1 = 0.0;
++                    for (uint j = 0u; j < 4u; ++j) {
++                        const uint w = w_g1[j];
++                        for (uint i = 0u; i < 8u; ++i) {
++                            const uint k_idx = k_base + 32u + (j << 3u) + i;
++                            if (k_idx < p.K) {
++                                const float x = data_b[b_row + k_idx];
++                                dot1 = fma(float(bitfieldExtract(w, int(i * 4u), 4)), x, dot1);
++                                sumx1 += x;
++                            }
++                        }
++                    }
++                    acc[c] = fma(dot1, sc.y, fma(sumx1, mn.y, acc[c]));
++                }
++            }
++        }
++    }
++
++    for (uint c = 0u; c < n_cols; ++c) {
++        const float total = subgroupAdd(acc[c]);
++        if (lane == 0u) {
++            data_d[d_batch + (col0 + c) * p.stride_d + row] = total;
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_xdna2.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_xdna2.comp
+new file mode 100644
+index 000000000..cbbad2509
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_xdna2.comp
+@@ -0,0 +1,139 @@
++#version 450
++
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++
++// RDNA 3.5 Wave32 GEMV decode shader (M == 1) reading Q4Xdna2Tile directly.
++// Each Wave32 (local_size_x = 32) computes one output row; 4 rows per workgroup.
++layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
++
++layout(binding = 0) readonly buffer A { uint data_a[]; };
++layout(binding = 1) readonly buffer B { float data_b[]; };
++layout(binding = 2) writeonly buffer D { float data_d[]; };
++
++layout(push_constant) uniform PushConstants {
++    uint N;        // src0->ne[1] (output rows)
++    uint M;        // src1->ne[1] (tokens = 1)
++    uint K;        // src0->ne[0] (reduction dim)
++    uint kt;       // ceil_div(K, 64)
++    uint stride_b; // src1->nb[1] / 4
++    uint stride_d; // dst->nb[1] / 4
++    uint batch_b;  // src1->nb[2] / 4
++    uint batch_d;  // dst->nb[2] / 4
++} p;
++
++void main() {
++    const uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
++    if (row >= p.N) {
++        return;
++    }
++
++    const uint lane = gl_LocalInvocationID.x;
++    const uint tn = row >> 6u;
++    const uint local_n = row & 63u;
++    const uint mb_n = local_n >> 3u;
++    const uint in_n = local_n & 7u;
++    const uint b_base = gl_WorkGroupID.z * p.batch_b;
++
++    float acc = 0.0;
++
++    for (uint tk = lane; tk < p.kt; tk += 32u) {
++        const uint tile_word = (tn * p.kt + tk) * 640u;
++        const vec2 sc = unpackHalf2x16(data_a[tile_word + 512u + local_n]);
++        const vec2 mn = unpackHalf2x16(data_a[tile_word + 576u + local_n]);
++        const uint k_base = tk << 6u;
++
++        if (k_base + 64u <= p.K) {
++            // Fast path: full 64-element K tile
++            float dot0 = 0.0;
++            float sumx0 = 0.0;
++            for (uint mb_k = 0u; mb_k < 4u; ++mb_k) {
++                const uint w = data_a[tile_word + (mb_n * 8u + mb_k) * 8u + in_n];
++                const uint k0 = b_base + k_base + (mb_k << 3u);
++                const float x0 = data_b[k0 + 0u];
++                const float x1 = data_b[k0 + 1u];
++                const float x2 = data_b[k0 + 2u];
++                const float x3 = data_b[k0 + 3u];
++                const float x4 = data_b[k0 + 4u];
++                const float x5 = data_b[k0 + 5u];
++                const float x6 = data_b[k0 + 6u];
++                const float x7 = data_b[k0 + 7u];
++
++                dot0 = fma(float(bitfieldExtract(w,  0, 4)), x0, dot0);
++                dot0 = fma(float(bitfieldExtract(w,  4, 4)), x1, dot0);
++                dot0 = fma(float(bitfieldExtract(w,  8, 4)), x2, dot0);
++                dot0 = fma(float(bitfieldExtract(w, 12, 4)), x3, dot0);
++                dot0 = fma(float(bitfieldExtract(w, 16, 4)), x4, dot0);
++                dot0 = fma(float(bitfieldExtract(w, 20, 4)), x5, dot0);
++                dot0 = fma(float(bitfieldExtract(w, 24, 4)), x6, dot0);
++                dot0 = fma(float(bitfieldExtract(w, 28, 4)), x7, dot0);
++                sumx0 += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
++            }
++            acc = fma(dot0, sc.x, fma(sumx0, mn.x, acc));
++
++            float dot1 = 0.0;
++            float sumx1 = 0.0;
++            for (uint mb_k = 4u; mb_k < 8u; ++mb_k) {
++                const uint w = data_a[tile_word + (mb_n * 8u + mb_k) * 8u + in_n];
++                const uint k0 = b_base + k_base + (mb_k << 3u);
++                const float x0 = data_b[k0 + 0u];
++                const float x1 = data_b[k0 + 1u];
++                const float x2 = data_b[k0 + 2u];
++                const float x3 = data_b[k0 + 3u];
++                const float x4 = data_b[k0 + 4u];
++                const float x5 = data_b[k0 + 5u];
++                const float x6 = data_b[k0 + 6u];
++                const float x7 = data_b[k0 + 7u];
++
++                dot1 = fma(float(bitfieldExtract(w,  0, 4)), x0, dot1);
++                dot1 = fma(float(bitfieldExtract(w,  4, 4)), x1, dot1);
++                dot1 = fma(float(bitfieldExtract(w,  8, 4)), x2, dot1);
++                dot1 = fma(float(bitfieldExtract(w, 12, 4)), x3, dot1);
++                dot1 = fma(float(bitfieldExtract(w, 16, 4)), x4, dot1);
++                dot1 = fma(float(bitfieldExtract(w, 20, 4)), x5, dot1);
++                dot1 = fma(float(bitfieldExtract(w, 24, 4)), x6, dot1);
++                dot1 = fma(float(bitfieldExtract(w, 28, 4)), x7, dot1);
++                sumx1 += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
++            }
++            acc = fma(dot1, sc.y, fma(sumx1, mn.y, acc));
++        } else {
++            // Tail K tile (when K % 64 != 0, e.g., Q4_0 with K % 64 == 32)
++            float dot0 = 0.0;
++            float sumx0 = 0.0;
++            for (uint mb_k = 0u; mb_k < 4u; ++mb_k) {
++                const uint w = data_a[tile_word + (mb_n * 8u + mb_k) * 8u + in_n];
++                for (uint i = 0u; i < 8u; ++i) {
++                    const uint k_idx = k_base + (mb_k << 3u) + i;
++                    if (k_idx < p.K) {
++                        const float x = data_b[b_base + k_idx];
++                        dot0 = fma(float(bitfieldExtract(w, int(i * 4u), 4)), x, dot0);
++                        sumx0 += x;
++                    }
++                }
++            }
++            acc = fma(dot0, sc.x, fma(sumx0, mn.x, acc));
++
++            if (k_base + 32u < p.K) {
++                float dot1 = 0.0;
++                float sumx1 = 0.0;
++                for (uint mb_k = 4u; mb_k < 8u; ++mb_k) {
++                    const uint w = data_a[tile_word + (mb_n * 8u + mb_k) * 8u + in_n];
++                    for (uint i = 0u; i < 8u; ++i) {
++                        const uint k_idx = k_base + (mb_k << 3u) + i;
++                        if (k_idx < p.K) {
++                            const float x = data_b[b_base + k_idx];
++                            dot1 = fma(float(bitfieldExtract(w, int(i * 4u), 4)), x, dot1);
++                            sumx1 += x;
++                        }
++                    }
++                }
++                acc = fma(dot1, sc.y, fma(sumx1, mn.y, acc));
++            }
++        }
++    }
++
++    const float total = subgroupAdd(acc);
++    if (lane == 0u) {
++        data_d[gl_WorkGroupID.z * p.batch_d + row] = total;
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index d54b501ec..4eb88c6ca 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -878,6 +878,8 @@ void process_shaders() {
+     string_to_spv("opt_step_sgd_f32", "opt_step_sgd.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
+ 
+     string_to_spv("solve_tri_f32", "solve_tri.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
++    string_to_spv("mul_mat_vec_q4_xdna2_f32_f32", "mul_mat_vec_q4_xdna2.comp", {});
++    string_to_spv("mul_mat_q4_xdna2_f32_f32", "mul_mat_q4_xdna2.comp", {});
+ 
+     for (auto transpose : {false, true}) {
+         for (auto unroll : {false, true}) {
+-- 
+2.56.1
+

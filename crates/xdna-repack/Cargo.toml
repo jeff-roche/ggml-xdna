@@ -1,0 +1,15 @@
+[package]
+name = "xdna-repack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+half.workspace = true
+libc.workspace = true
+q4-xdna2-abi = { path = "../q4-xdna2-abi" }
+rayon.workspace = true
+thiserror.workspace = true

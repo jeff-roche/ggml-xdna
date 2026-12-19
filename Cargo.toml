@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/q4-xdna2-abi",
     "crates/xdna-driver",
+    "crates/xdna-repack",
     "tools/interop-bench",
 ]
 
@@ -17,3 +18,4 @@ thiserror = "2.0"
 ash = "0.38"
 half = { version = "2.4", default-features = false }
 cbindgen = "0.27"
+rayon = "1.10"
