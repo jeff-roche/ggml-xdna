@@ -104,5 +104,5 @@ You should see your AMD Radeon iGPU listed under Vulkan.
 ## 5. Download Test Models (Local Only — Do Not Commit)
 
 Place two GGUF models in `~/.cache/ggml-xdna/models/` for agent verification:
-1. **Fast smoke-test model (~2.5 GB):** A `Q4_K_M` 3B–4B model (e.g., `Qwen3-4B-Q4_K_M.gguf`).
-2. **Strix Halo target model (~19 GB):** A `Q4_K_M` 32B model (e.g., `Qwen3-32B-Q4_K_M.gguf`) for 48 GB memory budget and sliding-window BO testing.
+1. **Fast smoke-test model (~2.9 GB):** `gemma-4-E2B-it-Q4_K_M.gguf`
+2. **Strix Halo target model (~16 GB):** `Qwen3.8-27B-UD-Q4_K_M.gguf` for 48 GB memory budget and sliding-window BO testing.

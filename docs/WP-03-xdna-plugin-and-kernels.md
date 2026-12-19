@@ -24,7 +24,7 @@ Compile AIE2P tiled GEMM kernels reading `Q4Xdna2Tile` weights directly and ship
 
 ## Exit Criteria
 - [ ] `llama-cli --list-devices` discovers both `XDNA2` (via `libggml-xdna.so`) and `Vulkan0` without modifying `llama-cli`.
-- [ ] `just bench` runs hybrid prefill (NPU) + decode (Vulkan) on `Qwen3-4B-Q4_K_M.gguf` and `Qwen3-32B-Q4_K_M.gguf` with zero `ggml_backend_sched` cross-backend copies (verified with `GGML_SCHED_DEBUG=2`).
+- [ ] `just bench` runs hybrid prefill (NPU) + decode (Vulkan) on `gemma-4-E2B-it-Q4_K_M.gguf` and `Qwen3.8-27B-UD-Q4_K_M.gguf` with zero `ggml_backend_sched` cross-backend copies (verified with `GGML_SCHED_DEBUG=2`).
 - [ ] Prefill logits cosine similarity >= `0.999` vs. CPU reference on a 1k-token prompt.
 - [ ] Prefill -> decode handoff latency < `5 ms`; `tg128` within `2%` of WP-02 Vulkan-only baseline.
-- [ ] 32B model runs at 64k context on 48 GB RAM without OOM or NaN corruption.
+- [ ] `Qwen3.8-27B-UD-Q4_K_M.gguf` runs at 64k context on 48 GB RAM without OOM or NaN corruption.

@@ -18,6 +18,6 @@ Eliminate `.xclbin` reload overhead across layer shapes, remove load-time repack
    * Logs package power and Joules/token from `/sys/class/powercap/intel-rapl` and `amdgpu` hwmon sensors during `llama-bench` sweeps (`pp512`, `pp2048`, `pp8192`, `tg128`).
 
 ## Exit Criteria
-- [ ] Cold-start load time for 32B model drops by >= `50%` with `GGML_XDNA_CACHE_WEIGHTS=1`.
+- [ ] Cold-start load time for `Qwen3.8-27B-UD-Q4_K_M.gguf` drops by >= `50%` with `GGML_XDNA_CACHE_WEIGHTS=1`.
 - [ ] Zero `.xclbin` reloads during a full 64-layer prefill pass (verified via driver debug trace).
 - [ ] Measured `pp2048` and `pp8192` throughput and Joules/token improve over WP-03 baseline with zero accuracy regression.

@@ -26,7 +26,7 @@ Implement streaming GGUF (`Q4_0` / `Q4_K`) -> `Q4_XDNA2` repacking with zero RAM
 ## Exit Criteria
 - [ ] `cargo test -p xdna-repack` passes with max abs error <= `1e-5` on `Q4_0` and `Q4_K`.
 - [ ] `just test-ops` passes for `Q4_XDNA2` tensors on Vulkan.
-- [ ] End-to-end `just bench` on `Qwen3-4B-Q4_K_M.gguf` and `Qwen3-32B-Q4_K_M.gguf` (Vulkan-only over `Q4_XDNA2`):
+- [ ] End-to-end `just bench` on `gemma-4-E2B-it-Q4_K_M.gguf` and `Qwen3.8-27B-UD-Q4_K_M.gguf` (Vulkan-only over `Q4_XDNA2`):
   * Decode `tg128` is within `3%` of stock `ggml-vulkan`.
-  * Peak RSS on the 32B model is <= `21 GiB` (confirming single-copy weights).
+  * Peak RSS on `Qwen3.8-27B-UD-Q4_K_M.gguf` is <= `18 GiB` (confirming single-copy weights).
   * WikiText-2 perplexity delta vs. stock `ggml-vulkan` is <= `0.05`.
