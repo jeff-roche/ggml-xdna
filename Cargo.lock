@@ -253,6 +253,7 @@ dependencies = [
  "libc",
  "q4-xdna2-abi",
  "rayon",
+ "serde_json",
  "xdna-driver",
 ]
 
@@ -301,6 +302,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "libc",
+ "serde_json",
  "xdna-driver",
 ]
 

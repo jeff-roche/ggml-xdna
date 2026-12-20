@@ -38,12 +38,17 @@ bool ggml_vk_export_dmabuf(const void *ggml_buffer, xdna_vk_slab_export_t *out);
 #endif
 
 #if defined(__cplusplus)
+static_assert(sizeof(q4_xdna2_activation_tile_t) == Q4_XDNA2_ACTIVATION_TILE_BYTES, "activation tile size mismatch");
+static_assert(offsetof(q4_xdna2_activation_tile_t, scales) == 4096, "activation scales offset mismatch");
+static_assert(offsetof(q4_xdna2_activation_tile_t, scaled_sums) == 4608, "activation sums offset mismatch");
 static_assert(sizeof(q4_xdna2_tile_t) == Q4_XDNA2_TILE_BYTES, "q4_xdna2_tile_t size mismatch");
+static_assert(alignof(q4_xdna2_tile_t) == Q4_XDNA2_TILE_ALIGN, "q4_xdna2_tile_t alignment mismatch");
 static_assert(offsetof(q4_xdna2_tile_t, qweights) == 0, "qweights offset mismatch");
 static_assert(offsetof(q4_xdna2_tile_t, scales) == 2048, "scales offset mismatch");
 static_assert(offsetof(q4_xdna2_tile_t, mins) == 2304, "mins offset mismatch");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(q4_xdna2_tile_t) == Q4_XDNA2_TILE_BYTES, "q4_xdna2_tile_t size mismatch");
+_Static_assert(_Alignof(q4_xdna2_tile_t) == Q4_XDNA2_TILE_ALIGN, "q4_xdna2_tile_t alignment mismatch");
 _Static_assert(offsetof(q4_xdna2_tile_t, qweights) == 0, "qweights offset mismatch");
 _Static_assert(offsetof(q4_xdna2_tile_t, scales) == 2048, "scales offset mismatch");
 _Static_assert(offsetof(q4_xdna2_tile_t, mins) == 2304, "mins offset mismatch");

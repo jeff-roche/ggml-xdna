@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::os::fd::RawFd;
 use std::sync::Arc;
 
-use crate::device::{BoInfo, XdnaDevice};
+use crate::device::{BoInfo, MmapRegion, XdnaDevice};
 use crate::error::{Result, XdnaError};
 
 /// Default hard ceiling on simultaneously mapped `amdxdna` BOs (18 GiB).
@@ -44,6 +44,11 @@ pub struct MappedBo {
     last_used_tick: u64,
 }
 
+struct WindowEntry {
+    bo: MappedBo,
+    mapping: Option<MmapRegion>,
+}
+
 /// Statistics tracked by `BoWindowManager`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BoWindowStats {
@@ -55,10 +60,16 @@ pub struct BoWindowStats {
     pub evictions: u64,
 }
 
-/// Abstraction over `amdxdna` PRIME import / GEM close to enable deterministic unit tests.
+/// Abstraction over `amdxdna` PRIME imports, mappings and GEM close.
 pub trait BoBackend {
     fn import_dmabuf(&self, dmabuf_fd: RawFd) -> Result<(u32, Option<BoInfo>)>;
     fn close_bo(&self, handle: u32) -> Result<()>;
+
+    fn map_bo(&self, _handle: u32, _size: usize) -> Result<(BoInfo, MmapRegion)> {
+        Err(XdnaError::InvalidKernel(
+            "this BO backend does not support SVA mappings",
+        ))
+    }
 }
 
 impl BoBackend for XdnaDevice {
@@ -70,6 +81,18 @@ impl BoBackend for XdnaDevice {
     fn close_bo(&self, handle: u32) -> Result<()> {
         self.gem_close(handle)
     }
+
+    fn map_bo(&self, handle: u32, size: usize) -> Result<(BoInfo, MmapRegion)> {
+        // Map through the accel node so amdxdna registers the SVA address.
+        let mapping = self.mmap_bo(self.get_bo_info(handle)?.map_offset, size)?;
+        let info = self.get_bo_info(handle)?;
+        if info.xdna_addr == 0 || info.xdna_addr == u64::MAX {
+            return Err(XdnaError::InvalidKernel(
+                "PRIME import has no device address",
+            ));
+        }
+        Ok((info, mapping))
+    }
 }
 
 impl<B: BoBackend> BoBackend for Arc<B> {
@@ -80,6 +103,10 @@ impl<B: BoBackend> BoBackend for Arc<B> {
     fn close_bo(&self, handle: u32) -> Result<()> {
         (**self).close_bo(handle)
     }
+
+    fn map_bo(&self, handle: u32, size: usize) -> Result<(BoInfo, MmapRegion)> {
+        (**self).map_bo(handle, size)
+    }
 }
 
 /// Sliding-window LRU manager for `PRIME_FD_TO_HANDLE` / `DRM_IOCTL_GEM_CLOSE`
@@ -89,7 +116,7 @@ pub struct BoWindowManager<B: BoBackend = Arc<XdnaDevice>> {
     max_bo_bytes: u64,
     mapped_bytes: u64,
     tick: u64,
-    entries: HashMap<SlabKey, MappedBo>,
+    entries: HashMap<SlabKey, WindowEntry>,
     imports: u64,
     hits: u64,
     evictions: u64,
@@ -116,7 +143,7 @@ impl<B: BoBackend> BoWindowManager<B> {
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|&gb| gb > 0)
-            .map(|gb| gb * 1024 * 1024 * 1024)
+            .and_then(|gb| gb.checked_mul(1024 * 1024 * 1024))
             .unwrap_or(DEFAULT_MAX_BO_BYTES);
         Self::new(backend, max_bytes)
     }
@@ -147,9 +174,9 @@ impl<B: BoBackend> BoWindowManager<B> {
         let now = self.tick;
 
         if let Some(entry) = self.entries.get_mut(&key) {
-            entry.last_used_tick = now;
+            entry.bo.last_used_tick = now;
             self.hits += 1;
-            return Ok(*entry);
+            return Ok(entry.bo);
         }
 
         // Evict least-recently-used slabs until the new slab fits under max_bo_bytes.
@@ -157,7 +184,7 @@ impl<B: BoBackend> BoWindowManager<B> {
             let lru_key = match self
                 .entries
                 .iter()
-                .min_by_key(|(_, v)| v.last_used_tick)
+                .min_by_key(|(_, entry)| entry.bo.last_used_tick)
                 .map(|(k, _)| *k)
             {
                 Some(k) => k,
@@ -174,17 +201,58 @@ impl<B: BoBackend> BoWindowManager<B> {
             map_offset: info.map(|i| i.map_offset).unwrap_or(0),
             last_used_tick: now,
         };
-        self.entries.insert(key, mapped);
+        self.entries.insert(
+            key,
+            WindowEntry {
+                bo: mapped,
+                mapping: None,
+            },
+        );
         self.mapped_bytes += byte_size;
         self.imports += 1;
         Ok(mapped)
     }
 
+    /// Acquires an import and retains its SVA mapping for the lifetime of the window entry.
+    pub fn acquire_mapped(
+        &mut self,
+        key: SlabKey,
+        dmabuf_fd: RawFd,
+        byte_size: u64,
+    ) -> Result<MappedBo> {
+        let bo = self.acquire(key, dmabuf_fd, byte_size)?;
+        let entry = self
+            .entries
+            .get_mut(&key)
+            .expect("acquired BO is in the window");
+        if entry.mapping.is_none() {
+            let size = usize::try_from(bo.byte_size).map_err(|_| {
+                XdnaError::InvalidKernel("shared BO size does not fit the address space")
+            })?;
+            let (info, mapping) = self.backend.map_bo(bo.handle, size)?;
+            entry.bo.xdna_addr = info.xdna_addr;
+            entry.bo.map_offset = info.map_offset;
+            entry.mapping = Some(mapping);
+        }
+        Ok(entry.bo)
+    }
+
+    pub fn mapping(&self, key: SlabKey) -> Option<&MmapRegion> {
+        self.entries.get(&key)?.mapping.as_ref()
+    }
+
     /// Explicitly evicts a specific slab if currently mapped.
     pub fn evict_key(&mut self, key: &SlabKey) -> Result<bool> {
-        if let Some(entry) = self.entries.remove(key) {
-            self.backend.close_bo(entry.handle)?;
-            self.mapped_bytes = self.mapped_bytes.saturating_sub(entry.byte_size);
+        if let Some(entry) = self.entries.get_mut(key) {
+            // Unregister the SVA mapping before closing the GEM handle. On a
+            // close error the entry still owns the handle and counts against the cap.
+            if let Some(mapping) = entry.mapping.take() {
+                drop(mapping);
+                entry.bo.xdna_addr = 0;
+            }
+            self.backend.close_bo(entry.bo.handle)?;
+            self.mapped_bytes -= entry.bo.byte_size;
+            self.entries.remove(key);
             self.evictions += 1;
             Ok(true)
         } else {
@@ -212,10 +280,13 @@ impl<B: BoBackend> Drop for BoWindowManager<B> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
 
     struct MockBackend {
         next_handle: RefCell<u32>,
         closed: RefCell<Vec<u32>>,
+        mapped: RefCell<HashMap<u32, usize>>,
     }
 
     impl MockBackend {
@@ -223,6 +294,7 @@ mod tests {
             Self {
                 next_handle: RefCell::new(1),
                 closed: RefCell::new(Vec::new()),
+                mapped: RefCell::new(HashMap::new()),
             }
         }
     }
@@ -236,8 +308,36 @@ mod tests {
         }
 
         fn close_bo(&self, handle: u32) -> Result<()> {
+            if let Some(address) = self.mapped.borrow_mut().remove(&handle) {
+                let mut page_state = 0;
+                let rc = unsafe { libc::mincore(address as *mut libc::c_void, 1, &mut page_state) };
+                assert_eq!(rc, -1, "SVA mapping must be gone before GEM_CLOSE");
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ENOMEM)
+                );
+            }
             self.closed.borrow_mut().push(handle);
             Ok(())
+        }
+
+        fn map_bo(&self, handle: u32, size: usize) -> Result<(BoInfo, MmapRegion)> {
+            let zero = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/zero")
+                .unwrap();
+            let mapping = crate::mmap_fd(zero.as_raw_fd(), 0, size)?;
+            let address = mapping.as_ptr() as usize;
+            assert!(self.mapped.borrow_mut().insert(handle, address).is_none());
+            Ok((
+                BoInfo {
+                    handle,
+                    xdna_addr: address as u64,
+                    ..Default::default()
+                },
+                mapping,
+            ))
         }
     }
 
@@ -281,5 +381,34 @@ mod tests {
         assert_eq!(mgr.stats().evictions, 2);
         assert_eq!(mgr.stats().active_slabs, 18);
         assert_eq!(*mgr.backend.closed.borrow(), vec![2, 3]);
+    }
+
+    #[test]
+    fn mapped_window_reuses_sva_and_unmaps_on_eviction() {
+        let mut mgr = BoWindowManager::new(MockBackend::new(), 4096);
+        let first = SlabKey {
+            dmabuf_inode: 1,
+            slab_id: 0,
+        };
+        let second = SlabKey {
+            dmabuf_inode: 2,
+            slab_id: 0,
+        };
+        let original = mgr.acquire_mapped(first, -1, 4096).unwrap();
+        let cached = mgr.acquire_mapped(first, -1, 4096).unwrap();
+        assert_eq!(cached.handle, original.handle);
+        assert_eq!(cached.xdna_addr, original.xdna_addr);
+        assert_eq!(
+            mgr.mapping(first).unwrap().as_ptr() as u64,
+            original.xdna_addr
+        );
+
+        mgr.acquire_mapped(second, -1, 4096).unwrap();
+        assert!(mgr.mapping(first).is_none());
+        assert_eq!(*mgr.backend.closed.borrow(), vec![original.handle]);
+        assert_eq!(mgr.stats().mapped_bytes, 4096);
+        mgr.clear().unwrap();
+        assert!(mgr.mapping(second).is_none());
+        assert_eq!(mgr.stats().mapped_bytes, 0);
     }
 }

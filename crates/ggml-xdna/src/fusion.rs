@@ -6,6 +6,56 @@ use q4_xdna2_abi::Q4Xdna2Tile;
 use rayon::prelude::*;
 
 use crate::compute::{mul_mat_q4_xdna2_i8, quantize_activations_i8};
+use crate::sys;
+
+/// Adjacent projections can pack one shared normalized activation tile.
+pub unsafe fn rmsnorm_projections(nodes: &[*const sys::ggml_tensor]) -> bool {
+    let Some(first) = nodes[0].as_ref() else {
+        return false;
+    };
+    let input = first.src[1];
+    let Some(activation) = input.as_ref() else {
+        return false;
+    };
+    let from_rmsnorm = activation.op == sys::ggml_op_GGML_OP_RMS_NORM
+        || (activation.op == sys::ggml_op_GGML_OP_MUL
+            && activation.src[..2].iter().any(|source| {
+                source
+                    .as_ref()
+                    .is_some_and(|tensor| tensor.op == sys::ggml_op_GGML_OP_RMS_NORM)
+            }));
+    from_rmsnorm
+        && nodes
+            .iter()
+            .all(|node| node.as_ref().is_some_and(|tensor| tensor.src[1] == input))
+}
+
+pub unsafe fn swiglu_inputs(
+    glu: &sys::ggml_tensor,
+) -> Option<(*const sys::ggml_tensor, *const sys::ggml_tensor)> {
+    if glu.op == sys::ggml_op_GGML_OP_GLU
+        && glu.op_params[0] == sys::ggml_glu_op_GGML_GLU_OP_SWIGLU as i32
+        && glu.op_params[1] == 0
+        && !glu.src[0].is_null()
+        && !glu.src[1].is_null()
+    {
+        return Some((glu.src[0], glu.src[1]));
+    }
+    if glu.op == sys::ggml_op_GGML_OP_MUL {
+        for (silu, up) in [(glu.src[0], glu.src[1]), (glu.src[1], glu.src[0])] {
+            if let Some(silu) = silu.as_ref() {
+                if silu.op == sys::ggml_op_GGML_OP_UNARY
+                    && silu.op_params[0] == sys::ggml_unary_op_GGML_UNARY_OP_SILU as i32
+                    && !silu.src[0].is_null()
+                    && !up.is_null()
+                {
+                    return Some((silu.src[0], up));
+                }
+            }
+        }
+    }
+    None
+}
 
 /// Identified prefill fusion pattern inside a `ggml_cgraph`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,7 +100,14 @@ pub fn fused_swiglu_q4_xdna2(
         let x_chunk = &x[m0 * d_model..(m0 + cm) * d_model];
         let act_in = quantize_activations_i8(x_chunk, cm, d_model, d_model);
 
-        mul_mat_q4_xdna2_i8(w_gate, &act_in, &mut gate_buf[..cm * d_ff], d_ff, d_model, d_ff);
+        mul_mat_q4_xdna2_i8(
+            w_gate,
+            &act_in,
+            &mut gate_buf[..cm * d_ff],
+            d_ff,
+            d_model,
+            d_ff,
+        );
         mul_mat_q4_xdna2_i8(w_up, &act_in, &mut up_buf[..cm * d_ff], d_ff, d_model, d_ff);
 
         // In-place SiLU(gate) * up inside the L2-resident chunk buffer
@@ -86,8 +143,8 @@ mod tests {
         for row in 0..n {
             for tk in 0..kt {
                 let tile = &mut tiles[(row / 64) * kt + tk];
-                tile.set_group_params(row % 64, 0, 0.015625, -0.125);
-                tile.set_group_params(row % 64, 1, 0.015625, -0.125);
+                tile.set_q4_0_scale(row % 64, 0, 0x2400);
+                tile.set_q4_0_scale(row % 64, 1, 0x2400);
                 for lk in 0..64 {
                     tile.set_q(row % 64, lk, ((row * 3 + tk * 7 + lk + seed) % 16) as u8);
                 }
@@ -108,7 +165,16 @@ mod tests {
             .collect();
 
         let mut fused_out = vec![0.0f32; m * d_model];
-        fused_swiglu_q4_xdna2(&x, &w_gate, &w_up, &w_down, &mut fused_out, m, d_model, d_ff);
+        fused_swiglu_q4_xdna2(
+            &x,
+            &w_gate,
+            &w_up,
+            &w_down,
+            &mut fused_out,
+            m,
+            d_model,
+            d_ff,
+        );
 
         // Unfused reference
         let act_in = quantize_activations_i8(&x, m, d_model, d_model);

@@ -86,7 +86,7 @@ cd ../..
 
    just build-kernels-image
    ```
-   Everyday Rust and `llama.cpp` builds (`just build-rust`, `just build-llama`) do not require this image. When compiling or modifying AIE2P kernels in `kernels/aie2p/`, run `just build-kernels` to emit `.xclbin` + `insts.bin` into `~/.cache/ggml-xdna/kernels/`.
+    Everyday Rust and `llama.cpp` builds (`just build-rust`, `just build-llama`) do not require this image. `just build-kernels` writes `catalog.json`, `.xclbin`, `.pdi`, and instruction binaries to `~/.cache/ggml-xdna/kernels/`.
 
 ---
 
@@ -100,6 +100,8 @@ just build-llama
 ```
 
 You should see your AMD Radeon iGPU listed under Vulkan.
+
+After building the catalog and running `just install-plugin`, set `GGML_XDNA_KERNEL_DIR="$HOME/.cache/ggml-xdna/kernels"` and `GGML_XDNA_REPACK=1` when starting `llama.cpp` with `-dev Vulkan0`. `GGML_XDNA_TRACE=1` logs completed NPU prefill dispatches. Prefill uses the NPU for cataloged shapes in full 64-token blocks; decode runs on Vulkan.
 
 ## 5. Download Test Models (Local Only — Do Not Commit)
 

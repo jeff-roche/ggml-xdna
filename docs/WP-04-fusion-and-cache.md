@@ -15,7 +15,18 @@ Eliminate `.xclbin` reload overhead across layer shapes, remove load-time repack
    * Pattern-match `RMSNorm -> Q/K/V` and `SwiGLU (gate_proj, up_proj, silu, mul, down_proj)` inside `graph_compute()`.
    * Keep intermediate prefill activations in AIE2P L2 MemTile SRAM instead of round-tripping through LPDDR5X.
 4. **Power & Telemetry Harness (`tools/interop-bench/`)**
-   * Logs package power and Joules/token from `/sys/class/powercap/intel-rapl` and `amdgpu` hwmon sensors during `llama-bench` sweeps (`pp512`, `pp2048`, `pp8192`, `tg128`).
+    * Logs package power and Joules/token from `/sys/class/powercap/intel-rapl` and `amdgpu` hwmon sensors during `llama-bench` sweeps (`pp512`, `pp2048`, `pp8192`, `tg128`).
+
+## Fusion catalog
+
+`just --set kernel_out_dir "$HOME/.cache/ggml-xdna/kernels/fusion" build-kernels --swiglu`
+builds one native PDI with the projection, RMSNorm and SwiGLU sequences.
+Set `GGML_XDNA_KERNEL_DIR` to that directory to use the catalog.
+The fused paths cover weighted width-2048 RMSNorm feeding eligible Q/K/V
+projections, and width-2048, hidden-5632 SwiGLU, as used by TinyLlama 1.1B.
+SwiGLU keeps its packed intermediate in MemTile SRAM. RMSNorm writes Q8_1
+directly to native scratch for consumption by the projections. The host
+does not repack those normalized activations.
 
 ## Exit Criteria
 - [ ] Cold-start load time for `Qwen3.8-27B-UD-Q4_K_M.gguf` drops by >= `50%` with `GGML_XDNA_CACHE_WEIGHTS=1`.

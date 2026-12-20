@@ -19,9 +19,25 @@ aligned_n = "Q4_XDNA2_ALIGNED"
 [export]
 include = [
     "Q4Xdna2Tile",
+    "Q4Xdna2ActivationTile",
+    "Q4Xdna2ActivationRow",
+    "Q4Xdna2GemmControl",
     "XdnaVkSlabExport",
     "Q4_XDNA2_TILE_N",
     "Q4_XDNA2_TILE_K",
+    "Q4_XDNA2_TILE_M",
+    "Q4_XDNA2_ACTIVATION_TILE_VALUES",
+    "Q4_XDNA2_ACTIVATION_TILE_BYTES",
+    "Q4_XDNA2_ACTIVATION_TILE_VERSION",
+    "Q4_XDNA2_GEMM_RUNTIME_VERSION",
+    "Q4_XDNA2_GEMM_CONTROL_BYTES",
+    "Q4_XDNA2_GEMM_ROW_ACTIVATIONS",
+    "Q4_XDNA2_ACTIVATION_ROW_BYTES",
+    "Q4_XDNA2_RMS_WIDTH",
+    "Q4_XDNA2_RMS_VERSION",
+    "Q4_XDNA2_SWIGLU_WIDTH",
+    "Q4_XDNA2_SWIGLU_HIDDEN",
+    "Q4_XDNA2_SWIGLU_VERSION",
     "Q4_XDNA2_MICRO_N",
     "Q4_XDNA2_MICRO_K",
     "Q4_XDNA2_GROUP_SIZE",
@@ -29,11 +45,19 @@ include = [
     "Q4_XDNA2_QWEIGHTS_BYTES",
     "Q4_XDNA2_TILE_BYTES",
     "Q4_XDNA2_TILE_ALIGN",
+    "Q4_XDNA2_TILE_VERSION",
+    "Q4_XDNA2_Q4_K_TAG",
+    "Q4_XDNA2_MULTIPLIER_MASK",
+    "Q4_XDNA2_MIN_MULTIPLIER_SHIFT",
     "XDNA_VK_ABI_MAGIC",
     "XDNA_VK_ABI_VERSION",
     "XDNA_VK_FLAG_Q4_XDNA2",
+    "XDNA_VK_FLAG_NPU_MAPPABLE",
 ]
 
 [export.rename]
 "Q4Xdna2Tile" = "q4_xdna2_tile_t"
+"Q4Xdna2ActivationTile" = "q4_xdna2_activation_tile_t"
+"Q4Xdna2ActivationRow" = "q4_xdna2_activation_row_t"
+"Q4Xdna2GemmControl" = "q4_xdna2_gemm_control_t"
 "XdnaVkSlabExport" = "xdna_vk_slab_export_t"

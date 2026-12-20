@@ -23,6 +23,10 @@ pub struct DrmSyncobj {
 }
 
 impl DrmSyncobj {
+    pub(crate) fn from_owned_handle(drm_fd: RawFd, handle: u32) -> Self {
+        Self { drm_fd, handle }
+    }
+
     /// Creates a new DRM syncobj on `drm_fd` (e.g., `/dev/accel/accel0` or `/dev/dri/renderD128`).
     pub fn create(drm_fd: RawFd, signaled: bool) -> Result<Self> {
         let mut req = sys::drm_syncobj_create {

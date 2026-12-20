@@ -37,11 +37,25 @@ RUN pip install --upgrade pip wheel setuptools numpy && \
     pip install llvm-aie \
       -f "https://github.com/Xilinx/llvm-aie/releases/expanded_assets/nightly"
 
-# Ensure Peano (llvm-aie) and mlir-aie binaries are on PATH
-RUN MLIR_AIE_DIR=$(python3 -c 'import mlir_aie, pathlib; print(pathlib.Path(mlir_aie.__file__).parent)') && \
-    PEANO_DIR=$(python3 -c 'import llvm_aie, pathlib; print(pathlib.Path(llvm_aie.__file__).parent)') && \
-    ln -sf "${MLIR_AIE_DIR}/bin/"* /usr/local/bin/ 2>/dev/null || true && \
-    ln -sf "${PEANO_DIR}/bin/"* /usr/local/bin/ 2>/dev/null || true
+# The LLVM-AIE wheel installs binaries in site-packages/llvm-aie, not an importable module.
+RUN SITE_PACKAGES=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))') && \
+    PEANO_BIN="${SITE_PACKAGES}/llvm-aie/bin" && \
+    test -x "${PEANO_BIN}/clang++" && \
+    ln -sf "${PEANO_BIN}/"* /usr/local/bin/ && \
+    command -v aie-opt && \
+    (command -v aiecc || command -v aiecc.py) && \
+    clang++ --print-targets | grep -w aie2p
+
+# Build the standalone packager from the MLIR-AIE 1.5.0 release sources.
+ARG HRX_PACKAGER_REV=a08e3aba76a1232724acee81e4436e57110f695f
+RUN mkdir /tmp/hrx-xclbinutil && \
+    curl -fsSL "https://codeload.github.com/Xilinx/mlir-aie/tar.gz/${HRX_PACKAGER_REV}" -o /tmp/mlir-aie.tar.gz && \
+    tar -xzf /tmp/mlir-aie.tar.gz -C /tmp/hrx-xclbinutil --strip-components=2 \
+        "mlir-aie-${HRX_PACKAGER_REV}/third_party/hrx-xclbinutil" && \
+    cmake -S /tmp/hrx-xclbinutil/hrx-xclbinutil -B /tmp/hrx-xclbinutil/build -G Ninja -DCMAKE_BUILD_TYPE=Release && \
+    cmake --build /tmp/hrx-xclbinutil/build --target hrx-xclbinutil -j 4 && \
+    install /tmp/hrx-xclbinutil/build/tools/hrx-xclbinutil /usr/local/bin/xclbinutil && \
+    rm -rf /tmp/hrx-xclbinutil /tmp/mlir-aie.tar.gz
 
 WORKDIR /workspace
 ENTRYPOINT ["/bin/bash", "-c"]

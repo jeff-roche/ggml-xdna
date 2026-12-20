@@ -5,6 +5,7 @@ pub mod bo_window;
 pub mod device;
 pub mod dma_patch;
 pub mod error;
+pub mod gemm;
 pub mod syncobj;
 pub mod sys;
 
@@ -13,6 +14,7 @@ pub use device::{
     dmabuf_sync, mmap_fd, AieMetadata, BoInfo, FirmwareVersion, MmapRegion, ResourceInfo,
     XdnaDevice, DEFAULT_DEVICE_PATH,
 };
-pub use dma_patch::{DynamicDmaPatcher, GemmDispatchParams, PatchedDmaInsts};
+pub use dma_patch::RuntimeGemmShape;
 pub use error::{Result, XdnaError};
+pub use gemm::{GemmKernel, SharedBo};
 pub use syncobj::DrmSyncobj;

@@ -1,32 +1,32 @@
-//! Package power and Joules/token telemetry harness reading
-//! `/sys/class/powercap/intel-rapl` and `amdgpu` hwmon sensors.
+//! Power and energy per llama-bench workload.
 
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::io::{self, BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-fn find_rapl_energy_path() -> Option<PathBuf> {
-    let p = PathBuf::from("/sys/class/powercap/intel-rapl:0/energy_uj");
-    if p.exists() && fs::read_to_string(&p).is_ok() {
-        return Some(p);
-    }
-    None
-}
+const RAPL: &str = "/sys/class/powercap/intel-rapl:0";
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(50);
 
 fn find_amdgpu_power_path() -> Option<PathBuf> {
-    for card in 0..4 {
-        let hwmon_dir = PathBuf::from(format!("/sys/class/drm/card{card}/device/hwmon"));
-        if let Ok(entries) = fs::read_dir(hwmon_dir) {
-            for entry in entries.flatten() {
-                for name in ["power1_average", "power1_input"] {
-                    let cand = entry.path().join(name);
-                    if cand.exists() && fs::read_to_string(&cand).is_ok() {
-                        return Some(cand);
-                    }
+    for card in fs::read_dir("/sys/class/drm").ok()?.flatten() {
+        let hwmon_dir = card.path().join("device/hwmon");
+        let Ok(entries) = fs::read_dir(hwmon_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !fs::read_to_string(entry.path().join("name"))
+                .is_ok_and(|name| name.trim() == "amdgpu")
+            {
+                continue;
+            }
+            for name in ["power1_average", "power1_input"] {
+                let path = entry.path().join(name);
+                if read_u64(&path).is_some() {
+                    return Some(path);
                 }
             }
         }
@@ -34,81 +34,185 @@ fn find_amdgpu_power_path() -> Option<PathBuf> {
     None
 }
 
-fn read_u64(path: &PathBuf) -> Option<u64> {
-    fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
+fn read_u64(path: &Path) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-/// Runs `llama-bench` on `model_path` while sampling package/iGPU power and
-/// prints average Watts and Joules/token.
-pub fn run_telemetry_sweep(llama_bench: &str, plugin_so: &str, model_path: &str) -> Result<(), String> {
-    let rapl_path = find_rapl_energy_path();
+struct Measurement {
+    start: Instant,
+    end: Instant,
+    tokens: u64,
+    name: String,
+    package_uj: Option<u64>,
+}
+
+fn read_measurements(
+    stderr: impl BufRead,
+    package: &Path,
+    energy_range: Option<u64>,
+) -> io::Result<Vec<Measurement>> {
+    let mut measurements = Vec::new();
+    let mut start = None;
+    for line in stderr.lines() {
+        let line = line?;
+        let now = Instant::now();
+        // Progress is emitted inside the timed run; the JSONL row follows synchronization.
+        if line.starts_with("llama-bench: benchmark ")
+            && (line.contains(": prompt run 1/1") || line.contains(": generation run 1/1"))
+        {
+            start = Some((now, read_u64(package)));
+        } else if line.starts_with('{') {
+            let row: serde_json::Value = serde_json::from_str(&line)?;
+            let Some((begin, energy_start)) = start.take() else {
+                return Err(io::Error::other("missing llama-bench progress marker"));
+            };
+            let prompt = row["n_prompt"].as_u64().unwrap_or_default();
+            let decode = row["n_gen"].as_u64().unwrap_or_default();
+            let name = if prompt > 0 {
+                format!("pp{prompt}")
+            } else {
+                format!("tg{decode}")
+            };
+            let package_uj = energy_start
+                .zip(read_u64(package))
+                .and_then(|(before, after)| {
+                    after
+                        .checked_sub(before)
+                        .or_else(|| energy_range?.checked_sub(before)?.checked_add(after))
+                });
+            measurements.push(Measurement {
+                start: begin,
+                end: now,
+                tokens: prompt + decode,
+                name,
+                package_uj,
+            });
+        } else {
+            eprintln!("{line}");
+        }
+    }
+    Ok(measurements)
+}
+
+pub fn run_telemetry_sweep(
+    llama_bench: &str,
+    plugin_so: &str,
+    model_path: &str,
+) -> Result<(), String> {
+    let package = Path::new(RAPL).join("energy_uj");
+    let energy_range = read_u64(&Path::new(RAPL).join("max_energy_range_uj"));
     let gpu_path = find_amdgpu_power_path();
-    println!(
-        "[Telemetry] Sensors: RAPL={:?}, amdgpu_hwmon={:?}",
-        rapl_path, gpu_path
+    let gpu_label = gpu_path
+        .as_ref()
+        .and_then(|path| fs::read_to_string(path.with_file_name("power1_label")).ok());
+    eprintln!(
+        "[Telemetry] Package RAPL: {}; amdgpu hwmon: {} ({})",
+        if read_u64(&package).is_some() {
+            "available"
+        } else {
+            "unavailable"
+        },
+        gpu_path
+            .as_deref()
+            .and_then(Path::to_str)
+            .unwrap_or("unavailable"),
+        gpu_label.as_deref().map(str::trim).unwrap_or("no label"),
     );
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_bg = Arc::clone(&stop);
-    let gpu_bg = gpu_path.clone();
-
+    let mut child = Command::new(llama_bench)
+        .env("GGML_BACKEND_PATH", plugin_so)
+        .args([
+            "-m",
+            model_path,
+            "-dev",
+            "Vulkan0",
+            "-ngl",
+            "999",
+            "-lm",
+            "mmap",
+            "-p",
+            "512,2048,8192",
+            "-n",
+            "128",
+            "-b",
+            "512",
+            "-ub",
+            "512",
+            "-r",
+            "1",
+            "--no-warmup",
+            "--progress",
+            "-o",
+            "jsonl",
+            "-oe",
+            "jsonl",
+        ])
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run llama-bench: {e}"))?;
+    let (stop, stopped) = mpsc::channel::<()>();
     let sampler = thread::spawn(move || {
-        let mut watts = Vec::new();
-        while !stop_bg.load(Ordering::Relaxed) {
-            if let Some(ref p) = gpu_bg {
-                if let Some(uw) = read_u64(p) {
-                    watts.push(uw as f64 / 1_000_000.0);
+        let mut samples = Vec::new();
+        if let Some(path) = gpu_path {
+            loop {
+                if let Some(uw) = read_u64(&path) {
+                    samples.push((Instant::now(), uw as f64 / 1_000_000.0));
+                }
+                if !matches!(
+                    stopped.recv_timeout(SAMPLE_INTERVAL),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    break;
                 }
             }
-            thread::sleep(Duration::from_millis(50));
         }
-        watts
+        samples
     });
-
-    let e0 = rapl_path.as_ref().and_then(read_u64);
-    let t0 = Instant::now();
-
-    let output = Command::new(llama_bench)
-        .env("GGML_BACKEND_PATH", plugin_so)
-        .args(["-m", model_path, "-p", "512,2048", "-n", "128", "-r", "1"])
-        .output()
-        .map_err(|e| format!("failed to run llama-bench: {e}"))?;
-
-    let elapsed_s = t0.elapsed().as_secs_f64();
-    let e1 = rapl_path.as_ref().and_then(read_u64);
-    stop.store(true, Ordering::Relaxed);
-    let gpu_samples = sampler.join().unwrap_or_default();
-
-    println!("{}", String::from_utf8_lossy(&output.stdout));
-    if !output.status.success() {
+    let measurements = read_measurements(
+        BufReader::new(child.stderr.take().unwrap()),
+        &package,
+        energy_range,
+    );
+    if measurements.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait();
+    let _ = stop.send(());
+    let samples = sampler.join().map_err(|_| "power sampler failed")?;
+    let measurements = measurements.map_err(|e| format!("reading benchmark results: {e}"))?;
+    let status = status.map_err(|e| format!("waiting for llama-bench: {e}"))?;
+    if !status.success() || measurements.len() != 4 {
         return Err(format!(
-            "llama-bench failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+            "llama-bench: {status}; {} workloads reported",
+            measurements.len()
         ));
     }
-
-    let total_tokens = (512 + 2048 + 128) as f64;
-    if let (Some(u0), Some(u1)) = (e0, e1) {
-        let joules = (u1.saturating_sub(u0)) as f64 / 1_000_000.0;
-        println!(
-            "[Telemetry] RAPL Package: {:.2} W avg, {:.2} J total ({:.4} J/token over {:.1}s)",
-            joules / elapsed_s,
-            joules,
-            joules / total_tokens,
-            elapsed_s
-        );
+    for measurement in measurements {
+        let elapsed = (measurement.end - measurement.start).as_secs_f64();
+        let tokens = measurement.tokens as f64;
+        if let Some(uj) = measurement.package_uj {
+            let joules = uj as f64 / 1_000_000.0;
+            eprintln!(
+                "[Telemetry] {} package RAPL: {:.2} W, {:.2} J, {:.4} J/token",
+                measurement.name,
+                joules / elapsed,
+                joules,
+                joules / tokens,
+            );
+        }
+        let (watts, count) = samples
+            .iter()
+            .filter(|(when, _)| (measurement.start..=measurement.end).contains(when))
+            .fold((0.0, 0), |(sum, count), (_, watts)| {
+                (sum + watts, count + 1)
+            });
+        if count > 0 {
+            let watts = watts / f64::from(count);
+            let joules = watts * elapsed;
+            eprintln!(
+                "[Telemetry] {} amdgpu hwmon estimate: {:.2} W, {:.2} J, {:.4} J/token ({} samples)",
+                measurement.name, watts, joules, joules / tokens, count,
+            );
+        }
     }
-    if !gpu_samples.is_empty() {
-        let avg_w = gpu_samples.iter().sum::<f64>() / (gpu_samples.len() as f64);
-        let joules = avg_w * elapsed_s;
-        println!(
-            "[Telemetry] amdgpu hwmon: {:.2} W avg ({} samples), {:.2} J est ({:.4} J/token)",
-            avg_w,
-            gpu_samples.len(),
-            joules,
-            joules / total_tokens
-        );
-    }
-
     Ok(())
 }

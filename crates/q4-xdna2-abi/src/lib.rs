@@ -13,6 +13,24 @@ use half::f16;
 pub const Q4_XDNA2_TILE_N: usize = 64;
 /// Super-tile columns (reduction dimension K).
 pub const Q4_XDNA2_TILE_K: usize = 64;
+/// Super-tile tokens (input dimension M).
+pub const Q4_XDNA2_TILE_M: usize = 64;
+/// INT8 elements per activation tile (64 * 64).
+pub const Q4_XDNA2_ACTIVATION_TILE_VALUES: usize = 4096;
+/// Byte size of one activation tile: int8 activations and FP32 Q8_1 metadata.
+pub const Q4_XDNA2_ACTIVATION_TILE_BYTES: usize = 5120;
+/// DMA activation format version, independent of the weight format version.
+pub const Q4_XDNA2_ACTIVATION_TILE_VERSION: u32 = 2;
+/// Version of the runtime-shaped GEMM instruction template and control block.
+pub const Q4_XDNA2_GEMM_RUNTIME_VERSION: u32 = 1;
+pub const Q4_XDNA2_GEMM_CONTROL_BYTES: usize = 64;
+/// Projection input order emitted by the NPU RMSNorm worker.
+pub const Q4_XDNA2_GEMM_ROW_ACTIVATIONS: u32 = 1;
+pub const Q4_XDNA2_RMS_WIDTH: usize = 2048;
+pub const Q4_XDNA2_RMS_VERSION: u32 = 1;
+pub const Q4_XDNA2_SWIGLU_WIDTH: usize = 2048;
+pub const Q4_XDNA2_SWIGLU_HIDDEN: usize = 5632;
+pub const Q4_XDNA2_SWIGLU_VERSION: u32 = 1;
 /// Inner AIE2P micro-block rows.
 pub const Q4_XDNA2_MICRO_N: usize = 8;
 /// Inner AIE2P micro-block columns.
@@ -27,13 +45,54 @@ pub const Q4_XDNA2_QWEIGHTS_BYTES: usize = 2048;
 pub const Q4_XDNA2_TILE_BYTES: usize = 2560;
 /// Alignment in bytes of `Q4Xdna2Tile`.
 pub const Q4_XDNA2_TILE_ALIGN: usize = 256;
+/// Version of the quantization metadata in `Q4Xdna2Tile`.
+pub const Q4_XDNA2_TILE_VERSION: u32 = 2;
+/// Marks the first coefficient word of a Q4_K row.
+pub const Q4_XDNA2_Q4_K_TAG: u16 = 0x8000;
+/// Mask and shift for the two unsigned six-bit Q4_K multipliers in each coefficient word.
+pub const Q4_XDNA2_MULTIPLIER_MASK: u16 = 0x3F;
+pub const Q4_XDNA2_MIN_MULTIPLIER_SHIFT: u32 = 6;
 
 /// Magic number for `XdnaVkSlabExport` ("XDNA").
 pub const XDNA_VK_ABI_MAGIC: u32 = 0x5844_4E41;
 /// ABI version for `XdnaVkSlabExport`.
-pub const XDNA_VK_ABI_VERSION: u32 = 1;
+pub const XDNA_VK_ABI_VERSION: u32 = 2;
 /// Flag bit 0: tensor weights are repacked into `Q4_XDNA2` super-tiles.
 pub const XDNA_VK_FLAG_Q4_XDNA2: u32 = 1 << 0;
+/// Storage backed by amdxdna shmem pages, usable by the NPU's SVA mappings.
+pub const XDNA_VK_FLAG_NPU_MAPPABLE: u32 = 1 << 1;
+
+/// DMA payload for one 64-token by 64-activation block. Metadata is stored as
+/// binary16-rounded Q8_1 scales and scaled sums, widened to FP32 for AIE.
+#[repr(C)]
+pub struct Q4Xdna2ActivationTile {
+    pub values: [i8; Q4_XDNA2_ACTIVATION_TILE_VALUES],
+    pub scales: [f32; Q4_XDNA2_GROUPS_PER_TILE],
+    pub scaled_sums: [f32; Q4_XDNA2_GROUPS_PER_TILE],
+}
+
+/// One row of an NPU-packed activation tile. The DMA transposes complete rows
+/// from the normalization worker into K-tile order.
+#[repr(C)]
+pub struct Q4Xdna2ActivationRow {
+    pub values: [i8; Q4_XDNA2_TILE_K],
+    pub scales: [f32; 2],
+    pub scaled_sums: [f32; 2],
+}
+
+pub const Q4_XDNA2_ACTIVATION_ROW_BYTES: usize = 80;
+const _: () = assert!(size_of::<Q4Xdna2ActivationRow>() == Q4_XDNA2_ACTIVATION_ROW_BYTES);
+
+/// Shape header at the start of the runtime GEMM activation BO.
+#[repr(C)]
+pub struct Q4Xdna2GemmControl {
+    pub k_tiles: u32,
+    pub n_tiles: u32,
+    pub input_layout: u32,
+    pub reserved: [u32; 13],
+}
+
+const _: () = assert!(size_of::<Q4Xdna2GemmControl>() == Q4_XDNA2_GEMM_CONTROL_BYTES);
 
 /// Canonical 64x64 `Q4_XDNA2` super-tile shared zero-copy between
 /// AMD XDNA 2 (AIE2P) NPU prefill and RDNA 3.5 Vulkan decode.
@@ -43,12 +102,13 @@ pub const XDNA_VK_FLAG_Q4_XDNA2: u32 = 1 << 0;
 ///   micro-block order `(mb_n * 8 + mb_k)`, each 32 bytes. Within each micro-block,
 ///   elements are row-major `(in_n, in_k)` with 2 unsigned 4-bit nibbles per byte
 ///   (low nibble = even `in_k`, high nibble = odd `in_k`).
-/// - `scales` (offset 2048, 256 bytes): 128 IEEE-754 `f16` scale values (`u16` bits),
-///   indexed by `local_n * 2 + (local_k / 32)`.
-/// - `mins` (offset 2304, 256 bytes): 128 IEEE-754 `f16` min/zero-point offset values
-///   (`u16` bits), indexed by `local_n * 2 + (local_k / 32)`.
+/// - `scales` (offset 2048, 256 bytes): two IEEE-754 binary16 factors per row.
+///   These are the two group scales for Q4_0, or the shared `d`, `dmin` for Q4_K.
+/// - `mins` (offset 2304, 256 bytes): two coefficient words per row, zero for Q4_0.
+///   For Q4_K, each word contains `sc` in bits 0–5 and `m` in bits 6–11.
+///   Bit 15 of the first word tags the row as Q4_K; other high bits are reserved.
 ///
-/// Dequantization: `w = (q as f32) * f16::from_bits(scale).to_f32() + f16::from_bits(min).to_f32()`
+/// Dequantization in FP32: Q4_0 `(q - 8) * d`; Q4_K `q * (d * sc) - dmin * m`.
 #[repr(C, align(256))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Q4Xdna2Tile {
@@ -94,31 +154,60 @@ impl Q4Xdna2Tile {
         }
     }
 
-    /// Sets the `(scale, min)` affine parameters (as `f32`, stored as IEEE-754 `f16` bits)
-    /// for tile-local row `local_n` (`0..64`) and group `g_k` (`0` for `k in 0..32`, `1` for `k in 32..64`).
+    /// Stores the original binary16 scale for a Q4_0 group.
     #[inline]
-    pub fn set_group_params(&mut self, local_n: usize, g_k: usize, scale: f32, min: f32) {
+    pub fn set_q4_0_scale(&mut self, local_n: usize, g_k: usize, d_bits: u16) {
         let idx = group_index(local_n, g_k);
-        self.scales[idx] = f16::from_f32(scale).to_bits();
-        self.mins[idx] = f16::from_f32(min).to_bits();
+        self.scales[idx] = d_bits;
+        self.mins[idx] = 0;
     }
 
-    /// Sets the raw IEEE-754 `f16` bit patterns for `(scale_bits, min_bits)`.
+    /// Stores the original binary16 factors and six-bit multipliers for a Q4_K row.
     #[inline]
-    pub fn set_group_params_bits(&mut self, local_n: usize, g_k: usize, scale_bits: u16, min_bits: u16) {
-        let idx = group_index(local_n, g_k);
-        self.scales[idx] = scale_bits;
-        self.mins[idx] = min_bits;
+    pub fn set_q4_k_row(&mut self, local_n: usize, d: u16, dmin: u16, sc: [u8; 2], m: [u8; 2]) {
+        let idx = group_index(local_n, 0);
+        self.scales[idx] = d;
+        self.scales[idx + 1] = dmin;
+        for group in 0..2 {
+            debug_assert!(sc[group] < 64 && m[group] < 64);
+            self.mins[idx + group] = u16::from(sc[group]) | (u16::from(m[group]) << Q4_XDNA2_MIN_MULTIPLIER_SHIFT);
+        }
+        self.mins[idx] |= Q4_XDNA2_Q4_K_TAG;
+    }
+
+    /// Returns the original six-bit scale and minimum multipliers for a Q4_K group.
+    #[inline]
+    pub fn q4_k_multipliers(&self, local_n: usize, g_k: usize) -> (u8, u8) {
+        let packed = self.mins[group_index(local_n, g_k)];
+        let sc = packed & Q4_XDNA2_MULTIPLIER_MASK;
+        let m = (packed >> Q4_XDNA2_MIN_MULTIPLIER_SHIFT) & Q4_XDNA2_MULTIPLIER_MASK;
+        (sc as u8, m as u8)
+    }
+
+    /// Returns the two group scales and offsets for the affine dot-product epilogue.
+    #[inline]
+    pub fn row_group_params(&self, local_n: usize) -> ([f32; 2], [f32; 2]) {
+        let idx = group_index(local_n, 0);
+        let d0 = f16::from_bits(self.scales[idx]).to_f32();
+        let d1 = f16::from_bits(self.scales[idx + 1]).to_f32();
+        if self.mins[idx] & Q4_XDNA2_Q4_K_TAG == 0 {
+            return ([d0, d1], [-8.0 * d0, -8.0 * d1]);
+        }
+        let (sc0, m0) = self.q4_k_multipliers(local_n, 0);
+        let (sc1, m1) = self.q4_k_multipliers(local_n, 1);
+        (
+            [d0 * f32::from(sc0), d0 * f32::from(sc1)],
+            [-d1 * f32::from(m0), -d1 * f32::from(m1)],
+        )
     }
 
     /// Dequantizes a single element at tile-local `(local_n, local_k)` to `f32`.
     #[inline]
     pub fn dequantize_elem(&self, local_n: usize, local_k: usize) -> f32 {
         let q = self.get_q(local_n, local_k) as f32;
-        let idx = group_index(local_n, local_k / Q4_XDNA2_GROUP_SIZE);
-        let scale = f16::from_bits(self.scales[idx]).to_f32();
-        let min = f16::from_bits(self.mins[idx]).to_f32();
-        q * scale + min
+        let (scale, min) = self.row_group_params(local_n);
+        let group = local_k / Q4_XDNA2_GROUP_SIZE;
+        q * scale[group] + min[group]
     }
 }
 
@@ -199,6 +288,9 @@ pub const fn group_index(local_n: usize, g_k: usize) -> usize {
 
 // Compile-time ABI layout invariants (WP-01 exit criteria).
 const _: () = {
+    assert!(size_of::<Q4Xdna2ActivationTile>() == Q4_XDNA2_ACTIVATION_TILE_BYTES);
+    assert!(offset_of!(Q4Xdna2ActivationTile, scales) == 4096);
+    assert!(offset_of!(Q4Xdna2ActivationTile, scaled_sums) == 4608);
     assert!(size_of::<Q4Xdna2Tile>() == 2560);
     assert!(align_of::<Q4Xdna2Tile>() == 256);
     assert!(offset_of!(Q4Xdna2Tile, qweights) == 0);
@@ -266,8 +358,7 @@ mod tests {
 
         let mut tile = Q4Xdna2Tile::zeroed();
         let row = 7;
-        let d = f16::from_bits(d_bits).to_f32();
-        tile.set_group_params(row, 0, d, -8.0 * d);
+        tile.set_q4_0_scale(row, 0, d_bits);
         for i in 0..16 {
             tile.set_q(row, i, qs[i] & 0x0F);
             tile.set_q(row, i + 16, (qs[i] >> 4) & 0x0F);
@@ -288,36 +379,27 @@ mod tests {
     /// In Q4_K: w = d * sc * q - dmin * m, where q in 0..15, sc/m in 0..63.
     #[test]
     fn test_q4_k_subblock_roundtrip() {
-        let d = f16::from_f32(0.03125).to_f32();
-        let dmin = f16::from_f32(0.015625).to_f32();
+        let d = f16::from_bits(0x1409);
+        let dmin = f16::from_bits(0x1c01);
         let sc = 19u8;
         let m = 7u8;
 
-        let eff_scale = d * (sc as f32);
-        let eff_min = -(dmin * (m as f32));
+        let eff_scale = d.to_f32() * f32::from(sc);
+        let eff_min = -dmin.to_f32() * f32::from(m);
 
         let mut tile = Q4Xdna2Tile::zeroed();
         let row = 42;
-        let g_k = 1; // k in 32..64
-        tile.set_group_params(row, g_k, eff_scale, eff_min);
+        tile.set_q4_k_row(row, d.to_bits(), dmin.to_bits(), [0, sc], [0, m]);
 
         for i in 0..32 {
             let q = ((i * 5 + 3) % 16) as u8;
             tile.set_q(row, 32 + i, q);
         }
 
-        let scale_f16 = f16::from_f32(eff_scale).to_f32();
-        let min_f16 = f16::from_f32(eff_min).to_f32();
         for i in 0..32 {
             let q = ((i * 5 + 3) % 16) as f32;
-            let expected_exact = q * eff_scale + eff_min;
-            let expected_f16 = q * scale_f16 + min_f16;
             let got = tile.dequantize_elem(row, 32 + i);
-            assert_eq!(got, expected_f16);
-            assert!(
-                (got - expected_exact).abs() <= 1e-4,
-                "Q4_K mismatch at i={i}: got={got}, expected={expected_exact}"
-            );
+            assert_eq!(got, q * eff_scale + eff_min, "Q4_K mismatch at i={i}");
         }
     }
 }

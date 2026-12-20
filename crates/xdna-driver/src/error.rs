@@ -33,6 +33,18 @@ pub enum XdnaError {
         #[source]
         source: std::io::Error,
     },
+
+    #[error("invalid NPU buffer or kernel: {0}")]
+    InvalidKernel(&'static str),
+
+    #[error("NPU command did not complete successfully (ERT state {0})")]
+    CommandState(u32),
+
+    #[error("NPU queue did not quiesce: {source}")]
+    Unquiesced {
+        #[source]
+        source: Box<XdnaError>,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, XdnaError>;

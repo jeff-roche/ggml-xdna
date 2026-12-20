@@ -1,7 +1,7 @@
 From a80e7300cbc6ab841dd52fa6fcc2f7e831fa3a29 Mon Sep 17 00:00:00 2001
 From: Jeff Roche <jwroche44@gmail.com>
 Date: Fri, 18 Dec 2026 22:35:55 -0500
-Subject: [PATCH 3/3] vk: autoload sibling libggml-xdna.so from
+Subject: [PATCH 3/4] vk: autoload sibling libggml-xdna.so from
  ggml_backend_vk_reg
 
 ---

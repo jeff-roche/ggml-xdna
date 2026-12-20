@@ -40,27 +40,29 @@ ggml-xdna/
 * **Super-Tile Geometry:** `TILE_N = 64`, `TILE_K = 64` (tile-major storage: `tile_idx = tn * (K / 64) + tk`).
 * **Inner Micro-Block Layout:** 64 inner `8x8` AIE2P micro-blocks per super-tile (32 bytes each = 2,048 bytes). Unsigned 4-bit weights packed 2 nibbles/byte (low nibble = even element, high nibble = odd element).
 * **Quantization Scheme:** Affine group quantization, `GROUP_SIZE = 32` (`128` groups per `64x64` tile), stored Structure-of-Arrays (SoA) after the weight nibbles:
-  * `scales: [u16; 128]` (IEEE-754 `f16` bits)
-  * `mins: [u16; 128]` (IEEE-754 `f16` bits)
-  * Dequantization formula: `w = (q as f32) * f16(scale) + f16(min)`
+  * `scales: [u16; 128]` at byte 2048: two IEEE-754 binary16 factors per row.
+  * `mins: [u16; 128]` at byte 2304: two coefficient words per row. Zero denotes Q4_0; a Q4_K row has bit 15 set in the first word. Each Q4_K word stores its group's six-bit scale multiplier in bits 0–5 and minimum multiplier in bits 6–11.
+  * Compute the effective scale and minimum in FP32 from the stored factors.
 * **Total Tile Size:** `2048 + 256 + 256 = 2560 bytes` (exact multiple of 256 bytes; `5.0 bits/weight`).
 * **Lossless GGUF Mapping:**
-  * `Q4_K`: `Q4_K` uses 32-element sub-blocks with `(scale, min)` -> maps 1:1 into `G = 32` affine groups with zero requantization loss.
-  * `Q4_0`: 32-element symmetric blocks (`q_signed = q_u4 - 8`) -> maps losslessly via `scale = d`, `min = -8.0 * d`.
+  * `Q4_K`: Each tile row stores the original shared binary16 `d` and `dmin` and its two groups' six-bit multipliers `sc` and `m`. The dequantization formula is `q * (d * sc) - dmin * m`; neither product is rounded to binary16.
+  * `Q4_0`: Each tile row stores the original binary16 `d` for each group. The dequantization formula is `(q - 8) * d`.
 * **Padding Rule:** If `N` or `K` is not a multiple of 64, pad trailing rows/cols with zeros (`q = 0, scale = 0, min = 0`).
+
+Native prefill packs activations in 64-token by 64-element DMA tiles. Each 32-element group uses Vulkan's Q8_1 convention: signed INT8 values, with the scale and scaled sum independently rounded to binary16 and widened to FP32 for the AIE kernel. This activation format is versioned independently of the shared weight layout.
 
 ---
 
 ## 4. Zero-Copy `dma-buf` Memory & Sync Architecture
 
 ### 4.1 Ownership Model
-* **`ggml-vulkan` owns physical memory** via a new `Vulkan_XDNA_Shared` buffer type backed by 1–2 GiB `VkDeviceMemory` slabs allocated with `VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT` (`HOST_VISIBLE | HOST_COHERENT` or explicit flush).
-* **`libggml-xdna.so` imports slabs on demand** via `dlsym(RTLD_DEFAULT, "ggml_vk_export_dmabuf")`.
+* **`ggml-vulkan` owns the slab lifetime** via `Vulkan_XDNA_Shared`. With a native catalog enabled, it imports XDNA shmem-backed `dma-buf` storage for catalog-eligible weights and shared graph buffers, and maps the original fd for CPU access. XDNA and Vulkan access the same bytes. Weights used only by Vulkan can use its regular device memory.
+* **`libggml-xdna.so` imports slabs on demand** through the Vulkan backend registry. The registry works with `RTLD_LOCAL` plugin loading.
 
 ### 4.2 C ABI Between `ggml-vulkan` and `libggml-xdna.so`
 ```c
 #define XDNA_VK_ABI_MAGIC   0x58444E41u // "XDNA"
-#define XDNA_VK_ABI_VERSION 1u
+#define XDNA_VK_ABI_VERSION 2u
 
 typedef struct {
     uint32_t magic;
@@ -69,7 +71,7 @@ typedef struct {
     uint64_t byte_offset;     // tensor offset inside slab
     uint64_t byte_size;       // tensor byte size
     uint32_t syncobj_handle;  // drm_syncobj for timeline handoff
-    uint32_t flags;           // bit 0: is_q4_xdna2_repacked
+    uint32_t flags;           // bit 0: Q4_XDNA2; bit 1: XDNA shmem backing
 } xdna_vk_slab_export_t;
 
 // Exported by patched ggml-vulkan
@@ -83,17 +85,17 @@ bool ggml_vk_export_dmabuf(const void* ggml_buffer, xdna_vk_slab_export_t* out);
 
 ### 4.4 Shared KV Cache Layout
 * Allocated in `Vulkan_XDNA_Shared` using `llama.cpp`'s native contiguous `F16` layout (`[n_embd_k_gqa, n_ctx]` per layer).
-* NPU prefill writes K/V projections directly into this layout and signals the `drm_syncobj` timeline point before Vulkan decode begins.
+* NPU prefill writes projection results directly into the Vulkan compute buffer. The NPU signals its `drm_syncobj` timeline point before Vulkan consumes those results and runs the existing KV-cache updates.
 
 ---
 
 ## 5. Scheduler Routing Policy (`libggml-xdna.so`)
 
-`libggml-xdna.so` registers ahead of `ggml-vulkan` in `ggml_backend_sched`. Its `supports_op(dev, op)` returns `true` ONLY when ALL hold:
-1. `op->op == GGML_OP_MUL_MAT` (WP3) or fused subgraph root (WP4).
+Vulkan keeps graph allocation and scheduling ownership and calls `libggml-xdna.so` through the backend registry for eligible nodes. This preserves the existing tensor allocations for downstream Vulkan ops and allows Vulkan to recompute a failed projection in place. Native GEMM eligibility requires:
+1. `op->op == GGML_OP_MUL_MAT` with a catalog entry for K and N, and contiguous F32 activations and output. The current kernels process full 64-token blocks.
 2. `op->src[1]->ne[1] >= min_prefill_tokens` (default `32`, env `GGML_XDNA_MIN_TOKENS`).
 3. `M * N * K >= min_mac_threshold` (default `32768`).
-4. `op->src[0]` resides in `Vulkan_XDNA_Shared` with `Q4_XDNA2` flag set.
+4. Weights, activations and output reside in XDNA-mappable `Vulkan_XDNA_Shared` buffers; the weight tensor has the `Q4_XDNA2` flag set.
 5. `op->src[0]` is NOT `token_embd.weight` or `output.weight` (LM head stays on Vulkan).
 
 ---

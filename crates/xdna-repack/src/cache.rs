@@ -7,10 +7,10 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use q4_xdna2_abi::{Q4Xdna2Tile, Q4_XDNA2_TILE_BYTES};
+use q4_xdna2_abi::{Q4Xdna2Tile, Q4_XDNA2_TILE_BYTES, Q4_XDNA2_TILE_VERSION};
 
 pub const Q4X_MAGIC: [u8; 4] = *b"Q4X2";
-pub const Q4X_ABI_VERSION: u32 = 1;
+pub const Q4X_ABI_VERSION: u32 = Q4_XDNA2_TILE_VERSION;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

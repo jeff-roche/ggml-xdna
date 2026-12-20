@@ -1,0 +1,925 @@
+use std::arch::x86_64::{__cpuid, _mm_clflush, _mm_mfence};
+use std::collections::{HashMap, HashSet};
+use std::ffi::{c_int, c_void, CStr};
+use std::os::fd::IntoRawFd;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use q4_xdna2_abi::{
+    Q4Xdna2ActivationTile, Q4Xdna2GemmControl, Q4_XDNA2_ACTIVATION_TILE_BYTES,
+    Q4_XDNA2_ACTIVATION_TILE_VERSION, Q4_XDNA2_GEMM_ROW_ACTIVATIONS, Q4_XDNA2_GEMM_RUNTIME_VERSION,
+    Q4_XDNA2_RMS_VERSION, Q4_XDNA2_RMS_WIDTH, Q4_XDNA2_SWIGLU_HIDDEN, Q4_XDNA2_SWIGLU_VERSION,
+    Q4_XDNA2_SWIGLU_WIDTH, Q4_XDNA2_TILE_BYTES, Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_M, Q4_XDNA2_TILE_N,
+    Q4_XDNA2_TILE_VERSION, XDNA_VK_FLAG_NPU_MAPPABLE, XDNA_VK_FLAG_Q4_XDNA2,
+};
+use xdna_driver::gemm::GemmHeap;
+use xdna_driver::{
+    mmap_fd, sys as drm, BoWindowManager, GemmKernel, MappedBo, MmapRegion, RuntimeGemmShape,
+    SharedBo, SlabKey, XdnaDevice, XdnaError,
+};
+
+use crate::{compute::pack_activations_q8_1, global_state, sys, vk_interop};
+
+const RMS_ROW_BYTES: usize = Q4_XDNA2_RMS_WIDTH * std::mem::size_of::<f32>();
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Shape {
+    k: usize,
+    n: usize,
+}
+
+struct Artifact {
+    pdi: PathBuf,
+    instructions: PathBuf,
+    rmsnorm: Option<PathBuf>,
+    swiglu: Option<PathBuf>,
+    columns: u32,
+}
+
+impl Artifact {
+    fn from_manifest(path: &std::path::Path, entry: &serde_json::Value) -> Option<Self> {
+        let rmsnorm = if let Some(rms) = entry.get("rmsnorm") {
+            if rms["version"].as_u64()? != u64::from(Q4_XDNA2_RMS_VERSION)
+                || rms["width"].as_u64()? != Q4_XDNA2_RMS_WIDTH as u64
+            {
+                return None;
+            }
+            Some(path.join(rms["insts"].as_str()?))
+        } else {
+            None
+        };
+        let swiglu = if let Some(swiglu) = entry.get("swiglu") {
+            if swiglu["version"].as_u64()? != u64::from(Q4_XDNA2_SWIGLU_VERSION)
+                || swiglu["width"].as_u64()? != Q4_XDNA2_SWIGLU_WIDTH as u64
+                || swiglu["hidden"].as_u64()? != Q4_XDNA2_SWIGLU_HIDDEN as u64
+            {
+                return None;
+            }
+            Some(path.join(swiglu["insts"].as_str()?))
+        } else {
+            None
+        };
+        Some(Self {
+            pdi: path.join(entry["pdi"].as_str()?),
+            instructions: path.join(entry["insts"].as_str()?),
+            rmsnorm,
+            swiglu,
+            columns: u32::try_from(entry["columns"].as_u64()?).ok()?,
+        })
+    }
+}
+
+struct ActiveKernel {
+    fixed_shape: Option<Shape>,
+    kernel: GemmKernel,
+    scratch: SharedBo,
+}
+
+struct Runtime {
+    artifacts: HashMap<Shape, Artifact>,
+    universal: Option<Artifact>,
+    shapes: HashSet<Shape>,
+    max_scratch: usize,
+    active: Option<ActiveKernel>,
+    heap: Option<Arc<GemmHeap>>,
+    imports: BoWindowManager<Arc<XdnaDevice>>,
+    device: Arc<XdnaDevice>,
+    cache_line: usize,
+    failed: bool,
+}
+
+fn runtime() -> Option<&'static Mutex<Runtime>> {
+    static NATIVE: OnceLock<Option<Mutex<Runtime>>> = OnceLock::new();
+    NATIVE
+        .get_or_init(|| {
+            let path = std::env::var_os("GGML_XDNA_KERNEL_DIR")?;
+            let path = PathBuf::from(path);
+            match Runtime::new(path) {
+                Some(runtime) => Some(Mutex::new(runtime)),
+                None => {
+                    eprintln!("[ggml-xdna] WARN: no compatible native GEMM catalog; using Vulkan");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Export storage with page-backed mappings for amdxdna's SVA path. Vulkan
+/// takes ownership of the fd; the allocator does not keep a mapped BO.
+pub extern "C" fn allocate_shared(size: u64) -> c_int {
+    static ALLOCATOR: OnceLock<Option<XdnaDevice>> = OnceLock::new();
+    if size == 0 || runtime().is_none() {
+        return -1;
+    }
+    let Some(allocator) = ALLOCATOR.get_or_init(|| XdnaDevice::open_default().ok()) else {
+        return -1;
+    };
+    let Ok(handle) = allocator.create_bo(size, drm::AMDXDNA_BO_SHARE) else {
+        return -1;
+    };
+    let result = allocator.prime_handle_to_fd(handle, drm::DRM_CLOEXEC | drm::DRM_RDWR);
+    if allocator.gem_close(handle).is_err() {
+        return -1;
+    }
+    result.map_or(-1, |fd| fd.into_raw_fd())
+}
+
+pub extern "C" fn release_shared(fd: c_int, bytes: u64) {
+    let Some(runtime) = runtime() else { return };
+    let Ok(key) = SlabKey::from_fd(fd, bytes) else {
+        return;
+    };
+    if let Ok(mut runtime) = runtime.lock() {
+        if let Err(err) = runtime.imports.evict_key(&key) {
+            eprintln!("[ggml-xdna] WARN: releasing shared NPU allocation: {err}");
+        }
+    }
+}
+
+impl Runtime {
+    fn new(path: PathBuf) -> Option<Self> {
+        let cpu = __cpuid(1);
+        let cache_line = ((cpu.ebx >> 8) & 0xff) as usize * 8;
+        if cpu.edx & (1 << 19) == 0 || !cache_line.is_power_of_two() {
+            return None;
+        }
+        let device = Arc::clone(global_state().device.as_ref()?);
+        let manifest = std::fs::read(path.join("catalog.json")).ok()?;
+        let catalog: serde_json::Value = serde_json::from_slice(&manifest).ok()?;
+        if catalog["abi_version"].as_u64()? != u64::from(Q4_XDNA2_TILE_VERSION)
+            || catalog["tile_bytes"].as_u64()? != Q4_XDNA2_TILE_BYTES as u64
+            || catalog["activation_tile_version"].as_u64()?
+                != u64::from(Q4_XDNA2_ACTIVATION_TILE_VERSION)
+            || catalog["activation_tile_bytes"].as_u64()? != Q4_XDNA2_ACTIVATION_TILE_BYTES as u64
+        {
+            return None;
+        }
+        let universal = if let Some(entry) = catalog.get("runtime_gemm") {
+            if entry["version"].as_u64()? != u64::from(Q4_XDNA2_GEMM_RUNTIME_VERSION) {
+                return None;
+            }
+            Some(Artifact::from_manifest(&path, entry)?)
+        } else {
+            None
+        };
+        let mut artifacts = HashMap::new();
+        let mut shapes = HashSet::new();
+        let mut max_scratch = 0usize;
+        if universal
+            .as_ref()
+            .is_some_and(|artifact| artifact.rmsnorm.is_some())
+        {
+            max_scratch = RMS_ROW_BYTES + scratch_bytes(Q4_XDNA2_RMS_WIDTH)?;
+        }
+        for entry in catalog["entries"].as_object()?.values() {
+            let shape = Shape {
+                k: usize::try_from(entry["k"].as_u64()?).ok()?,
+                n: usize::try_from(entry["n"].as_u64()?).ok()?,
+            };
+            if shape.k == 0
+                || shape.k % Q4_XDNA2_TILE_K != 0
+                || shape.n == 0
+                || shape.n % Q4_XDNA2_TILE_N != 0
+            {
+                return None;
+            }
+            let bytes = if universal.is_some() {
+                RuntimeGemmShape::new(shape.k, shape.n)?.activation_bo_bytes()
+            } else {
+                artifacts.insert(shape, Artifact::from_manifest(&path, entry)?);
+                scratch_bytes(shape.k)?
+            };
+            max_scratch = max_scratch.max(bytes);
+            shapes.insert(shape);
+        }
+        let cap = BoWindowManager::from_env(Arc::clone(&device))
+            .stats()
+            .max_bo_bytes;
+        // Scratch, the device heap and the command page are outside the PRIME LRU.
+        let reserve = (xdna_driver::gemm::HEAP_BYTES as u64)
+            .checked_add(max_scratch as u64)?
+            .checked_add(8192)?;
+        let imports = BoWindowManager::new(Arc::clone(&device), cap.checked_sub(reserve)?);
+        (!shapes.is_empty()).then_some(Self {
+            artifacts,
+            universal,
+            shapes,
+            max_scratch,
+            active: None,
+            heap: None,
+            imports,
+            device,
+            cache_line,
+            failed: false,
+        })
+    }
+
+    fn load(&mut self, shape: Shape) -> Result<(), Box<dyn std::error::Error>> {
+        let fixed_shape = self.universal.is_none().then_some(shape);
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.fixed_shape == fixed_shape)
+        {
+            return Ok(());
+        }
+        self.active = None;
+        let artifact = self
+            .universal
+            .as_ref()
+            .unwrap_or_else(|| &self.artifacts[&shape]);
+        let pdi = std::fs::read(&artifact.pdi)?;
+        let instructions = std::fs::read(&artifact.instructions)?;
+        let rmsnorm = artifact.rmsnorm.as_ref().map(std::fs::read).transpose()?;
+        let swiglu = artifact.swiglu.as_ref().map(std::fs::read).transpose()?;
+        let heap = match &mut self.heap {
+            Some(heap) => heap,
+            slot @ None => slot.insert(Arc::new(GemmHeap::new(&self.device)?)),
+        };
+        let (kernel, scratch_extent) = if self.universal.is_some() {
+            (
+                GemmKernel::with_runtime_heap(
+                    Arc::clone(heap),
+                    artifact.columns,
+                    &pdi,
+                    &instructions,
+                    rmsnorm.as_deref(),
+                    swiglu.as_deref(),
+                )?,
+                self.max_scratch,
+            )
+        } else {
+            (
+                GemmKernel::with_heap(
+                    Arc::clone(heap),
+                    shape.k,
+                    shape.n,
+                    artifact.columns,
+                    &pdi,
+                    &instructions,
+                )?,
+                scratch_bytes(shape.k).ok_or(XdnaError::InvalidKernel("scratch extent"))?,
+            )
+        };
+        let scratch = SharedBo::new(&self.device, scratch_extent)?;
+        self.active = Some(ActiveKernel {
+            fixed_shape,
+            kernel,
+            scratch,
+        });
+        Ok(())
+    }
+
+    fn import_slabs(
+        &mut self,
+        slabs: HashMap<SlabKey, TensorBuffer>,
+    ) -> xdna_driver::Result<Option<HashMap<SlabKey, MappedBo>>> {
+        let bytes = slabs
+            .values()
+            .fold(0u64, |sum, slab| sum.saturating_add(slab.slab_bytes));
+        if bytes > self.imports.stats().max_bo_bytes {
+            return Ok(None);
+        }
+        let mut imported = HashMap::with_capacity(slabs.len());
+        for (key, slab) in slabs {
+            imported.insert(
+                key,
+                self.imports.acquire_mapped(key, slab.fd, slab.slab_bytes)?,
+            );
+        }
+        Ok(Some(imported))
+    }
+
+    unsafe fn run_swiglu(
+        &mut self,
+        gate: &Operation,
+        up: &Operation,
+        down: &Operation,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let a = gate.a;
+        let c = down.c;
+        let (gate_key, up_key, down_key, c_key) =
+            (gate.w.key()?, up.w.key()?, down.w.key()?, c.key()?);
+        if [gate_key, up_key, down_key].contains(&c_key) || (a.key()? == c_key && a.overlaps(c)) {
+            if std::env::var_os("GGML_XDNA_TRACE").is_some() {
+                eprintln!("[ggml-xdna] using separate projections: SwiGLU output aliases an input");
+            }
+            return Ok(false);
+        }
+        let weights = [(gate_key, gate.w), (up_key, up.w), (down_key, down.w)];
+        let Some(imported) =
+            self.import_slabs(weights.into_iter().chain([(c_key, c)]).collect())?
+        else {
+            return Ok(false);
+        };
+        self.load(gate.shape)?;
+        for (key, buffer) in weights {
+            let map = self
+                .imports
+                .mapping(key)
+                .ok_or(XdnaError::InvalidKernel("missing SwiGLU weight mapping"))?;
+            flush_shared(map, buffer.offset, buffer.bytes, self.cache_line);
+        }
+        let c_map = self
+            .imports
+            .mapping(c_key)
+            .ok_or(XdnaError::InvalidKernel("missing SwiGLU output mapping"))?;
+        let a_map = mmap_fd(a.fd, 0, a.slab_bytes as usize)?;
+        flush_shared(&a_map, a.offset, a.bytes, self.cache_line);
+        let inputs = std::slice::from_raw_parts(
+            a_map.as_ptr().add(a.offset).cast::<f32>(),
+            gate.tokens * gate.shape.k,
+        );
+        let active = self.active.as_mut().unwrap();
+        let tile_count = gate.shape.k / Q4_XDNA2_TILE_K;
+        let output_bytes = Q4_XDNA2_TILE_M * down.shape.n * std::mem::size_of::<f32>();
+        for (block, rows) in inputs
+            .chunks_exact(Q4_XDNA2_TILE_M * gate.shape.k)
+            .enumerate()
+        {
+            let scratch = std::slice::from_raw_parts_mut(
+                active
+                    .scratch
+                    .as_bytes_mut()
+                    .as_mut_ptr()
+                    .cast::<Q4Xdna2ActivationTile>(),
+                tile_count,
+            );
+            pack_activations_q8_1(rows, gate.shape.k, scratch);
+            active
+                .scratch
+                .sync_prefix_to_device(tile_count * Q4_XDNA2_ACTIVATION_TILE_BYTES)?;
+            let offset = c.offset + block * output_bytes;
+            flush_shared(c_map, offset, output_bytes, self.cache_line);
+            let c_bo = imported[&c_key];
+            active.kernel.dispatch_swiglu(
+                active.scratch.binding(),
+                gate.w.binding(imported[&gate_key]),
+                (c_bo.handle, c_bo.xdna_addr + offset as u64, output_bytes),
+                up.w.binding(imported[&up_key]),
+                down.w.binding(imported[&down_key]),
+            )?;
+            flush_shared(c_map, offset, output_bytes, self.cache_line);
+            let outputs = std::slice::from_raw_parts(
+                c_map.as_ptr().add(offset).cast::<f32>(),
+                Q4_XDNA2_TILE_M * down.shape.n,
+            );
+            if !crate::compute::watchdog_verify_finite(
+                outputs,
+                Q4_XDNA2_TILE_M,
+                down.shape.n,
+                down.shape.n,
+            ) {
+                return Err(XdnaError::InvalidKernel("SwiGLU NaN/Inf watchdog triggered").into());
+            }
+        }
+        if std::env::var_os("GGML_XDNA_TRACE").is_some() {
+            eprintln!(
+                "[ggml-xdna] native MemTile SwiGLU M={} D={} H={}; {} dispatches",
+                gate.tokens,
+                gate.shape.k,
+                gate.shape.n,
+                gate.tokens / Q4_XDNA2_TILE_M
+            );
+        }
+        Ok(true)
+    }
+
+    unsafe fn run(
+        &mut self,
+        ops: &[Operation],
+        rms: Option<RmsInput>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let first = &ops[0];
+        let Operation {
+            shape: Shape { k, .. },
+            tokens,
+            a,
+            ..
+        } = *first;
+        let a = rms.map_or(a, |input| input.raw);
+        let activation_key = a.key()?;
+        let mut slabs = HashMap::new();
+        let gamma_key = if let Some(rms) = rms {
+            let gamma = rms.gamma.key()?;
+            slabs.insert(activation_key, rms.raw);
+            slabs.insert(gamma, rms.gamma);
+            Some(gamma)
+        } else {
+            None
+        };
+        let mut bindings = Vec::with_capacity(ops.len());
+        for op in ops {
+            let (weight, output) = (op.w.key()?, op.c.key()?);
+            if weight == output
+                || (output == activation_key && op.c.overlaps(a))
+                || rms.is_some_and(|input| Some(output) == gamma_key && op.c.overlaps(input.gamma))
+            {
+                return Ok(false);
+            }
+            for (prev, &(prev_weight, prev_output)) in ops.iter().zip(&bindings) {
+                if weight == prev_output
+                    || output == prev_weight
+                    || (output == prev_output && op.c.overlaps(prev.c))
+                {
+                    return Ok(false);
+                }
+            }
+            slabs.insert(weight, op.w);
+            slabs.insert(output, op.c);
+            bindings.push((weight, output));
+        }
+        let Some(imported) = self.import_slabs(slabs)? else {
+            return Ok(false);
+        };
+        self.load(first.shape)?;
+        for (op, &(weight, _)) in ops.iter().zip(&bindings) {
+            let w_map = self
+                .imports
+                .mapping(weight)
+                .ok_or(XdnaError::InvalidKernel("missing weight mapping"))?;
+            flush_shared(w_map, op.w.offset, op.w.bytes, self.cache_line);
+        }
+        let host_map = if let Some(gamma) = gamma_key {
+            for (key, buffer) in [(activation_key, a), (gamma, rms.unwrap().gamma)] {
+                let map = self
+                    .imports
+                    .mapping(key)
+                    .ok_or(XdnaError::InvalidKernel("missing RMSNorm mapping"))?;
+                flush_shared(map, buffer.offset, buffer.bytes, self.cache_line);
+            }
+            None
+        } else {
+            let map = mmap_fd(a.fd, 0, a.slab_bytes as usize)?;
+            flush_shared(&map, a.offset, a.bytes, self.cache_line);
+            Some(map)
+        };
+        let active = self.active.as_mut().unwrap();
+        let runtime = active.fixed_shape.is_none();
+        let a_offset = if rms.is_some() {
+            RMS_ROW_BYTES
+        } else if runtime {
+            Q4_XDNA2_ACTIVATION_TILE_BYTES
+        } else {
+            0
+        };
+        let scratch_extent =
+            scratch_bytes(k).ok_or(XdnaError::InvalidKernel("scratch extent"))? + a_offset;
+        let control_offset = a_offset.saturating_sub(Q4_XDNA2_ACTIVATION_TILE_BYTES);
+        for block in 0..tokens / Q4_XDNA2_TILE_M {
+            if let Some(rms) = rms {
+                let raw = imported[&activation_key];
+                let gamma = imported[&gamma_key.unwrap()];
+                let block_bytes = Q4_XDNA2_TILE_M * RMS_ROW_BYTES;
+                let src_offset = a.offset + block * block_bytes;
+                active.scratch.as_bytes_mut()[..4].copy_from_slice(&rms.epsilon.to_ne_bytes());
+                active.scratch.sync_prefix_to_device(scratch_extent)?;
+                active.kernel.dispatch_rmsnorm(
+                    (raw.handle, raw.xdna_addr + src_offset as u64, block_bytes),
+                    (
+                        gamma.handle,
+                        gamma.xdna_addr + rms.gamma.offset as u64,
+                        rms.gamma.bytes,
+                    ),
+                    active.scratch.binding(),
+                )?;
+            } else {
+                let block_values = Q4_XDNA2_TILE_M * k;
+                let a_ptr = host_map
+                    .as_ref()
+                    .unwrap()
+                    .as_ptr()
+                    .add(a.offset)
+                    .cast::<f32>();
+                let rows =
+                    std::slice::from_raw_parts(a_ptr.add(block * block_values), block_values);
+                let scratch = std::slice::from_raw_parts_mut(
+                    active.scratch.as_bytes_mut()[a_offset..]
+                        .as_mut_ptr()
+                        .cast::<Q4Xdna2ActivationTile>(),
+                    k / Q4_XDNA2_TILE_K,
+                );
+                pack_activations_q8_1(rows, k, scratch);
+                if !runtime {
+                    active.scratch.sync_to_device()?;
+                }
+            }
+            for (i, (op, &(weight, output))) in ops.iter().zip(&bindings).enumerate() {
+                let n = op.shape.n;
+                let c_map = self
+                    .imports
+                    .mapping(output)
+                    .ok_or(XdnaError::InvalidKernel("missing output mapping"))?;
+                let w_bo = imported[&weight];
+                let c_bo = imported[&output];
+                let out_bytes = Q4_XDNA2_TILE_M * n * std::mem::size_of::<f32>();
+                let c_offset = op.c.offset + block * out_bytes;
+                flush_shared(c_map, c_offset, out_bytes, self.cache_line);
+                let (a_handle, a_addr, a_bytes) = active.scratch.binding();
+                let a_binding = (
+                    a_handle,
+                    a_addr + control_offset as u64,
+                    a_bytes - control_offset,
+                );
+                let w_binding = (w_bo.handle, w_bo.xdna_addr + op.w.offset as u64, op.w.bytes);
+                let c_binding = (c_bo.handle, c_bo.xdna_addr + c_offset as u64, out_bytes);
+                if runtime {
+                    let shape = RuntimeGemmShape::new(k, n)
+                        .ok_or(XdnaError::InvalidKernel("GEMM shape"))?;
+                    let mut control = shape.control();
+                    if rms.is_some() {
+                        control.input_layout = Q4_XDNA2_GEMM_ROW_ACTIVATIONS;
+                    }
+                    active.scratch.as_bytes_mut()[control_offset..]
+                        .as_mut_ptr()
+                        .cast::<Q4Xdna2GemmControl>()
+                        .write(control);
+                    active
+                        .scratch
+                        .sync_prefix_to_device(if i == 0 && rms.is_none() {
+                            scratch_extent
+                        } else {
+                            a_offset
+                        })?;
+                    active
+                        .kernel
+                        .dispatch_runtime(&shape, a_binding, w_binding, c_binding)?;
+                } else {
+                    active.kernel.dispatch(a_binding, w_binding, c_binding)?;
+                }
+                flush_shared(c_map, c_offset, out_bytes, self.cache_line);
+                let values = std::slice::from_raw_parts(
+                    c_map.as_ptr().add(c_offset).cast::<f32>(),
+                    Q4_XDNA2_TILE_M * n,
+                );
+                if !crate::compute::watchdog_verify_finite(values, Q4_XDNA2_TILE_M, n, n) {
+                    return Err(
+                        XdnaError::InvalidKernel("prefill NaN/Inf watchdog triggered").into(),
+                    );
+                }
+            }
+        }
+        if std::env::var_os("GGML_XDNA_TRACE").is_some() {
+            for op in ops {
+                let n = op.shape.n;
+                eprintln!(
+                    "[ggml-xdna] NPU prefill M={tokens} K={k} N={n}; {} dispatches",
+                    tokens / Q4_XDNA2_TILE_M
+                );
+            }
+            if rms.is_some() {
+                eprintln!(
+                    "[ggml-xdna] native RMSNorm + Q8_1 for {} NPU projections",
+                    ops.len()
+                );
+            } else if ops.len() > 1 {
+                eprintln!(
+                    "[ggml-xdna] shared RMSNorm activations for {} NPU projections",
+                    ops.len()
+                );
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// SYNC_BO does not support these PRIME imports. Flush their shared WB pages
+/// after the producer has completed and before the next device consumes them.
+unsafe fn flush_shared(mapping: &MmapRegion, offset: usize, bytes: usize, cache_line: usize) {
+    let first_line = offset & !(cache_line - 1);
+    for line in (first_line..offset + bytes).step_by(cache_line) {
+        _mm_clflush(mapping.as_ptr().add(line));
+    }
+    _mm_mfence();
+}
+
+fn scratch_bytes(k: usize) -> Option<usize> {
+    (k / Q4_XDNA2_TILE_K).checked_mul(Q4_XDNA2_ACTIVATION_TILE_BYTES)
+}
+
+#[derive(Clone, Copy)]
+struct TensorBuffer {
+    fd: c_int,
+    offset: usize,
+    bytes: usize,
+    slab_bytes: u64,
+}
+
+impl TensorBuffer {
+    fn binding(self, bo: MappedBo) -> (u32, u64, usize) {
+        (bo.handle, bo.xdna_addr + self.offset as u64, self.bytes)
+    }
+
+    fn key(self) -> xdna_driver::Result<SlabKey> {
+        SlabKey::from_fd(self.fd, self.slab_bytes)
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.offset < other.offset + other.bytes && other.offset < self.offset + self.bytes
+    }
+
+    unsafe fn get(tensor: &sys::ggml_tensor, flags: u32, expected_bytes: usize) -> Option<Self> {
+        let desc = vk_interop::export_tensor_dmabuf((tensor as *const sys::ggml_tensor).cast())?;
+        let slab = vk_interop::export_buffer_dmabuf(tensor.buffer.cast())?;
+        let offset = usize::try_from(desc.byte_offset).ok()?;
+        let bytes = usize::try_from(desc.byte_size).ok()?;
+        if desc.dmabuf_fd == slab.dmabuf_fd
+            && desc.flags == (flags | XDNA_VK_FLAG_NPU_MAPPABLE)
+            && bytes == expected_bytes
+            && offset % std::mem::align_of::<f32>() == 0
+            && desc.byte_offset.checked_add(desc.byte_size)? <= slab.byte_size
+        {
+            Some(Self {
+                fd: desc.dmabuf_fd,
+                offset,
+                bytes,
+                slab_bytes: slab.byte_size,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+struct Operation {
+    shape: Shape,
+    tokens: usize,
+    a: TensorBuffer,
+    w: TensorBuffer,
+    c: TensorBuffer,
+}
+
+#[derive(Clone, Copy)]
+struct RmsInput {
+    raw: TensorBuffer,
+    gamma: TensorBuffer,
+    epsilon: u32,
+}
+
+impl RmsInput {
+    unsafe fn get(projection: &sys::ggml_tensor, op: &Operation) -> Option<Self> {
+        let weighted = projection.src[1].as_ref()?;
+        if weighted.op != sys::ggml_op_GGML_OP_MUL || op.shape.k != Q4_XDNA2_RMS_WIDTH {
+            return None;
+        }
+        let mut norm = weighted.src[0].as_ref()?;
+        let mut gamma = weighted.src[1].as_ref()?;
+        if norm.op != sys::ggml_op_GGML_OP_RMS_NORM {
+            std::mem::swap(&mut norm, &mut gamma);
+        }
+        let raw = norm.src[0].as_ref()?;
+        let width = Q4_XDNA2_RMS_WIDTH as i64;
+        if norm.op != sys::ggml_op_GGML_OP_RMS_NORM
+            || raw.type_ != sys::ggml_type_GGML_TYPE_F32
+            || gamma.type_ != sys::ggml_type_GGML_TYPE_F32
+            || raw.ne != [width, op.tokens as i64, 1, 1]
+            || raw.nb[..2] != [4, RMS_ROW_BYTES]
+            || gamma.ne != [width, 1, 1, 1]
+            || gamma.nb[0] != 4
+        {
+            return None;
+        }
+        let epsilon = norm.op_params[0] as u32;
+        let value = f32::from_bits(epsilon);
+        if !value.is_normal() || value <= 0.0 {
+            return None;
+        }
+        Some(Self {
+            raw: TensorBuffer::get(raw, 0, op.tokens.checked_mul(RMS_ROW_BYTES)?)?,
+            gamma: TensorBuffer::get(gamma, 0, RMS_ROW_BYTES)?,
+            epsilon,
+        })
+    }
+}
+
+impl Operation {
+    unsafe fn get(node: *const sys::ggml_tensor, runtime: &Runtime) -> Option<Self> {
+        let node = node.as_ref()?;
+        if node.op != sys::ggml_op_GGML_OP_MUL_MAT || !node.src[2].is_null() {
+            return None;
+        }
+        let weight = node.src[0].as_ref()?;
+        let input = node.src[1].as_ref()?;
+        if [weight, input, node]
+            .iter()
+            .any(|tensor| tensor.ne[2..] != [1, 1] || !tensor.view_src.is_null())
+            || input.type_ != sys::ggml_type_GGML_TYPE_F32
+            || node.type_ != sys::ggml_type_GGML_TYPE_F32
+        {
+            return None;
+        }
+        let state = global_state();
+        let [k, n, m] = [weight.ne[0], weight.ne[1], input.ne[1]];
+        if k <= 0
+            || n <= 0
+            || m < state.min_prefill_tokens
+            || m <= 0
+            || m.saturating_mul(n).saturating_mul(k) < state.min_mac_threshold
+        {
+            return None;
+        }
+        let name = CStr::from_ptr(weight.name.as_ptr()).to_bytes();
+        if name
+            .windows(b"token_embd".len())
+            .any(|part| part == b"token_embd")
+            || name == b"output.weight"
+            || name == b"output"
+        {
+            return None;
+        }
+        let (k, n, m) = (k as usize, n as usize, m as usize);
+        if m % Q4_XDNA2_TILE_M != 0
+            || input.ne[0] != k as i64
+            || node.ne[..2] != [n as i64, m as i64]
+            || input.nb[..2] != [4, k.checked_mul(4)?]
+            || node.nb[..2] != [4, n.checked_mul(4)?]
+        {
+            return None;
+        }
+        let shape = Shape { k, n };
+        if !runtime.shapes.contains(&shape) {
+            return None;
+        }
+        Some(Self {
+            shape,
+            tokens: m,
+            a: TensorBuffer::get(input, 0, m.checked_mul(k)?.checked_mul(4)?)?,
+            w: TensorBuffer::get(
+                weight,
+                XDNA_VK_FLAG_Q4_XDNA2,
+                (k / Q4_XDNA2_TILE_K)
+                    .checked_mul(n / Q4_XDNA2_TILE_N)?
+                    .checked_mul(Q4_XDNA2_TILE_BYTES)?,
+            )?,
+            c: TensorBuffer::get(node, 0, m.checked_mul(n)?.checked_mul(4)?)?,
+        })
+    }
+}
+
+pub unsafe extern "C" fn supports(node: *const c_void) -> bool {
+    let Some(runtime) = runtime() else {
+        return false;
+    };
+    runtime
+        .lock()
+        .is_ok_and(|r| !r.failed && Operation::get(node.cast(), &r).is_some())
+}
+
+pub extern "C" fn supports_shape(k: usize, n: usize) -> bool {
+    runtime().is_some_and(|runtime| {
+        runtime
+            .lock()
+            .is_ok_and(|r| !r.failed && r.shapes.contains(&Shape { k, n }))
+    })
+}
+
+pub extern "C" fn supports_rms_width(k: usize) -> bool {
+    k == Q4_XDNA2_RMS_WIDTH
+        && runtime().is_some_and(|runtime| {
+            runtime.lock().is_ok_and(|r| {
+                !r.failed
+                    && r.universal
+                        .as_ref()
+                        .is_some_and(|artifact| artifact.rmsnorm.is_some())
+            })
+        })
+}
+
+pub extern "C" fn supports_swiglu() -> bool {
+    runtime().is_some_and(|runtime| {
+        runtime.lock().is_ok_and(|r| {
+            !r.failed
+                && r.universal
+                    .as_ref()
+                    .is_some_and(|artifact| artifact.swiglu.is_some())
+        })
+    })
+}
+
+pub unsafe extern "C" fn run_swiglu(down: *const sys::ggml_tensor) -> c_int {
+    let Some(runtime) = runtime() else { return 0 };
+    let Ok(mut runtime) = runtime.lock() else {
+        return -1;
+    };
+    if runtime.failed
+        || !runtime
+            .universal
+            .as_ref()
+            .is_some_and(|artifact| artifact.swiglu.is_some())
+    {
+        return 0;
+    }
+    let Some(node) = down.as_ref() else { return 0 };
+    let Some(glu) = node.src[1].as_ref() else {
+        return 0;
+    };
+    let Some((gate, up)) = crate::fusion::swiglu_inputs(glu) else {
+        return 0;
+    };
+    let (Some(gate_op), Some(up_op), Some(down_op)) = (
+        Operation::get(gate, &runtime),
+        Operation::get(up, &runtime),
+        Operation::get(down, &runtime),
+    ) else {
+        return 0;
+    };
+    if (*gate).src[1] != (*up).src[1]
+        || gate_op.tokens != down_op.tokens
+        || gate_op.shape
+            != (Shape {
+                k: Q4_XDNA2_SWIGLU_WIDTH,
+                n: Q4_XDNA2_SWIGLU_HIDDEN,
+            })
+        || up_op.shape != gate_op.shape
+        || down_op.shape
+            != (Shape {
+                k: Q4_XDNA2_SWIGLU_HIDDEN,
+                n: Q4_XDNA2_SWIGLU_WIDTH,
+            })
+    {
+        return 0;
+    }
+    let result = unsafe { runtime.run_swiglu(&gate_op, &up_op, &down_op) };
+    finish(&mut runtime, result)
+}
+
+pub unsafe extern "C" fn run(node: *const c_void) -> c_int {
+    unsafe { run_projections(&[node.cast()], false) }
+}
+
+pub unsafe extern "C" fn run_group(nodes: *const *const sys::ggml_tensor, count: usize) -> c_int {
+    if nodes.is_null() || !(2..=3).contains(&count) {
+        return 0;
+    }
+    unsafe { run_projections(std::slice::from_raw_parts(nodes, count), false) }
+}
+
+pub unsafe extern "C" fn run_rms_group(
+    nodes: *const *const sys::ggml_tensor,
+    count: usize,
+) -> c_int {
+    if nodes.is_null() || !(1..=3).contains(&count) {
+        return 0;
+    }
+    unsafe { run_projections(std::slice::from_raw_parts(nodes, count), true) }
+}
+
+unsafe fn run_projections(nodes: &[*const sys::ggml_tensor], fuse_rms: bool) -> c_int {
+    let Some(runtime) = runtime() else { return 0 };
+    let Ok(mut runtime) = runtime.lock() else {
+        return -1;
+    };
+    if runtime.failed || (nodes.len() > 1 && runtime.universal.is_none()) {
+        return 0;
+    }
+    if nodes.len() > 1 && !crate::fusion::rmsnorm_projections(nodes) {
+        return 0;
+    }
+    let Some(ops) = nodes
+        .iter()
+        .map(|&node| Operation::get(node, &runtime))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return 0;
+    };
+    let rms = if fuse_rms {
+        if !runtime
+            .universal
+            .as_ref()
+            .is_some_and(|artifact| artifact.rmsnorm.is_some())
+        {
+            return 0;
+        }
+        let Some(input) = RmsInput::get(&*nodes[0], &ops[0]) else {
+            return 0;
+        };
+        Some(input)
+    } else {
+        None
+    };
+    let result = runtime.run(&ops, rms);
+    finish(&mut runtime, result)
+}
+
+fn finish(runtime: &mut Runtime, result: Result<bool, Box<dyn std::error::Error>>) -> c_int {
+    match result {
+        Ok(done) => c_int::from(done),
+        Err(err) => {
+            runtime.failed = true;
+            if matches!(
+                err.downcast_ref::<XdnaError>(),
+                Some(XdnaError::Unquiesced { .. })
+            ) {
+                eprintln!("[ggml-xdna] ERROR: {err}");
+                return -1;
+            }
+            runtime.active = None;
+            if let Err(err) = runtime.imports.clear() {
+                eprintln!("[ggml-xdna] WARN: releasing NPU mappings: {err}");
+            }
+            eprintln!("[ggml-xdna] WARN: {err}; using Vulkan");
+            0
+        }
+    }
+}

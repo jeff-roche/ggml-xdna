@@ -8,7 +8,7 @@ use std::time::Instant;
 use ash::khr;
 use ash::vk;
 use xdna_driver::{
-    dmabuf_sync, mmap_fd, sys, BoWindowManager, DrmSyncobj, SlabKey, XdnaDevice,
+    BoWindowManager, DrmSyncobj, SlabKey, XdnaDevice,
     DEFAULT_MAX_BO_BYTES,
 };
 
@@ -487,32 +487,30 @@ fn verify_zero_copy(vk_ctx: &VkContext, xdna: &XdnaDevice, slab_size: u64) -> Re
     let handle = xdna
         .prime_fd_to_handle(slab.dmabuf_fd.as_raw_fd())
         .map_err(|e| format!("prime_fd_to_handle: {e}"))?;
-    let bo_info = xdna.get_bo_info(handle).ok();
-    println!(
-        "[amdxdna] Imported 1 GiB Vulkan dma-buf -> gem_handle={handle}, bo_info={bo_info:?}"
-    );
+    println!("[amdxdna] Imported 1 GiB Vulkan dma-buf -> gem_handle={handle}");
+    verify_slab_pattern(xdna, handle, PATTERN_SEED)?;
+    xdna.gem_close(handle)
+        .map_err(|e| format!("gem_close: {e}"))?;
+    vk_ctx.free_slab(slab);
+    println!("[Verify] PASS: {CHECK_U32_COUNT} u32 elements matched exactly!");
+    Ok(())
+}
 
+fn verify_slab_pattern(xdna: &XdnaDevice, handle: u32, seed: u32) -> Result<(), String> {
+    let map_offset = xdna.get_bo_info(handle)
+        .map_err(|e| format!("get_bo_info: {e}"))?.map_offset;
     let check_bytes = (CHECK_U32_COUNT as usize) * 4;
-    let region = if let Some(info) = bo_info.filter(|i| i.map_offset != 0) {
-        println!("[Verify] Mapping via amdxdna BO fake offset {:#x}", info.map_offset);
-        xdna.mmap_bo(info.map_offset, check_bytes)
-            .map_err(|e| format!("xdna.mmap_bo: {e}"))?
-    } else {
-        println!("[Verify] Mapping directly via shared dma-buf FD (zero CPU copy)");
-        dmabuf_sync(
-            slab.dmabuf_fd.as_raw_fd(),
-            sys::DMA_BUF_SYNC_START | sys::DMA_BUF_SYNC_READ,
-        )
-        .map_err(|e| format!("dmabuf_sync(START): {e}"))?;
-        mmap_fd(slab.dmabuf_fd.as_raw_fd(), 0, check_bytes)
-            .map_err(|e| format!("mmap_fd(dmabuf): {e}"))?
-    };
+    if map_offset == 0 || map_offset == u64::MAX {
+        return Err(format!("amdxdna BO {handle} has no usable mmap offset (dma-buf import not verified)"));
+    }
+    let region = xdna.mmap_bo(map_offset, check_bytes)
+        .map_err(|e| format!("xdna.mmap_bo: {e}"))?;
 
     let words = unsafe {
         std::slice::from_raw_parts(region.as_ptr() as *const u32, CHECK_U32_COUNT as usize)
     };
     for (i, &val) in words.iter().enumerate() {
-        let expected = (i as u32) ^ PATTERN_SEED;
+        let expected = (i as u32) ^ seed;
         if val != expected {
             return Err(format!(
                 "data integrity mismatch at u32 index {i}: got {val:#010x}, expected {expected:#010x}"
@@ -520,18 +518,6 @@ fn verify_zero_copy(vk_ctx: &VkContext, xdna: &XdnaDevice, slab_size: u64) -> Re
         }
     }
 
-    drop(region);
-    if bo_info.map(|i| i.map_offset == 0).unwrap_or(true) {
-        let _ = dmabuf_sync(
-            slab.dmabuf_fd.as_raw_fd(),
-            sys::DMA_BUF_SYNC_END | sys::DMA_BUF_SYNC_READ,
-        );
-    }
-
-    xdna.gem_close(handle)
-        .map_err(|e| format!("gem_close: {e}"))?;
-    vk_ctx.free_slab(slab);
-    println!("[Verify] PASS: {CHECK_U32_COUNT} u32 elements ({} MiB) matched exactly!", check_bytes / (1024 * 1024));
     Ok(())
 }
 
@@ -542,8 +528,13 @@ fn bench_prime_roundtrip(
     num_slabs: usize,
 ) -> Result<f64, String> {
     let mut slabs = Vec::with_capacity(num_slabs);
-    for _ in 0..num_slabs {
-        slabs.push(vk_ctx.alloc_dmabuf_slab(slab_size)?);
+    let exceeds_window = num_slabs as u64 * slab_size > DEFAULT_MAX_BO_BYTES;
+    for i in 0..num_slabs {
+        let slab = vk_ctx.alloc_dmabuf_slab(slab_size)?;
+        if exceeds_window {
+            vk_ctx.run_fill_shader(slab.buffer, CHECK_U32_COUNT, PATTERN_SEED ^ i as u32)?;
+        }
+        slabs.push(slab);
     }
 
     let keys: Vec<SlabKey> = slabs
@@ -565,17 +556,22 @@ fn bench_prime_roundtrip(
 
     let rounds = if num_slabs >= 20 { 3 } else { 10 };
     let mut mgr = BoWindowManager::new(Arc::clone(xdna), DEFAULT_MAX_BO_BYTES);
+    let mut peak_mapped_bytes = 0;
+    let mut window_evictions = 0;
 
     let t0 = Instant::now();
     for _ in 0..rounds {
+        let evictions_before_round = mgr.stats().evictions;
         for (s, &k) in slabs.iter().zip(keys.iter()) {
             mgr.acquire(k, s.dmabuf_fd.as_raw_fd(), s.size)
                 .map_err(|e| format!("acquire: {e}"))?;
+            peak_mapped_bytes = peak_mapped_bytes.max(mgr.stats().mapped_bytes);
             assert!(
-                mgr.stats().mapped_bytes <= DEFAULT_MAX_BO_BYTES,
+                peak_mapped_bytes <= DEFAULT_MAX_BO_BYTES,
                 "exceeded 18 GiB BO ceiling!"
             );
         }
+        window_evictions += mgr.stats().evictions - evictions_before_round;
         mgr.clear().map_err(|e| format!("clear: {e}"))?;
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -584,17 +580,24 @@ fn bench_prime_roundtrip(
     let stats = mgr.stats();
 
     println!(
-        "[PRIME] {num_slabs:2} x {} MiB slabs ({rounds} rounds): avg={ms_per_slab:.4} ms/slab (imports={}, evictions={})",
+        "[PRIME] {num_slabs:2} x {} MiB slabs ({rounds} rounds): avg={ms_per_slab:.4} ms/slab (imports={}, LRU evictions={window_evictions}, peak mapped={} MiB)",
         slab_size / (1024 * 1024),
         stats.imports,
-        stats.evictions
+        peak_mapped_bytes / (1024 * 1024),
     );
 
-    if num_slabs * (slab_size as usize) > DEFAULT_MAX_BO_BYTES as usize {
-        assert!(
-            stats.evictions > 0,
-            "expected LRU evictions when exceeding 18 GiB ceiling"
-        );
+    if exceeds_window {
+        let slabs_in_window = DEFAULT_MAX_BO_BYTES / slab_size;
+        assert_eq!(window_evictions, (num_slabs as u64 - slabs_in_window) * rounds as u64);
+
+        for (i, (s, &k)) in slabs.iter().zip(keys.iter()).enumerate() {
+            let bo = mgr.acquire(k, s.dmabuf_fd.as_raw_fd(), s.size)
+                .map_err(|e| format!("reimport slab {i}: {e}"))?;
+            verify_slab_pattern(xdna, bo.handle, PATTERN_SEED ^ i as u32)
+                .map_err(|e| format!("verify reimported slab {i}: {e}"))?;
+        }
+        mgr.clear().map_err(|e| format!("clear: {e}"))?;
+        println!("[Verify] PASS: {CHECK_U32_COUNT} u32 elements per slab across all {num_slabs} reimported slabs");
     }
 
     for s in slabs {

@@ -24,6 +24,48 @@
 #define Q4_XDNA2_TILE_K 64
 
 /**
+ * Super-tile tokens (input dimension M).
+ */
+#define Q4_XDNA2_TILE_M 64
+
+/**
+ * INT8 elements per activation tile (64 * 64).
+ */
+#define Q4_XDNA2_ACTIVATION_TILE_VALUES 4096
+
+/**
+ * Byte size of one activation tile: int8 activations and FP32 Q8_1 metadata.
+ */
+#define Q4_XDNA2_ACTIVATION_TILE_BYTES 5120
+
+/**
+ * DMA activation format version, independent of the weight format version.
+ */
+#define Q4_XDNA2_ACTIVATION_TILE_VERSION 2
+
+/**
+ * Version of the runtime-shaped GEMM instruction template and control block.
+ */
+#define Q4_XDNA2_GEMM_RUNTIME_VERSION 1
+
+#define Q4_XDNA2_GEMM_CONTROL_BYTES 64
+
+/**
+ * Projection input order emitted by the NPU RMSNorm worker.
+ */
+#define Q4_XDNA2_GEMM_ROW_ACTIVATIONS 1
+
+#define Q4_XDNA2_RMS_WIDTH 2048
+
+#define Q4_XDNA2_RMS_VERSION 1
+
+#define Q4_XDNA2_SWIGLU_WIDTH 2048
+
+#define Q4_XDNA2_SWIGLU_HIDDEN 5632
+
+#define Q4_XDNA2_SWIGLU_VERSION 1
+
+/**
  * Inner AIE2P micro-block rows.
  */
 #define Q4_XDNA2_MICRO_N 8
@@ -59,6 +101,23 @@
 #define Q4_XDNA2_TILE_ALIGN 256
 
 /**
+ * Version of the quantization metadata in `Q4Xdna2Tile`.
+ */
+#define Q4_XDNA2_TILE_VERSION 2
+
+/**
+ * Marks the first coefficient word of a Q4_K row.
+ */
+#define Q4_XDNA2_Q4_K_TAG 32768
+
+/**
+ * Mask and shift for the two unsigned six-bit Q4_K multipliers in each coefficient word.
+ */
+#define Q4_XDNA2_MULTIPLIER_MASK 63
+
+#define Q4_XDNA2_MIN_MULTIPLIER_SHIFT 6
+
+/**
  * Magic number for `XdnaVkSlabExport` ("XDNA").
  */
 #define XDNA_VK_ABI_MAGIC 1480871489
@@ -66,12 +125,19 @@
 /**
  * ABI version for `XdnaVkSlabExport`.
  */
-#define XDNA_VK_ABI_VERSION 1
+#define XDNA_VK_ABI_VERSION 2
 
 /**
  * Flag bit 0: tensor weights are repacked into `Q4_XDNA2` super-tiles.
  */
 #define XDNA_VK_FLAG_Q4_XDNA2 (1 << 0)
+
+/**
+ * Storage backed by amdxdna shmem pages, usable by the NPU's SVA mappings.
+ */
+#define XDNA_VK_FLAG_NPU_MAPPABLE (1 << 1)
+
+#define Q4_XDNA2_ACTIVATION_ROW_BYTES 80
 
 /**
  * Canonical 64x64 `Q4_XDNA2` super-tile shared zero-copy between
@@ -82,18 +148,49 @@
  *   micro-block order `(mb_n * 8 + mb_k)`, each 32 bytes. Within each micro-block,
  *   elements are row-major `(in_n, in_k)` with 2 unsigned 4-bit nibbles per byte
  *   (low nibble = even `in_k`, high nibble = odd `in_k`).
- * - `scales` (offset 2048, 256 bytes): 128 IEEE-754 `f16` scale values (`u16` bits),
- *   indexed by `local_n * 2 + (local_k / 32)`.
- * - `mins` (offset 2304, 256 bytes): 128 IEEE-754 `f16` min/zero-point offset values
- *   (`u16` bits), indexed by `local_n * 2 + (local_k / 32)`.
+ * - `scales` (offset 2048, 256 bytes): two IEEE-754 binary16 factors per row.
+ *   These are the two group scales for Q4_0, or the shared `d`, `dmin` for Q4_K.
+ * - `mins` (offset 2304, 256 bytes): two coefficient words per row, zero for Q4_0.
+ *   For Q4_K, each word contains `sc` in bits 0–5 and `m` in bits 6–11.
+ *   Bit 15 of the first word tags the row as Q4_K; other high bits are reserved.
  *
- * Dequantization: `w = (q as f32) * f16::from_bits(scale).to_f32() + f16::from_bits(min).to_f32()`
+ * Dequantization in FP32: Q4_0 `(q - 8) * d`; Q4_K `q * (d * sc) - dmin * m`.
  */
 typedef struct Q4_XDNA2_ALIGNED(256) q4_xdna2_tile_t {
     uint8_t qweights[Q4_XDNA2_QWEIGHTS_BYTES];
     uint16_t scales[Q4_XDNA2_GROUPS_PER_TILE];
     uint16_t mins[Q4_XDNA2_GROUPS_PER_TILE];
 } q4_xdna2_tile_t;
+
+/**
+ * DMA payload for one 64-token by 64-activation block. Metadata is stored as
+ * binary16-rounded Q8_1 scales and scaled sums, widened to FP32 for AIE.
+ */
+typedef struct q4_xdna2_activation_tile_t {
+    int8_t values[Q4_XDNA2_ACTIVATION_TILE_VALUES];
+    float scales[Q4_XDNA2_GROUPS_PER_TILE];
+    float scaled_sums[Q4_XDNA2_GROUPS_PER_TILE];
+} q4_xdna2_activation_tile_t;
+
+/**
+ * One row of an NPU-packed activation tile. The DMA transposes complete rows
+ * from the normalization worker into K-tile order.
+ */
+typedef struct q4_xdna2_activation_row_t {
+    int8_t values[Q4_XDNA2_TILE_K];
+    float scales[2];
+    float scaled_sums[2];
+} q4_xdna2_activation_row_t;
+
+/**
+ * Shape header at the start of the runtime GEMM activation BO.
+ */
+typedef struct q4_xdna2_gemm_control_t {
+    uint32_t k_tiles;
+    uint32_t n_tiles;
+    uint32_t input_layout;
+    uint32_t reserved[13];
+} q4_xdna2_gemm_control_t;
 
 /**
  * C ABI descriptor exported by patched `ggml-vulkan` via `ggml_vk_export_dmabuf()`.
@@ -121,12 +218,17 @@ bool ggml_vk_export_dmabuf(const void *ggml_buffer, xdna_vk_slab_export_t *out);
 #endif
 
 #if defined(__cplusplus)
+static_assert(sizeof(q4_xdna2_activation_tile_t) == Q4_XDNA2_ACTIVATION_TILE_BYTES, "activation tile size mismatch");
+static_assert(offsetof(q4_xdna2_activation_tile_t, scales) == 4096, "activation scales offset mismatch");
+static_assert(offsetof(q4_xdna2_activation_tile_t, scaled_sums) == 4608, "activation sums offset mismatch");
 static_assert(sizeof(q4_xdna2_tile_t) == Q4_XDNA2_TILE_BYTES, "q4_xdna2_tile_t size mismatch");
+static_assert(alignof(q4_xdna2_tile_t) == Q4_XDNA2_TILE_ALIGN, "q4_xdna2_tile_t alignment mismatch");
 static_assert(offsetof(q4_xdna2_tile_t, qweights) == 0, "qweights offset mismatch");
 static_assert(offsetof(q4_xdna2_tile_t, scales) == 2048, "scales offset mismatch");
 static_assert(offsetof(q4_xdna2_tile_t, mins) == 2304, "mins offset mismatch");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(q4_xdna2_tile_t) == Q4_XDNA2_TILE_BYTES, "q4_xdna2_tile_t size mismatch");
+_Static_assert(_Alignof(q4_xdna2_tile_t) == Q4_XDNA2_TILE_ALIGN, "q4_xdna2_tile_t alignment mismatch");
 _Static_assert(offsetof(q4_xdna2_tile_t, qweights) == 0, "qweights offset mismatch");
 _Static_assert(offsetof(q4_xdna2_tile_t, scales) == 2048, "scales offset mismatch");
 _Static_assert(offsetof(q4_xdna2_tile_t, mins) == 2304, "mins offset mismatch");

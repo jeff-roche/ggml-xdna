@@ -296,6 +296,41 @@ impl XdnaDevice {
         mmap_fd(self.as_raw_fd(), map_offset, size)
     }
 
+    /// Some NPU apertures require the host mapping to have the same alignment
+    /// as the device aperture. Only replace an address range reserved here.
+    pub(crate) fn mmap_heap(&self, map_offset: u64, size: usize) -> Result<MmapRegion> {
+        debug_assert!(size.is_power_of_two());
+        let reservation = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(), size * 2, libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0,
+            )
+        };
+        if reservation == libc::MAP_FAILED {
+            return Err(XdnaError::Mmap { size, offset: map_offset, source: std::io::Error::last_os_error() });
+        }
+        let start = reservation as usize;
+        let aligned = start.next_multiple_of(size);
+        let mapped = unsafe {
+            libc::mmap(
+                aligned as *mut libc::c_void, size, libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED, self.as_raw_fd(), map_offset as libc::off_t,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            let source = std::io::Error::last_os_error();
+            unsafe { libc::munmap(reservation, size * 2) };
+            return Err(XdnaError::Mmap { size, offset: map_offset, source });
+        }
+        unsafe {
+            if aligned > start {
+                libc::munmap(reservation, aligned - start);
+            }
+            libc::munmap((aligned + size) as *mut libc::c_void, start + size - aligned);
+        }
+        Ok(MmapRegion { ptr: NonNull::new(mapped.cast()).unwrap(), len: size })
+    }
+
     /// Creates a hardware context on the NPU.
     pub fn create_hwctx(&self, req: &mut sys::amdxdna_drm_create_hwctx) -> Result<()> {
         do_ioctl(

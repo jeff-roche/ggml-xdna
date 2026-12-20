@@ -1,0 +1,632 @@
+//! Native KMQ submission for a compiler-generated AIE2P GEMM tile.
+
+use std::sync::{Arc, Mutex};
+
+use q4_xdna2_abi::{
+    Q4_XDNA2_ACTIVATION_TILE_BYTES, Q4_XDNA2_RMS_WIDTH, Q4_XDNA2_SWIGLU_HIDDEN,
+    Q4_XDNA2_SWIGLU_WIDTH, Q4_XDNA2_TILE_BYTES, Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_M, Q4_XDNA2_TILE_N,
+};
+
+use crate::dma_patch::{RuntimeDma, RuntimeGemmShape};
+use crate::{sys, BoInfo, DrmSyncobj, MmapRegion, Result, XdnaDevice, XdnaError};
+
+pub const HEAP_BYTES: usize = 64 * 1024 * 1024;
+const ERT_START_NPU: u32 = 20;
+const ERT_NEW: u32 = 1;
+const ERT_COMPLETED: u32 = 4;
+const ERT_STATE_MASK: u32 = 0xf;
+const WAIT_TIMEOUT_NS: i64 = 160_000_000_000;
+const DDR_APERTURE_OFFSET: u64 = 0x8000_0000;
+type Binding = (u32, u64, usize);
+
+struct AddressPatch {
+    offset: usize,
+    binding: usize,
+    addend: u64,
+}
+
+fn address_patches(txn: &[u8], binding_count: usize) -> Option<Vec<AddressPatch>> {
+    let word = |offset: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(
+            txn.get(offset..offset + 4)?.try_into().ok()?,
+        ))
+    };
+    // The compiler emits the XAie transaction header followed by register
+    // writes, DDR_PATCH and shim-DMA wait operations.
+    if txn.get(..2)? != [0, 1] || word(12)? as usize != txn.len() {
+        return None;
+    }
+    let mut blocks = Vec::new();
+    let mut patches = Vec::new();
+    let mut bindings = vec![false; binding_count];
+    let mut offset = 16;
+    for _ in 0..word(8)? {
+        let opcode = *txn.get(offset)?;
+        let size = match opcode {
+            0 => word(offset + 20)? as usize,
+            1 => word(offset + 12)? as usize,
+            3 => word(offset + 24)? as usize,
+            0x80 | 0x81 => word(offset + 4)? as usize,
+            _ => return None,
+        };
+        let end = offset.checked_add(size)?;
+        if end > txn.len() || size % 4 != 0 {
+            return None;
+        }
+        match (opcode, size) {
+            (0, 24) | (3, 28) | (0x80, 16) => {}
+            (1, 24..) => blocks.push((word(offset + 8)?, offset + 16, end)),
+            (0x81, 48) => {
+                let register = word(offset + 24)?;
+                let binding = word(offset + 32)? as usize;
+                *bindings.get_mut(binding)? = true;
+                let addend = u64::from(word(offset + 40)?) | (u64::from(word(offset + 44)?) << 32);
+                let target = blocks.iter().rev().find_map(|&(base, data, end)| {
+                    let byte_offset = register.checked_sub(base)? as usize;
+                    (byte_offset % 4 == 0 && byte_offset + 8 <= end - data)
+                        .then_some(data + byte_offset)
+                })?;
+                patches.push(AddressPatch {
+                    offset: target,
+                    binding,
+                    addend,
+                });
+            }
+            _ => return None,
+        }
+        offset = end;
+    }
+    (offset == txn.len() && bindings.into_iter().all(|seen| seen)).then_some(patches)
+}
+
+struct Bo {
+    device: Arc<XdnaDevice>,
+    handle: u32,
+}
+
+impl Bo {
+    fn new(device: &Arc<XdnaDevice>, size: usize, kind: u32) -> Result<Self> {
+        let handle = device.create_bo(size as u64, kind)?;
+        Ok(Self {
+            device: Arc::clone(device),
+            handle,
+        })
+    }
+
+    fn info(&self) -> Result<BoInfo> {
+        self.device.get_bo_info(self.handle)
+    }
+
+    fn map(&self, size: usize) -> Result<MmapRegion> {
+        self.device.mmap_bo(self.info()?.map_offset, size)
+    }
+
+    fn sync_to_device(&self, size: usize) -> Result<()> {
+        self.device
+            .sync_bo(self.handle, sys::SYNC_DIRECT_TO_DEVICE, 0, size as u64)
+    }
+}
+
+impl Drop for Bo {
+    fn drop(&mut self) {
+        let _ = self.device.gem_close(self.handle);
+    }
+}
+
+/// Scratch buffer allocated by amdxdna. Imported Vulkan buffers are tracked by
+/// the sliding-window manager instead.
+pub struct SharedBo {
+    mapping: MmapRegion,
+    bo: Bo,
+    address: u64,
+}
+
+impl SharedBo {
+    pub fn new(device: &Arc<XdnaDevice>, size: usize) -> Result<Self> {
+        let bo = Bo::new(device, size, sys::AMDXDNA_BO_SHARE)?;
+        let mapping = bo.map(size)?;
+        let address = bo.info()?.xdna_addr;
+        if address == 0 || address == u64::MAX {
+            return Err(XdnaError::InvalidKernel("shared BO has no device address"));
+        }
+        Ok(Self {
+            mapping,
+            bo,
+            address,
+        })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.mapping.as_slice()
+    }
+
+    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+        self.mapping.as_mut_slice()
+    }
+
+    pub fn sync_to_device(&self) -> Result<()> {
+        self.sync_prefix_to_device(self.mapping.len())
+    }
+
+    pub fn sync_prefix_to_device(&self, bytes: usize) -> Result<()> {
+        if bytes > self.mapping.len() {
+            return Err(XdnaError::InvalidKernel("sync exceeds shared BO"));
+        }
+        self.bo.sync_to_device(bytes)
+    }
+
+    pub fn sync_from_device(&self) -> Result<()> {
+        self.bo.device.sync_bo(
+            self.bo.handle,
+            sys::SYNC_DIRECT_FROM_DEVICE,
+            0,
+            self.mapping.len() as u64,
+        )
+    }
+
+    pub fn binding(&self) -> (u32, u64, usize) {
+        (self.bo.handle, self.address, self.mapping.len())
+    }
+}
+
+struct Context {
+    handle: Option<u32>,
+    completed: DrmSyncobj,
+    device: Arc<XdnaDevice>,
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle {
+            let _ = self.device.destroy_hwctx(handle);
+        }
+    }
+}
+
+/// The amdxdna device heap stays mapped across kernel changes on a DRM client.
+pub struct GemmHeap {
+    mapping: Mutex<MmapRegion>,
+    address: u64,
+    bo: Bo,
+}
+
+impl GemmHeap {
+    pub fn new(device: &Arc<XdnaDevice>) -> Result<Self> {
+        let bo = Bo::new(device, HEAP_BYTES, sys::AMDXDNA_BO_DEV_HEAP)?;
+        let info = bo.info()?;
+        let mapping = device.mmap_heap(info.map_offset, HEAP_BYTES)?;
+        Ok(Self {
+            mapping: Mutex::new(mapping),
+            address: info.xdna_addr,
+            bo,
+        })
+    }
+
+    fn mapping(&self) -> Result<std::sync::MutexGuard<'_, MmapRegion>> {
+        self.mapping
+            .lock()
+            .map_err(|_| XdnaError::InvalidKernel("device heap lock poisoned"))
+    }
+
+    fn load(&self, data: &[u8]) -> Result<(Bo, u64, usize)> {
+        let bo = Bo::new(&self.bo.device, data.len(), sys::AMDXDNA_BO_DEV)?;
+        let address = bo.info()?.xdna_addr;
+        let offset = address
+            .checked_sub(self.address)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or(XdnaError::InvalidKernel("device BO outside of heap"))?;
+        let end = offset
+            .checked_add(data.len())
+            .ok_or(XdnaError::InvalidKernel("device BO extent overflow"))?;
+        self.mapping()?
+            .as_mut_slice()
+            .get_mut(offset..end)
+            .ok_or(XdnaError::InvalidKernel("device BO exceeds heap"))?
+            .copy_from_slice(data);
+        bo.sync_to_device(data.len())?;
+        Ok((bo, address, offset))
+    }
+}
+
+/// One configured AIE2P tile kernel. Retains its command BO, PDI and instruction
+/// BO across dispatches.
+pub struct GemmKernel {
+    context: Option<Context>,
+    command_map: MmapRegion,
+    command: Bo,
+    instructions: Instructions,
+    rmsnorm: Option<Instructions>,
+    swiglu: Option<Instructions>,
+    _pdi: Bo,
+    heap: Arc<GemmHeap>,
+    geometry: Geometry,
+}
+
+struct Instructions {
+    bo: Bo,
+    address: u64,
+    bytes: u32,
+    offset: usize,
+    patches: Vec<AddressPatch>,
+}
+
+impl Instructions {
+    fn load(heap: &GemmHeap, data: &[u8], bindings: usize) -> Result<Self> {
+        let patches = address_patches(data, bindings).ok_or(XdnaError::InvalidKernel(
+            "unrecognized AIE2P DMA transaction",
+        ))?;
+        let (bo, address, offset) = heap.load(data)?;
+        Ok(Self {
+            bo,
+            address,
+            bytes: data.len() as u32,
+            offset,
+            patches,
+        })
+    }
+}
+
+enum Dispatch<'a> {
+    Projection(Option<&'a RuntimeGemmShape>),
+    RmsNorm,
+    SwiGlu,
+}
+
+enum Geometry {
+    Fixed(usize, usize),
+    Runtime(RuntimeDma),
+}
+
+impl GemmKernel {
+    pub fn new(
+        device: &Arc<XdnaDevice>,
+        k: usize,
+        columns: u32,
+        pdi: &[u8],
+        instructions: &[u8],
+    ) -> Result<Self> {
+        Self::for_shape(device, k, Q4_XDNA2_TILE_N, columns, pdi, instructions)
+    }
+
+    pub fn for_shape(
+        device: &Arc<XdnaDevice>,
+        k: usize,
+        n: usize,
+        columns: u32,
+        pdi: &[u8],
+        instructions: &[u8],
+    ) -> Result<Self> {
+        Self::with_heap(
+            Arc::new(GemmHeap::new(device)?),
+            k,
+            n,
+            columns,
+            pdi,
+            instructions,
+        )
+    }
+
+    pub fn with_heap(
+        heap: Arc<GemmHeap>,
+        k: usize,
+        n: usize,
+        columns: u32,
+        pdi: &[u8],
+        instructions: &[u8],
+    ) -> Result<Self> {
+        if k == 0 || k % Q4_XDNA2_TILE_K != 0 || n == 0 || n % Q4_XDNA2_TILE_N != 0 {
+            return Err(XdnaError::InvalidKernel("invalid fixed GEMM dimensions"));
+        }
+        Self::configure(
+            heap,
+            Geometry::Fixed(k, n),
+            columns,
+            pdi,
+            instructions,
+            None,
+            None,
+        )
+    }
+
+    pub fn with_runtime_heap(
+        heap: Arc<GemmHeap>,
+        columns: u32,
+        pdi: &[u8],
+        instructions: &[u8],
+        rms_instructions: Option<&[u8]>,
+        swiglu_instructions: Option<&[u8]>,
+    ) -> Result<Self> {
+        let dma = RuntimeDma::new(instructions)?;
+        Self::configure(
+            heap,
+            Geometry::Runtime(dma),
+            columns,
+            pdi,
+            instructions,
+            rms_instructions,
+            swiglu_instructions,
+        )
+    }
+
+    fn configure(
+        heap: Arc<GemmHeap>,
+        geometry: Geometry,
+        columns: u32,
+        pdi: &[u8],
+        instructions: &[u8],
+        rms_instructions: Option<&[u8]>,
+        swiglu_instructions: Option<&[u8]>,
+    ) -> Result<Self> {
+        if columns == 0
+            || pdi.is_empty()
+            || instructions.is_empty()
+            || instructions.len() % 4 != 0
+            || pdi
+                .len()
+                .saturating_add(instructions.len())
+                .saturating_add(rms_instructions.map_or(0, <[u8]>::len))
+                .saturating_add(swiglu_instructions.map_or(0, <[u8]>::len))
+                > HEAP_BYTES / 2
+        {
+            return Err(XdnaError::InvalidKernel("invalid GEMM artifact size"));
+        }
+        let (pdi_bo, _, _) = heap.load(pdi)?;
+        let instructions = Instructions::load(&heap, instructions, 3)?;
+        let rmsnorm = rms_instructions
+            .map(|data| Instructions::load(&heap, data, 3))
+            .transpose()?;
+        let swiglu = swiglu_instructions
+            .map(|data| Instructions::load(&heap, data, 5))
+            .transpose()?;
+        let device = &heap.bo.device;
+        let metadata = device.query_aie_metadata()?;
+        let rows = u32::from(metadata.core_rows);
+        if rows == 0 || columns > u32::from(metadata.cols) {
+            return Err(XdnaError::InvalidKernel(
+                "partition does not fit on this NPU",
+            ));
+        }
+        let qos = sys::amdxdna_qos_info::default();
+        let mut create = sys::amdxdna_drm_create_hwctx {
+            qos_p: &qos as *const _ as u64,
+            umq_bo: u32::MAX,
+            log_buf_bo: u32::MAX,
+            max_opc: 2048,
+            num_tiles: columns * rows,
+            ..Default::default()
+        };
+        device.create_hwctx(&mut create)?;
+        let context = Context {
+            handle: Some(create.handle),
+            completed: DrmSyncobj::from_owned_handle(device.as_raw_fd(), create.syncobj_handle),
+            device: Arc::clone(device),
+        };
+
+        // amdxdna_hwctx_param_config_cu: one CU, function 0 (MLIR_AIE).
+        let cu = [1u32, 0, pdi_bo.handle, 0];
+        device.config_hwctx(&mut sys::amdxdna_drm_config_hwctx {
+            handle: create.handle,
+            param_val: cu.as_ptr() as u64,
+            param_val_size: std::mem::size_of_val(&cu) as u32,
+            ..Default::default()
+        })?;
+        let command = Bo::new(device, 4096, sys::AMDXDNA_BO_CMD)?;
+        let command_map = command.map(4096)?;
+
+        Ok(Self {
+            context: Some(context),
+            command_map,
+            command,
+            instructions,
+            rmsnorm,
+            swiglu,
+            _pdi: pdi_bo,
+            heap,
+            geometry,
+        })
+    }
+
+    /// Dispatch one 64-token block, using BO handles and their
+    /// device address ranges. The caller keeps all bindings resident, and must
+    /// synchronize their producers before dispatch and their consumers after it.
+    ///
+    /// # Safety
+    /// The bindings must belong to this DRM client, start at the supplied
+    /// addresses and be valid for at least their stated lengths until return.
+    pub unsafe fn dispatch(
+        &mut self,
+        a: (u32, u64, usize),
+        w: (u32, u64, usize),
+        c: (u32, u64, usize),
+    ) -> Result<()> {
+        let Geometry::Fixed(k, n) = self.geometry else {
+            return Err(XdnaError::InvalidKernel("runtime GEMM shape is missing"));
+        };
+        let k_tiles = k / Q4_XDNA2_TILE_K;
+        let weight_bytes = (n / Q4_XDNA2_TILE_N)
+            .checked_mul(k_tiles)
+            .and_then(|tiles| tiles.checked_mul(Q4_XDNA2_TILE_BYTES));
+        let output_bytes = n.checked_mul(Q4_XDNA2_TILE_M * std::mem::size_of::<f32>());
+        if k_tiles
+            .checked_mul(Q4_XDNA2_ACTIVATION_TILE_BYTES)
+            .is_none_or(|bytes| a.2 < bytes)
+            || weight_bytes.is_none_or(|bytes| w.2 < bytes)
+            || output_bytes.is_none_or(|bytes| c.2 < bytes)
+        {
+            return Err(XdnaError::InvalidKernel("GEMM binding is too short"));
+        }
+        unsafe { self.submit(&[a, w, c], Dispatch::Projection(None)) }
+    }
+
+    /// Dispatch one block on a runtime-shaped kernel. The activation BO
+    /// begins with the shape record, padded to one activation tile.
+    ///
+    /// # Safety
+    /// All bindings must remain valid as for `dispatch`. The activation header
+    /// must agree with `shape` and must be visible to the device.
+    pub unsafe fn dispatch_runtime(
+        &mut self,
+        shape: &RuntimeGemmShape,
+        a: (u32, u64, usize),
+        w: (u32, u64, usize),
+        c: (u32, u64, usize),
+    ) -> Result<()> {
+        if !matches!(self.geometry, Geometry::Runtime(_))
+            || a.2 < shape.activation_bo_bytes()
+            || w.2 < shape.weight_bytes
+            || c.2 < shape.output_bytes
+        {
+            return Err(XdnaError::InvalidKernel("invalid runtime GEMM bindings"));
+        }
+        unsafe { self.submit(&[a, w, c], Dispatch::Projection(Some(shape))) }
+    }
+
+    /// Normalize and quantize 64 rows with the same configured PDI.
+    ///
+    /// # Safety
+    /// The bindings are live on this DRM client. Scratch begins with a
+    /// K-element record containing epsilon bits, followed by the packed output.
+    pub unsafe fn dispatch_rmsnorm(
+        &mut self,
+        raw: (u32, u64, usize),
+        gamma: (u32, u64, usize),
+        scratch: (u32, u64, usize),
+    ) -> Result<()> {
+        let row_bytes = Q4_XDNA2_RMS_WIDTH * std::mem::size_of::<f32>();
+        let packed_bytes = Q4_XDNA2_RMS_WIDTH / Q4_XDNA2_TILE_K * Q4_XDNA2_ACTIVATION_TILE_BYTES;
+        if self.rmsnorm.is_none()
+            || raw.2 < Q4_XDNA2_TILE_M * row_bytes
+            || gamma.2 < row_bytes
+            || scratch.2 < row_bytes + packed_bytes
+        {
+            return Err(XdnaError::InvalidKernel("invalid RMSNorm bindings"));
+        }
+        unsafe { self.submit(&[raw, gamma, scratch], Dispatch::RmsNorm) }
+    }
+
+    /// Submit one 64-token SwiGLU block with three distinct weight bindings.
+    ///
+    /// # Safety
+    /// All bindings must remain live for the device until the command completes.
+    pub unsafe fn dispatch_swiglu(
+        &mut self,
+        activation: Binding,
+        gate: Binding,
+        output: Binding,
+        up: Binding,
+        down: Binding,
+    ) -> Result<()> {
+        let a_bytes = Q4_XDNA2_SWIGLU_WIDTH / Q4_XDNA2_TILE_K * Q4_XDNA2_ACTIVATION_TILE_BYTES;
+        let w_bytes = Q4_XDNA2_SWIGLU_WIDTH / Q4_XDNA2_TILE_K
+            * (Q4_XDNA2_SWIGLU_HIDDEN / Q4_XDNA2_TILE_N)
+            * Q4_XDNA2_TILE_BYTES;
+        let c_bytes = Q4_XDNA2_TILE_M * Q4_XDNA2_SWIGLU_WIDTH * std::mem::size_of::<f32>();
+        if activation.2 < a_bytes
+            || gate.2 < w_bytes
+            || up.2 < w_bytes
+            || down.2 < w_bytes
+            || output.2 < c_bytes
+        {
+            return Err(XdnaError::InvalidKernel("invalid SwiGLU bindings"));
+        }
+        unsafe { self.submit(&[activation, gate, output, up, down], Dispatch::SwiGlu) }
+    }
+
+    unsafe fn submit(&mut self, bindings: &[Binding], dispatch: Dispatch<'_>) -> Result<()> {
+        let context = self
+            .context
+            .as_ref()
+            .ok_or(XdnaError::InvalidKernel("hardware context is closed"))?;
+        let instructions = match dispatch {
+            Dispatch::Projection(_) => Some(&self.instructions),
+            Dispatch::RmsNorm => self.rmsnorm.as_ref(),
+            Dispatch::SwiGlu => self.swiglu.as_ref(),
+        }
+        .ok_or(XdnaError::InvalidKernel("kernel entry is not configured"))?;
+        let mut heap_map = self.heap.mapping()?;
+        let scratch = &mut heap_map.as_mut_slice()
+            [instructions.offset..instructions.offset + instructions.bytes as usize];
+        if let (Geometry::Runtime(dma), Dispatch::Projection(Some(shape))) =
+            (&self.geometry, dispatch)
+        {
+            dma.patch(scratch, shape);
+        }
+        // The KMQ firmware reads addresses from the shim DMA descriptors.
+        for patch in &instructions.patches {
+            let (_, base, bytes) = bindings[patch.binding];
+            if patch.addend >= bytes as u64 {
+                return Err(XdnaError::InvalidKernel("DMA address exceeds its binding"));
+            }
+            let address = base
+                .checked_add(patch.addend)
+                .and_then(|addr| addr.checked_add(DDR_APERTURE_OFFSET))
+                .ok_or(XdnaError::InvalidKernel("DMA address overflow"))?;
+            scratch[patch.offset..patch.offset + 8].copy_from_slice(&address.to_le_bytes());
+        }
+        drop(heap_map);
+        instructions
+            .bo
+            .sync_to_device(instructions.bytes as usize)?;
+        // ERT_START_NPU: CU mask, instruction descriptor, and the MLIR_AIE
+        // instruction-buffer opcode.
+        let payload = [
+            1u32,
+            instructions.address as u32,
+            (instructions.address >> 32) as u32,
+            instructions.bytes,
+            0,
+            3,
+            0,
+        ];
+        const ERT_CU: u32 = 3;
+        let header =
+            (ERT_CU << 28) | (ERT_START_NPU << 23) | ((payload.len() as u32) << 12) | ERT_NEW;
+        let packet = self.command_map.as_mut_slice();
+        for (bytes, word) in packet
+            .chunks_exact_mut(4)
+            .zip(std::iter::once(header).chain(payload))
+        {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+
+        let mut handles = [0u32; 6];
+        handles[0] = instructions.bo.handle;
+        let mut handle_count = 1;
+        for &(handle, _, _) in bindings {
+            // Separate weight tensors can occupy one imported BO. KMQ
+            // accepts each reservation object only once per command.
+            if !handles[..handle_count].contains(&handle) {
+                handles[handle_count] = handle;
+                handle_count += 1;
+            }
+        }
+        let mut submit = sys::amdxdna_drm_exec_cmd {
+            hwctx: context
+                .handle
+                .ok_or(XdnaError::InvalidKernel("hardware context is closed"))?,
+            cmd_handles: u64::from(self.command.handle),
+            args: handles.as_ptr() as u64,
+            cmd_count: 1,
+            arg_count: handle_count as u32,
+            ..Default::default()
+        };
+        let seq = context.device.exec_cmd(&mut submit)?;
+        if let Err(err) = context.completed.timeline_wait(seq, WAIT_TIMEOUT_NS) {
+            // Tear down the queue before any caller can reuse an output buffer.
+            let context = self.context.as_mut().unwrap();
+            if let Err(source) = context.device.destroy_hwctx(submit.hwctx) {
+                return Err(XdnaError::Unquiesced {
+                    source: Box::new(source),
+                });
+            }
+            context.handle = None;
+            return Err(err);
+        }
+        let state =
+            unsafe { self.command_map.as_ptr().cast::<u32>().read_volatile() } & ERT_STATE_MASK;
+        if state != ERT_COMPLETED {
+            return Err(XdnaError::CommandState(state));
+        }
+        Ok(())
+    }
+}

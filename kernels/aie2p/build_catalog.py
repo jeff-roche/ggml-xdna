@@ -4,28 +4,29 @@
 import argparse
 import ctypes
 import json
-import os
 import pathlib
 import shutil
+import struct
 import subprocess
-import sys
+import tempfile
 import numpy as np
+import aie
 
 from q4_xdna2_gemm import build_q4_xdna2_gemm_mlir, Q4_XDNA2_TILE_BYTES, TILE_M, TILE_N, TILE_K
 
 CATALOG_K_DIMS = [2048, 3072, 4096, 5120, 8192, 14336]
+# Attention K/V projections in the Gemma E2B and Qwen verification models.
+PREFILL_SHAPES = [(1536, 256), (5120, 1024)]
 
 
 def find_peano_clang() -> str:
-    candidates = [
-        "/opt/iron-venv/lib/python3.12/site-packages/llvm-aie/bin/clang++",
-        "/opt/iron-venv/lib/python3.12/site-packages/llvm_aie/bin/clang++",
-        shutil.which("clang++") or "",
-    ]
-    for c in candidates:
-        if c and os.path.exists(c):
-            return c
-    raise RuntimeError("Could not locate Peano/clang++ inside container")
+    clang = shutil.which("clang++")
+    if not clang:
+        raise RuntimeError("Could not locate Peano clang++ on PATH")
+    targets = subprocess.check_output([clang, "--print-targets"], text=True)
+    if not any(line.split()[:1] == ["aie2p"] for line in targets.splitlines()):
+        raise RuntimeError(f"{clang} does not support AIE2P")
+    return clang
 
 
 def compile_host_verify_so(kernel_cc: pathlib.Path, abi_include: pathlib.Path, out_so: pathlib.Path):
@@ -42,129 +43,235 @@ def compile_host_verify_so(kernel_cc: pathlib.Path, abi_include: pathlib.Path, o
     subprocess.run(cmd, check=True)
 
 
-def verify_kernel_accuracy(so_path: pathlib.Path):
-    """Standalone accuracy test comparing INT8 x Q4_XDNA2 affine GEMM vs FP32 reference."""
-    lib = ctypes.CDLL(str(so_path))
-    lib.q4_xdna2_gemm_tile_64x64.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-    ]
+def read_layout_constants(abi_include: pathlib.Path) -> dict[str, int]:
+    constants = {}
+    for line in (abi_include / "q4_xdna2_layout.h").read_text().splitlines():
+        parts = line.split()
+        if (len(parts) == 3 and parts[0] == "#define"
+                and parts[1].startswith("Q4_XDNA2_") and parts[2][0].isdigit()):
+            constants[parts[1]] = int(parts[2].rstrip("uUlL"), 0)
+    return constants
 
-    rng = np.random.default_rng(42)
-    a_fp32 = rng.standard_normal((TILE_M, TILE_K), dtype=np.float32)
 
-    # Dynamic per-token INT8 quantization
-    a_absmax = np.max(np.abs(a_fp32), axis=1).astype(np.float32)
-    a_scales = np.where(a_absmax > 0, a_absmax / 127.0, 1.0).astype(np.float32)
-    a_i8 = np.clip(np.round(a_fp32 / a_scales[:, None]), -127, 127).astype(np.int8)
-    a_group_sum = np.stack(
-        [np.sum(a_i8[:, :32], axis=1), np.sum(a_i8[:, 32:], axis=1)], axis=1
-    ).astype(np.int32)
+def make_kernel_fixture(layout: dict[str, int], k_dim: int, seed: int = 42, n_dim: int = TILE_N):
+    rng = np.random.default_rng(seed)
+    k_tiles = k_dim // TILE_K
+    a_fp32 = rng.standard_normal((TILE_M, k_dim), dtype=np.float32)
 
-    # Construct a canonical Q4Xdna2Tile (2560 bytes) and its FP32 dequantized reference
-    tile_buf = bytearray(Q4_XDNA2_TILE_BYTES)
-    w_fp32 = np.zeros((TILE_N, TILE_K), dtype=np.float32)
-    scales_f16 = rng.uniform(0.01, 0.08, size=(TILE_N, 2)).astype(np.float16)
-    mins_f16 = rng.uniform(-0.5, -0.05, size=(TILE_N, 2)).astype(np.float16)
-    qs = rng.integers(0, 16, size=(TILE_N, TILE_K), dtype=np.uint8)
+    group_size = layout["Q4_XDNA2_GROUP_SIZE"]
+    groups_per_tile = TILE_K // group_size
+    groups = a_fp32.reshape(TILE_M, k_tiles, groups_per_tile, group_size)
+    a_scales = np.max(np.abs(groups), axis=-1) / np.float32(127)
+    inv = np.divide(np.float32(1), a_scales, out=np.zeros_like(a_scales), where=a_scales != 0)
+    a_i8 = np.rint(groups * inv[..., None]).astype(np.int8)
+    scaled_sums = a_i8.sum(axis=-1, dtype=np.int32).astype(np.float32) * a_scales
+    activation_type = np.dtype([
+        ("values", np.int8, (TILE_M, TILE_K)),
+        ("scales", "<f4", (TILE_M, groups_per_tile)),
+        ("scaled_sums", "<f4", (TILE_M, groups_per_tile)),
+    ])
+    if activation_type.itemsize != layout["Q4_XDNA2_ACTIVATION_TILE_BYTES"]:
+        raise RuntimeError("Invalid activation tile size")
+    a_tiles = np.empty(k_tiles, dtype=activation_type)
+    a_tiles["values"] = a_i8.reshape(TILE_M, k_tiles, TILE_K).transpose(1, 0, 2)
+    a_tiles["scales"] = a_scales.astype(np.float16).transpose(1, 0, 2)
+    a_tiles["scaled_sums"] = scaled_sums.astype(np.float16).transpose(1, 0, 2)
 
-    for n in range(TILE_N):
-        mb_n, in_n = divmod(n, 8)
-        for g_k in range(2):
-            idx = n * 2 + g_k
-            tile_buf[2048 + idx * 2 : 2048 + idx * 2 + 2] = scales_f16[n, g_k].tobytes()
-            tile_buf[2304 + idx * 2 : 2304 + idx * 2 + 2] = mins_f16[n, g_k].tobytes()
-        for k in range(TILE_K):
-            mb_k, in_k = divmod(k, 8)
-            mb_idx = mb_n * 8 + mb_k
-            byte_off = mb_idx * 32 + in_n * 4 + (in_k // 2)
-            q = int(qs[n, k])
-            if k % 2 == 0:
-                tile_buf[byte_off] = (tile_buf[byte_off] & 0xF0) | q
+    # Exercise both row formats and compute the FP32 reference from the original factors.
+    alignment = layout["Q4_XDNA2_TILE_ALIGN"]
+    n_tiles = n_dim // TILE_N
+    weight_bytes = n_tiles * k_tiles * Q4_XDNA2_TILE_BYTES
+    tile_storage = np.zeros(weight_bytes + alignment - 1, dtype=np.uint8)
+    tile_offset = -tile_storage.ctypes.data % alignment
+    w_tiles = tile_storage[tile_offset : tile_offset + weight_bytes].reshape(n_tiles * k_tiles, Q4_XDNA2_TILE_BYTES)
+    w_fp32 = np.zeros((n_dim, k_dim), dtype=np.float32)
+    for ti, tile_buf in enumerate(w_tiles):
+        tn, tk = divmod(ti, k_tiles)
+        factors = rng.uniform(0.001, 0.012, size=(TILE_N, 2)).astype("<f2")
+        sc = rng.integers(0, 64, size=(TILE_N, 2))
+        mn = rng.integers(0, 64, size=(TILE_N, 2))
+        qs = rng.integers(0, 16, size=(TILE_N, TILE_K), dtype=np.uint8)
+        q_microtiles = qs.reshape(TILE_N // 8, 8, TILE_K // 8, 8).transpose(0, 2, 1, 3)
+        packed = q_microtiles[..., ::2] | (q_microtiles[..., 1::2] << 4)
+        tile_buf[:layout["Q4_XDNA2_QWEIGHTS_BYTES"]] = packed.ravel()
+        for n in range(TILE_N):
+            d0, d1 = (float(value) for value in factors[n])
+            struct.pack_into("<ee", tile_buf, 2048 + n * 4, d0, d1)
+            if n % 2 == 0:
+                scales = (d0, d1)
+                offsets = (-8 * d0, -8 * d1)
             else:
-                tile_buf[byte_off] = (tile_buf[byte_off] & 0x0F) | (q << 4)
-            w_fp32[n, k] = q * float(scales_f16[n, k // 32]) + float(mins_f16[n, k // 32])
+                scales = d0 * sc[n]
+                offsets = -d1 * mn[n]
+                coeff = sc[n] | (mn[n] << layout["Q4_XDNA2_MIN_MULTIPLIER_SHIFT"])
+                coeff[0] |= layout["Q4_XDNA2_Q4_K_TAG"]
+                struct.pack_into("<HH", tile_buf, 2304 + n * 4, *coeff)
+            row = w_fp32[tn * TILE_N + n, tk * TILE_K : (tk + 1) * TILE_K].reshape(groups_per_tile, group_size)
+            row[:] = qs[n].reshape(groups_per_tile, group_size) * np.asarray(scales)[:, None] + np.asarray(offsets)[:, None]
+    return a_tiles, w_tiles, a_fp32 @ w_fp32.T
 
-    c_out = np.zeros((TILE_M, TILE_N), dtype=np.float32)
-    w_arr = np.frombuffer(tile_buf, dtype=np.uint8)
-    lib.q4_xdna2_gemm_tile_64x64(
-        a_i8.ctypes.data,
-        a_scales.ctypes.data,
-        a_group_sum.ctypes.data,
-        w_arr.ctypes.data,
-        c_out.ctypes.data,
-    )
 
-    c_ref = a_fp32 @ w_fp32.T
-    cos_sim = float(
-        np.dot(c_out.ravel(), c_ref.ravel())
-        / (np.linalg.norm(c_out.ravel()) * np.linalg.norm(c_ref.ravel()) + 1e-12)
-    )
+def cosine_similarity(out, ref):
+    a = out.astype(np.float64).ravel()
+    b = ref.astype(np.float64).ravel()
+    return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+
+
+def verify_kernel_accuracy(so_path: pathlib.Path, layout: dict[str, int]):
+    """Check the packed kernel against a FP32 reference on the host."""
+    lib = ctypes.CDLL(str(so_path))
+    lib.q4_xdna2_gemm_zero_64x64.argtypes = [ctypes.c_void_p]
+    lib.q4_xdna2_gemm_zero_64x64.restype = None
+    lib.q4_xdna2_gemm_tile_64x64.argtypes = [ctypes.c_void_p] * 3
+    lib.q4_xdna2_gemm_tile_64x64.restype = None
+    a_tiles, w_tiles, c_ref = make_kernel_fixture(layout, TILE_K)
+    c_out = np.full((TILE_M, TILE_N), np.nan, dtype=np.float32)
+    lib.q4_xdna2_gemm_zero_64x64(c_out.ctypes.data)
+    lib.q4_xdna2_gemm_tile_64x64(a_tiles.ctypes.data, w_tiles.ctypes.data, c_out.ctypes.data)
+    cos_sim = cosine_similarity(c_out, c_ref)
     print(f"[AIE2P Kernel Accuracy] 64x64x64 INT8xQ4_XDNA2 vs FP32 ref: cosine_sim={cos_sim:.6f}")
-    assert cos_sim >= 0.999, f"cosine_sim {cos_sim} < 0.999"
+    if not cos_sim >= 0.999:
+        raise RuntimeError(f"cosine_sim {cos_sim} < 0.999")
+
+
+def compile_artifact(stage, stem, k_dim, n_dim, activation_bytes, kernel_obj, peano_root, control_bytes=0,
+                     rms_obj=None, rms_width=0, row_bytes=0, swiglu_width=0, swiglu_hidden=0):
+    mlir = stage / f"{stem}.mlir"
+    xclbin = stage / f"{stem}.xclbin"
+    insts_name = f"{stem}.{{0}}.insts.bin" if rms_obj else f"{stem}.insts.bin"
+    mlir.write_text(build_q4_xdna2_gemm_mlir(
+        k_dim, activation_bytes, kernel_obj.name, n_dim, control_bytes,
+        rms_obj.name if rms_obj else None, rms_width, row_bytes, swiglu_width, swiglu_hidden,
+    ))
+    subprocess.run([
+        "aiecc", f"--peano={peano_root}", "--get-xclbin", "--get-npu-insts",
+        f"--xclbin-name={xclbin.name}", f"--npu-insts-name={insts_name}",
+        f"--output-dir={stage}", f"--tmpdir={stage / stem}", mlir.name,
+    ], cwd=stage, check=True)
+    with xclbin.open("rb") as image:
+        if image.read(8) != b"xclbin2\0":
+            raise RuntimeError(f"Invalid xclbin: {xclbin}")
+    if rms_obj:
+        insts = next(stage.glob(f"{stem}.*projection.insts.bin"))
+        rms_insts = next(stage.glob(f"{stem}.*rmsnorm.insts.bin"))
+    else:
+        insts = stage / insts_name
+        rms_insts = None
+    insts_size = insts.stat().st_size
+    if not insts_size or insts_size % 4:
+        raise RuntimeError(f"Invalid instruction file: {insts}")
+    with tempfile.TemporaryDirectory(dir=stage) as extract:
+        partition_json = pathlib.Path(extract) / "partition.json"
+        subprocess.run([
+            "xclbinutil", "--input", str(xclbin), "--dump-section", f"AIE_PARTITION:JSON:{partition_json.name}",
+        ], cwd=extract, check=True, stdout=subprocess.DEVNULL)
+        partition = json.loads(partition_json.read_text())["aie_partition"]
+        if len(partition["PDIs"]) != 1:
+            raise RuntimeError("Expected a single PDI for the GEMM partition")
+        pdi = stage / f"{stem}.pdi"
+        (pathlib.Path(extract) / partition["PDIs"][0]["file_name"]).replace(pdi)
+    if not pdi.stat().st_size:
+        raise RuntimeError(f"Empty PDI: {pdi}")
+    print(f"[IRON] Built {stem} ({xclbin.stat().st_size} byte xclbin, {insts_size} byte instructions)", flush=True)
+    files = [mlir, xclbin, insts, pdi]
+    entry = {
+        "columns": int(partition["partition"]["column_width"]), "mlir": mlir.name,
+        "xclbin": xclbin.name, "insts": insts.name, "pdi": pdi.name,
+    }
+    if rms_insts:
+        files.append(rms_insts)
+        entry["rmsnorm"] = {"width": rms_width, "insts": rms_insts.name}
+    if swiglu_width:
+        swiglu_insts = next(stage.glob(f"{stem}.*swiglu.insts.bin"))
+        files.append(swiglu_insts)
+        entry["swiglu"] = {"width": swiglu_width, "hidden": swiglu_hidden, "insts": swiglu_insts.name}
+    return files, entry
+
+
+def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed: bool = False,
+                  include_rms: bool = False, include_swiglu: bool = False):
+    layout = read_layout_constants(abi_include)
+    kernel_cc = pathlib.Path(__file__).resolve().parent / "q4_xdna2_gemm_kernel.cc"
+    clang = find_peano_clang()
+    peano_root = pathlib.Path(clang).resolve().parent.parent
+    aie_include = pathlib.Path(next(iter(aie.__path__))).resolve().parents[1] / "include"
+    with tempfile.TemporaryDirectory(prefix=".build-", dir=out_dir) as work:
+        stage = pathlib.Path(work)
+        verify_so = stage / "libq4_xdna2_verify.so"
+        compile_host_verify_so(kernel_cc, abi_include, verify_so)
+        verify_kernel_accuracy(verify_so, layout)
+
+        kernel_obj = stage / "q4_xdna2_gemm_kernel.o"
+        compile_flags = [
+            clang, "-O2", "-std=c++20", "--target=aie2p-none-unknown-elf",
+            "-D__AIE_API_AIE_ADF_HPP__", "-fstack-size-section", f"-I{abi_include}", f"-I{aie_include}",
+        ]
+        subprocess.run([*compile_flags, "-c", str(kernel_cc), "-o", str(kernel_obj)], check=True)
+        print(f"[Peano] Compiled AIE2P kernel object: {kernel_obj.name}", flush=True)
+
+        catalog = {"abi_version": layout["Q4_XDNA2_TILE_VERSION"], "tile_bytes": layout["Q4_XDNA2_TILE_BYTES"],
+                   "activation_tile_bytes": layout["Q4_XDNA2_ACTIVATION_TILE_BYTES"],
+                   "activation_tile_version": layout["Q4_XDNA2_ACTIVATION_TILE_VERSION"], "entries": {}}
+        artifacts = [kernel_obj]
+        shapes = [(k_dim, TILE_N) for k_dim in CATALOG_K_DIMS] + PREFILL_SHAPES
+        rms_obj = None
+        if include_rms:
+            rms_obj = stage / "q4_xdna2_rmsnorm.o"
+            rms_src = kernel_cc.with_name("q4_xdna2_rmsnorm.cc")
+            subprocess.run([*compile_flags, "-c", str(rms_src), "-o", str(rms_obj)], check=True)
+            artifacts.append(rms_obj)
+        if not legacy_fixed:
+            files, entry = compile_artifact(
+                stage, "q4_xdna2_gemm_runtime", 1536, 256, catalog["activation_tile_bytes"], kernel_obj,
+                peano_root, layout["Q4_XDNA2_GEMM_CONTROL_BYTES"],
+                rms_obj, layout["Q4_XDNA2_RMS_WIDTH"] if rms_obj else 0,
+                layout["Q4_XDNA2_ACTIVATION_ROW_BYTES"] if rms_obj else 0,
+                layout["Q4_XDNA2_SWIGLU_WIDTH"] if include_swiglu else 0,
+                layout["Q4_XDNA2_SWIGLU_HIDDEN"] if include_swiglu else 0,
+            )
+            entry.update(version=layout["Q4_XDNA2_GEMM_RUNTIME_VERSION"], k=1536, n=256)
+            if rms_obj:
+                entry["rmsnorm"]["version"] = layout["Q4_XDNA2_RMS_VERSION"]
+                shapes += [(2048, 256), (2048, 2048)]
+            if include_swiglu:
+                entry["swiglu"]["version"] = layout["Q4_XDNA2_SWIGLU_VERSION"]
+                shapes += [(layout["Q4_XDNA2_SWIGLU_WIDTH"], layout["Q4_XDNA2_SWIGLU_HIDDEN"]),
+                           (layout["Q4_XDNA2_SWIGLU_HIDDEN"], layout["Q4_XDNA2_SWIGLU_WIDTH"])]
+            catalog["runtime_gemm"] = entry
+            artifacts.extend(files)
+        for k_dim, n_dim in shapes:
+            key = str(k_dim) if n_dim == TILE_N else f"{k_dim}x{n_dim}"
+            entry = {"k": k_dim, "n": n_dim}
+            if legacy_fixed:
+                stem = f"q4_xdna2_gemm_K{key.replace('x', '_N')}"
+                files, fixed = compile_artifact(
+                    stage, stem, k_dim, n_dim, catalog["activation_tile_bytes"], kernel_obj, peano_root,
+                )
+                artifacts.extend(files)
+                entry.update(fixed)
+            catalog["entries"][key] = entry
+        manifest = stage / "catalog.json"
+        manifest.write_text(json.dumps(catalog, indent=2) + "\n")
+        for artifact in artifacts:
+            artifact.replace(out_dir / artifact.name)
+        manifest.replace(out_dir / manifest.name)
+        print(f"[Catalog] Wrote {out_dir / manifest.name} ({len(shapes)} shapes)")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Build AIE2P Q4_XDNA2 kernel catalog")
     parser.add_argument("--out-dir", required=True, type=pathlib.Path)
     parser.add_argument("--abi-include", required=True, type=pathlib.Path)
+    parser.add_argument("--legacy-fixed", action="store_true", help="Build static per-shape artifacts")
+    parser.add_argument("--rmsnorm", action="store_true", help="Include the fused RMSNorm input path")
+    parser.add_argument("--swiglu", action="store_true", help="Include the MemTile SwiGLU path and RMSNorm")
     args = parser.parse_args()
+    if args.legacy_fixed and (args.rmsnorm or args.swiglu):
+        parser.error("Fusion requires the runtime-shaped catalog")
 
-    out_dir: pathlib.Path = args.out_dir
+    out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    kernel_dir = pathlib.Path(__file__).parent
-    kernel_cc = kernel_dir / "q4_xdna2_gemm_kernel.cc"
-
-    # 1. Verify kernel accuracy against FP32 reference
-    verify_so = out_dir / "libq4_xdna2_verify.so"
-    compile_host_verify_so(kernel_cc, args.abi_include, verify_so)
-    verify_kernel_accuracy(verify_so)
-    verify_so.unlink(missing_ok=True)
-
-    # 2. Compile AIE2P object file with Peano if available
-    peano = find_peano_clang()
-    aie_inc = "/opt/iron-venv/lib/python3.12/site-packages/mlir_aie/include"
-    kernel_obj = out_dir / "q4_xdna2_gemm_kernel.o"
-    peano_cmd = [
-        peano,
-        "-O2",
-        "-std=c++20",
-        "--target=aie2p-none-unknown-elf",
-        f"-I{args.abi_include}",
-        f"-I{aie_inc}",
-        "-c",
-        str(kernel_cc),
-        "-o",
-        str(kernel_obj),
-    ]
-    peano_res = subprocess.run(peano_cmd, capture_output=True, text=True)
-    peano_ok = peano_res.returncode == 0
-    if peano_ok:
-        print(f"[Peano] Compiled AIE2P kernel object -> {kernel_obj}")
-    else:
-        print(f"[Peano] Note: Peano AIE2P compile exited {peano_res.returncode}: {peano_res.stderr[:240]}")
-
-    # 3. Emit IRON MLIR + catalog metadata for each K dimension
-    catalog = {"abi_version": 1, "tile_bytes": Q4_XDNA2_TILE_BYTES, "entries": {}}
-    for k_dim in CATALOG_K_DIMS:
-        mlir_path = out_dir / f"q4_xdna2_gemm_K{k_dim}.mlir"
-        mlir_src = build_q4_xdna2_gemm_mlir(k_dim, kernel_obj=str(kernel_obj))
-        mlir_path.write_text(mlir_src)
-        catalog["entries"][str(k_dim)] = {
-            "k": k_dim,
-            "mlir": mlir_path.name,
-            "xclbin": f"q4_xdna2_gemm_K{k_dim}.xclbin",
-            "insts": f"q4_xdna2_gemm_K{k_dim}.insts.bin",
-            "peano_obj_built": peano_ok,
-        }
-        print(f"[IRON] Emitted NPU2 MLIR for K={k_dim} -> {mlir_path.name}")
-
-    manifest_path = out_dir / "catalog.json"
-    manifest_path.write_text(json.dumps(catalog, indent=2))
-    print(f"[Catalog] Wrote {manifest_path} ({len(CATALOG_K_DIMS)} K shapes)")
+    build_catalog(out_dir, args.abi_include.resolve(), args.legacy_fixed, args.rmsnorm or args.swiglu, args.swiglu)
 
 
 if __name__ == "__main__":

@@ -2,10 +2,39 @@
 //! and NaN/Inf watchdog (Non-Negotiable Architectural Invariant #4).
 
 use half::f16;
-use q4_xdna2_abi::{tiles_k, tiles_n, Q4Xdna2Tile, Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_N};
+use q4_xdna2_abi::{
+    tiles_k, tiles_n, Q4Xdna2ActivationTile, Q4Xdna2Tile, Q4_XDNA2_GROUP_SIZE,
+    Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_N,
+};
 use rayon::prelude::*;
 
 pub const TILE_M: usize = 64;
+
+/// Pack a block of contiguous F32 activation rows into the NPU's K-tile order.
+/// Q8_1 rounds `d` and `d * sum(q)` independently to binary16, as on Vulkan.
+pub fn pack_activations_q8_1(rows: &[f32], k: usize, tiles: &mut [Q4Xdna2ActivationTile]) {
+    tiles.par_iter_mut().enumerate().for_each(|(tk, tile)| {
+        let k_offset = tk * Q4_XDNA2_TILE_K;
+        for (row, values) in rows.chunks_exact(k).enumerate() {
+            let tile_row = &values[k_offset..k_offset + Q4_XDNA2_TILE_K];
+            for (group, src) in tile_row.chunks_exact(Q4_XDNA2_GROUP_SIZE).enumerate() {
+                let group_idx = row * (Q4_XDNA2_TILE_K / Q4_XDNA2_GROUP_SIZE) + group;
+                let begin = group_idx * Q4_XDNA2_GROUP_SIZE;
+                let dst = &mut tile.values[begin..begin + Q4_XDNA2_GROUP_SIZE];
+                let max = src.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+                let d = max / 127.0;
+                let inv = if d == 0.0 { 0.0 } else { 1.0 / d };
+                let mut sum = 0i32;
+                for (out, &x) in dst.iter_mut().zip(src) {
+                    *out = (x * inv).round_ties_even() as i8;
+                    sum += i32::from(*out);
+                }
+                tile.scales[group_idx] = f16::from_f32(d).to_f32();
+                tile.scaled_sums[group_idx] = f16::from_f32(d * sum as f32).to_f32();
+            }
+        }
+    });
+}
 
 /// Dynamically quantized INT8 activations for `M` tokens (padded to multiple of `TILE_M = 64`).
 pub struct QuantizedActivations {
@@ -141,11 +170,7 @@ pub fn mul_mat_q4_xdna2_i8(
                             }
                         }
 
-                        let g0 = local_n * 2;
-                        let ws0 = f16::from_bits(tile.scales[g0]).to_f32();
-                        let wm0 = f16::from_bits(tile.mins[g0]).to_f32();
-                        let ws1 = f16::from_bits(tile.scales[g0 + 1]).to_f32();
-                        let wm1 = f16::from_bits(tile.mins[g0 + 1]).to_f32();
+                        let ([ws0, ws1], [wm0, wm1]) = tile.row_group_params(local_n);
 
                         acc[local_n] += (dot0 as f32) * (a_sc * ws0)
                             + sum_g0 * (a_sc * wm0)
@@ -174,7 +199,31 @@ pub fn watchdog_verify_finite(dst: &[f32], m: usize, n: usize, stride_d: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use q4_xdna2_abi::tile_count;
+    use q4_xdna2_abi::{tile_count, Q4_XDNA2_ACTIVATION_TILE_VALUES, Q4_XDNA2_GROUPS_PER_TILE};
+
+    #[test]
+    fn q8_1_uses_independent_groups_and_rounded_metadata() {
+        let k = 2 * Q4_XDNA2_TILE_K;
+        let mut rows = vec![0.0; Q4_XDNA2_TILE_K * k];
+        rows[..4].copy_from_slice(&[127.0, 0.5, 1.5, -1.5]);
+        rows[Q4_XDNA2_GROUP_SIZE] = 25.4;
+        rows[k + Q4_XDNA2_TILE_K] = -127.0;
+        let mut tiles = std::array::from_fn::<_, 2, _>(|_| Q4Xdna2ActivationTile {
+            values: [0; Q4_XDNA2_ACTIVATION_TILE_VALUES],
+            scales: [0.0; Q4_XDNA2_GROUPS_PER_TILE],
+            scaled_sums: [0.0; Q4_XDNA2_GROUPS_PER_TILE],
+        });
+        pack_activations_q8_1(&rows, k, &mut tiles);
+        assert_eq!(tiles[0].values[..4], [127, 0, 2, -2]);
+        assert_eq!(tiles[0].scales[0], 1.0);
+        assert_eq!(tiles[0].scaled_sums[0], 127.0);
+        assert_eq!(tiles[0].values[Q4_XDNA2_GROUP_SIZE], 127);
+        assert_eq!(tiles[0].scales[1], f16::from_f32(0.2).to_f32());
+        assert_eq!(tiles[0].scaled_sums[1], f16::from_f32(25.4).to_f32());
+        assert_eq!(tiles[1].values[Q4_XDNA2_TILE_K], -127);
+        assert_eq!(tiles[1].scales[..4], [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(tiles[1].scaled_sums[..4], [0.0, 0.0, -127.0, 0.0]);
+    }
 
     #[test]
     fn test_1k_token_prefill_cosine_similarity_and_watchdog() {
@@ -188,12 +237,9 @@ mod tests {
             let ln = row % 64;
             for tk in 0..kt {
                 let tile = &mut tiles[tn * kt + tk];
-                let sc0 = 0.015625f32 * (1.0 + ((row + tk) % 4) as f32 * 0.25);
-                let mn0 = -0.125f32;
-                let sc1 = 0.015625f32 * (1.0 + ((row + tk + 1) % 4) as f32 * 0.25);
-                let mn1 = -0.125f32;
-                tile.set_group_params(ln, 0, sc0, mn0);
-                tile.set_group_params(ln, 1, sc1, mn1);
+                let sc0 = 4 + ((row + tk) % 4) as u8;
+                let sc1 = 4 + ((row + tk + 1) % 4) as u8;
+                tile.set_q4_k_row(ln, 0x1C00, 0x2400, [sc0, sc1], [8, 8]);
                 for lk in 0..64 {
                     let q = ((row * 7 + tk * 13 + lk * 3) % 16) as u8;
                     tile.set_q(ln, lk, q);

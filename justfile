@@ -48,7 +48,7 @@ build-kernels-image:
     {{container_engine}} build -t {{iron_image}} -f kernels/aie2p/Containerfile kernels/aie2p
 
 # Compile AIE2P Q4_XDNA2 kernels inside the container into ~/.cache/ggml-xdna/kernels/
-build-kernels:
+build-kernels *options:
     mkdir -p "{{kernel_out_dir}}"
     {{container_engine}} run --rm \
         -v "$(pwd)/kernels/aie2p:/workspace/kernels{{vol_opt}}" \
@@ -56,7 +56,7 @@ build-kernels:
         -v "{{kernel_out_dir}}:/out{{vol_opt}}" \
         -e NPU_CACHE_HOME=/tmp/iron_cache \
         {{iron_image}} \
-        "python3 /workspace/kernels/build_catalog.py --out-dir /out --abi-include /workspace/include"
+        "python3 /workspace/kernels/build_catalog.py --out-dir /out --abi-include /workspace/include {{options}}"
 
 # Run WP-01 Vulkan dma-buf <-> amdxdna interop harness
 bench-interop:

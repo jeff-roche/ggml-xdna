@@ -12,6 +12,7 @@
 
 mod compute;
 mod fusion;
+mod native_prefill;
 mod vk_interop;
 
 mod sys {
@@ -20,13 +21,9 @@ mod sys {
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
-use q4_xdna2_abi::{tile_count, Q4Xdna2Tile};
-use xdna_driver::{BoWindowManager, DynamicDmaPatcher, GemmDispatchParams, XdnaDevice, DEFAULT_MAX_BO_BYTES};
-
-use crate::compute::{mul_mat_q4_xdna2_i8, quantize_activations_i8, watchdog_verify_finite};
-use crate::vk_interop::{export_buffer_dmabuf, export_tensor_dmabuf, tensor_is_q4_xdna2, DmabufMmapCache};
+use xdna_driver::{XdnaDevice, DEFAULT_MAX_BO_BYTES};
 
 const BACKEND_NAME: &[u8] = b"XDNA2\0";
 const DEVICE_DESC: &[u8] = b"AMD Ryzen AI XDNA 2 NPU (AIE2P)\0";
@@ -66,12 +63,6 @@ fn global_state() -> &'static XdnaGlobalState {
             min_mac_threshold,
         }
     })
-}
-
-struct XdnaBackendCtx {
-    bo_window: Mutex<BoWindowManager<Arc<XdnaDevice>>>,
-    dma_patcher: Mutex<DynamicDmaPatcher>,
-    mmap_cache: DmabufMmapCache,
 }
 
 // ---------------------------------------------------------------------------
@@ -185,100 +176,10 @@ unsafe extern "C" fn xdna_backend_free(backend: sys::ggml_backend_t) {
     if backend.is_null() {
         return;
     }
-    if !(*backend).context.is_null() {
-        drop(Box::from_raw((*backend).context as *mut XdnaBackendCtx));
-    }
     drop(Box::from_raw(backend));
 }
 
 unsafe extern "C" fn xdna_backend_synchronize(_backend: sys::ggml_backend_t) {}
-
-unsafe fn compute_mul_mat_node(ctx: &XdnaBackendCtx, dst: *mut sys::ggml_tensor) -> bool {
-    let src0 = (*dst).src[0];
-    let src1 = (*dst).src[1];
-    if src0.is_null() || src1.is_null() {
-        return false;
-    }
-
-    let k = (*src0).ne[0] as usize;
-    let n = (*src0).ne[1] as usize;
-    let m = (*src1).ne[1] as usize;
-    let stride_b = (*src1).nb[1] / core::mem::size_of::<f32>();
-    let stride_d = (*dst).nb[1] / core::mem::size_of::<f32>();
-
-    // Export Vulkan_XDNA_Shared dma-buf descriptors for src0 (weights), src1 (activations), dst (output).
-    let Some(exp_w) = export_tensor_dmabuf(src0 as *const c_void) else {
-        return false;
-    };
-    let Some(exp_a) = export_tensor_dmabuf(src1 as *const c_void) else {
-        return false;
-    };
-    let Some(exp_d) = export_tensor_dmabuf(dst as *const c_void) else {
-        return false;
-    };
-
-    // Export full backing slab sizes so mmap covers the full VkDeviceMemory allocation.
-    let w_buf = if !(*src0).view_src.is_null() { (*(*src0).view_src).buffer } else { (*src0).buffer };
-    let a_buf = if !(*src1).view_src.is_null() { (*(*src1).view_src).buffer } else { (*src1).buffer };
-    let d_buf = if !(*dst).view_src.is_null() { (*(*dst).view_src).buffer } else { (*dst).buffer };
-
-    let Some(slab_w) = export_buffer_dmabuf(w_buf as *const c_void) else { return false };
-    let Some(slab_a) = export_buffer_dmabuf(a_buf as *const c_void) else { return false };
-    let Some(slab_d) = export_buffer_dmabuf(d_buf as *const c_void) else { return false };
-
-    let Some((w_base, w_key)) = ctx.mmap_cache.get_or_map(exp_w.dmabuf_fd, slab_w.byte_size as usize) else {
-        return false;
-    };
-    let Some((a_base, _)) = ctx.mmap_cache.get_or_map(exp_a.dmabuf_fd, slab_a.byte_size as usize) else {
-        return false;
-    };
-    let Some((d_base, _)) = ctx.mmap_cache.get_or_map(exp_d.dmabuf_fd, slab_d.byte_size as usize) else {
-        return false;
-    };
-
-    // Acquire weight BO handle through the 18 GiB LRU BoWindowManager and patch DMA BDs with 0 .xclbin reloads.
-    if let Ok(mut bo_mgr) = ctx.bo_window.lock() {
-        match bo_mgr.acquire(w_key, exp_w.dmabuf_fd, slab_w.byte_size) {
-            Ok(mapped_bo) => {
-                if let Ok(mut patcher) = ctx.dma_patcher.lock() {
-                    let _insts = patcher.patch_gemm(GemmDispatchParams {
-                        m: m as u32,
-                        k: k as u32,
-                        n: n as u32,
-                        a_xdna_addr: exp_a.byte_offset,
-                        w_xdna_addr: mapped_bo.xdna_addr.wrapping_add(exp_w.byte_offset),
-                        c_xdna_addr: exp_d.byte_offset,
-                        num_cols: 8,
-                    });
-                }
-            }
-            Err(e) => {
-                eprintln!("[ggml-xdna] WARN: BoWindowManager acquire failed: {e}");
-                return false;
-            }
-        }
-    }
-
-    let n_tiles = tile_count(n, k);
-    let w_ptr = w_base.add(exp_w.byte_offset as usize) as *const Q4Xdna2Tile;
-    let a_ptr = a_base.add(exp_a.byte_offset as usize) as *const f32;
-    let d_ptr = d_base.add(exp_d.byte_offset as usize) as *mut f32;
-
-    let w_tiles = core::slice::from_raw_parts(w_ptr, n_tiles);
-    let a_slice = core::slice::from_raw_parts(a_ptr, m * stride_b);
-    let d_slice = core::slice::from_raw_parts_mut(d_ptr, m * stride_d);
-
-    let act = quantize_activations_i8(a_slice, m, k, stride_b);
-    mul_mat_q4_xdna2_i8(w_tiles, &act, d_slice, n, k, stride_d);
-
-    // NaN/Inf Watchdog (Non-Negotiable Invariant #4)
-    if !watchdog_verify_finite(d_slice, m, n, stride_d) {
-        eprintln!("[ggml-xdna] WARN: NaN/Inf watchdog triggered on MUL_MAT ({n}x{k} x {m}); falling back");
-        return false;
-    }
-
-    true
-}
 
 unsafe extern "C" fn xdna_backend_graph_compute(
     backend: sys::ggml_backend_t,
@@ -287,18 +188,15 @@ unsafe extern "C" fn xdna_backend_graph_compute(
     if backend.is_null() || cgraph.is_null() {
         return sys::ggml_status_GGML_STATUS_FAILED;
     }
-    let ctx = &*((*backend).context as *const XdnaBackendCtx);
     let n_nodes = (*cgraph).n_nodes as usize;
+    if n_nodes == 0 {
+        return sys::ggml_status_GGML_STATUS_SUCCESS;
+    }
     let nodes = core::slice::from_raw_parts((*cgraph).nodes, n_nodes);
 
     for &node in nodes {
-        if node.is_null() {
-            continue;
-        }
-        if (*node).op == sys::ggml_op_GGML_OP_MUL_MAT {
-            if !compute_mul_mat_node(ctx, node) {
-                return sys::ggml_status_GGML_STATUS_FAILED;
-            }
+        if native_prefill::run(node.cast()) != 1 {
+            return sys::ggml_status_GGML_STATUS_FAILED;
         }
     }
     sys::ggml_status_GGML_STATUS_SUCCESS
@@ -359,14 +257,9 @@ unsafe extern "C" fn xdna_dev_init_backend(
     dev: sys::ggml_backend_dev_t,
     _params: *const c_char,
 ) -> sys::ggml_backend_t {
-    let Some(xdna_dev) = global_state().device.as_ref().map(Arc::clone) else {
+    if global_state().device.is_none() {
         return ptr::null_mut();
-    };
-    let ctx = Box::new(XdnaBackendCtx {
-        bo_window: Mutex::new(BoWindowManager::from_env(xdna_dev)),
-        dma_patcher: Mutex::new(DynamicDmaPatcher::new()),
-        mmap_cache: DmabufMmapCache::new(),
-    });
+    }
     let iface = sys::ggml_backend_i {
         get_name: Some(xdna_backend_get_name),
         free: Some(xdna_backend_free),
@@ -389,7 +282,7 @@ unsafe extern "C" fn xdna_dev_init_backend(
         guid: XDNA_GUID.as_ptr() as sys::ggml_guid_t,
         iface,
         device: dev,
-        context: Box::into_raw(ctx) as *mut c_void,
+        context: ptr::null_mut(),
     });
     Box::into_raw(backend)
 }
@@ -415,54 +308,11 @@ unsafe extern "C" fn xdna_dev_supports_buft(
 
 unsafe extern "C" fn xdna_dev_supports_op(
     _dev: sys::ggml_backend_dev_t,
-    op: *const sys::ggml_tensor,
+    _op: *const sys::ggml_tensor,
 ) -> bool {
-    if op.is_null() {
-        return false;
-    }
-    // 1. Must be GGML_OP_MUL_MAT without extra weight scale tensor (src[2]).
-    if (*op).op != sys::ggml_op_GGML_OP_MUL_MAT || !(*op).src[2].is_null() {
-        return false;
-    }
-    let src0 = (*op).src[0];
-    let src1 = (*op).src[1];
-    if src0.is_null() || src1.is_null() {
-        return false;
-    }
-    if (*src1).type_ != sys::ggml_type_GGML_TYPE_F32 || (*op).type_ != sys::ggml_type_GGML_TYPE_F32 {
-        return false;
-    }
-    // 2D weights and 2D activations only (no 3D/4D batched projections).
-    if (*src0).ne[2] != 1 || (*src0).ne[3] != 1 || (*src1).ne[2] != 1 || (*src1).ne[3] != 1 {
-        return false;
-    }
-
-    let state = global_state();
-    let k = (*src0).ne[0];
-    let n = (*src0).ne[1];
-    let m = (*src1).ne[1];
-
-    // 2. Prefill threshold: n_tokens >= min_prefill_tokens (default 32)
-    if m < state.min_prefill_tokens {
-        return false;
-    }
-    // 3. MAC threshold: M * N * K >= min_mac_threshold (default 32768)
-    if m.saturating_mul(n).saturating_mul(k) < state.min_mac_threshold {
-        return false;
-    }
-    // 4. src0 must reside in Vulkan_XDNA_Shared with Q4_XDNA2 flag set
-    if !tensor_is_q4_xdna2(src0 as *const c_void) {
-        return false;
-    }
-    // 5. Exclude token_embd and output.weight (LM head stays on Vulkan)
-    let name_bytes = &(*src0).name;
-    if let Ok(name) = CStr::from_ptr(name_bytes.as_ptr()).to_str() {
-        if name.contains("token_embd") || name == "output.weight" || name == "output" {
-            return false;
-        }
-    }
-
-    true
+    // Vulkan owns the graph allocation and can retry a failed prefill in place.
+    // The scheduler must not allocate a separate output on this device.
+    false
 }
 
 unsafe extern "C" fn xdna_dev_offload_op(
@@ -541,6 +391,22 @@ unsafe extern "C" fn xdna_reg_get_name(_reg: sys::ggml_backend_reg_t) -> *const 
     BACKEND_NAME.as_ptr() as *const c_char
 }
 
+unsafe extern "C" fn xdna_get_proc_address(_reg: sys::ggml_backend_reg_t, name: *const c_char) -> *mut c_void {
+    match CStr::from_ptr(name).to_bytes() {
+        b"ggml_xdna_prefill_supports" => native_prefill::supports as *mut c_void,
+        b"ggml_xdna_prefill_supports_shape" => native_prefill::supports_shape as *mut c_void,
+        b"ggml_xdna_prefill_run" => native_prefill::run as *mut c_void,
+        b"ggml_xdna_prefill_run_group" => native_prefill::run_group as *mut c_void,
+        b"ggml_xdna_prefill_run_rms_group" => native_prefill::run_rms_group as *mut c_void,
+        b"ggml_xdna_prefill_supports_rms_width" => native_prefill::supports_rms_width as *mut c_void,
+        b"ggml_xdna_prefill_run_swiglu" => native_prefill::run_swiglu as *mut c_void,
+        b"ggml_xdna_prefill_supports_swiglu" => native_prefill::supports_swiglu as *mut c_void,
+        b"ggml_xdna_allocate_shared" => native_prefill::allocate_shared as *mut c_void,
+        b"ggml_xdna_release_shared" => native_prefill::release_shared as *mut c_void,
+        _ => ptr::null_mut(),
+    }
+}
+
 unsafe extern "C" fn xdna_reg_get_device_count(_reg: sys::ggml_backend_reg_t) -> usize {
     if global_state().device.is_some() {
         1
@@ -569,7 +435,7 @@ fn static_reg() -> sys::ggml_backend_reg_t {
                 get_name: Some(xdna_reg_get_name),
                 get_device_count: Some(xdna_reg_get_device_count),
                 get_device: Some(xdna_reg_get_device),
-                get_proc_address: None,
+                get_proc_address: Some(xdna_get_proc_address),
             },
             context: ptr::null_mut(),
         });
