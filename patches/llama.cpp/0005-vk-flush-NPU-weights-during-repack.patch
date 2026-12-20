@@ -1,0 +1,87 @@
+Subject: [PATCH 5/5] vk: flush NPU weights during repack
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 37c42b7d8..f52b4d4ce 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1528,7 +1528,7 @@ struct ggml_backend_vk_buffer_context {
+     vk_buffer dev_buffer;
+     std::string name;
+     mutable std::mutex q4_xdna2_mutex;
+-    std::unordered_set<size_t> q4_xdna2_offsets;
++    std::unordered_map<size_t, bool> q4_xdna2_offsets; // offset -> flushed at repack
+ 
+     ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
+         device(device),
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 1baf07f2c..2f7d974a1 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -13,8 +13,7 @@
+ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t buft, ggml_tensor ** tensors, int count);
+ #endif
+ extern "C" {
+-bool xdna_repack_q4_0_to_xdna2(const uint8_t * src, size_t src_len, q4_xdna2_tile_t * dst, size_t dst_tiles, size_t n, size_t k, bool release_src_pages);
+-bool xdna_repack_q4_k_to_xdna2(const uint8_t * src, size_t src_len, q4_xdna2_tile_t * dst, size_t dst_tiles, size_t n, size_t k, bool release_src_pages);
++bool xdna_repack_shared_q4_to_xdna2(const uint8_t * src, size_t src_len, q4_xdna2_tile_t * dst, size_t dst_tiles, size_t n, size_t k, bool is_q4_k, bool * flushed);
+ bool xdna_unpack_xdna2_to_q4_0(const q4_xdna2_tile_t * src, size_t src_tiles, uint8_t * dst, size_t dst_len, size_t n, size_t k);
+ bool xdna_unpack_xdna2_to_q4_k(const q4_xdna2_tile_t * src, size_t src_tiles, uint8_t * dst, size_t dst_len, size_t n, size_t k);
+ }
+@@ -58,7 +57,7 @@ static size_t ggml_vk_q4_xdna2_alloc_size(const ggml_tensor * tensor) {
+     return nt * kt * Q4_XDNA2_TILE_BYTES;
+ }
+ 
+-static bool ggml_vk_tensor_is_repacked_q4_xdna2(const ggml_tensor * tensor) {
++static bool ggml_vk_tensor_is_repacked_q4_xdna2(const ggml_tensor * tensor, bool require_flushed = false) {
+     if (!tensor || tensor->view_src != nullptr ||
+         (tensor->type != GGML_TYPE_Q4_0 && tensor->type != GGML_TYPE_Q4_K)) {
+         return false;
+@@ -70,7 +69,8 @@ static bool ggml_vk_tensor_is_repacked_q4_xdna2(const ggml_tensor * tensor) {
+     auto * buf_ctx = (ggml_backend_vk_buffer_context *) buffer->context;
+     const size_t offs = vk_tensor_offset(tensor) + tensor->view_offs;
+     std::lock_guard<std::mutex> lock(buf_ctx->q4_xdna2_mutex);
+-    return buf_ctx->q4_xdna2_offsets.count(offs) != 0;
++    const auto entry = buf_ctx->q4_xdna2_offsets.find(offs);
++    return entry != buf_ctx->q4_xdna2_offsets.end() && (!require_flushed || entry->second);
+ }
+ 
+ static bool ggml_vk_try_repack_q4_xdna2(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+@@ -102,12 +102,11 @@ static bool ggml_vk_try_repack_q4_xdna2(ggml_backend_buffer_t buffer, ggml_tenso
+     }
+     // Write directly to the shared slab and release the source GGUF pages.
+     auto * dst_ptr = reinterpret_cast<q4_xdna2_tile_t *>(dst_data);
+-    const bool ok = tensor->type == GGML_TYPE_Q4_0
+-        ? xdna_repack_q4_0_to_xdna2(static_cast<const uint8_t *>(data), size, dst_ptr, dst_tiles, n, k, true)
+-        : xdna_repack_q4_k_to_xdna2(static_cast<const uint8_t *>(data), size, dst_ptr, dst_tiles, n, k, true);
++    bool flushed = false;
++    const bool ok = xdna_repack_shared_q4_to_xdna2(static_cast<const uint8_t *>(data), size, dst_ptr, dst_tiles, n, k, tensor->type == GGML_TYPE_Q4_K, &flushed);
+     if (ok) {
+         std::lock_guard<std::mutex> lock(buf_ctx->q4_xdna2_mutex);
+-        buf_ctx->q4_xdna2_offsets.insert(tensor_offs);
++        buf_ctx->q4_xdna2_offsets.insert_or_assign(tensor_offs, flushed);
+     }
+     return ok;
+ }
+@@ -16653,6 +16652,12 @@ extern "C" __attribute__((visibility("default")))
+ bool ggml_vk_tensor_is_q4_xdna2(const void * ggml_tensor_ptr) {
+     return ggml_vk_tensor_is_repacked_q4_xdna2((const ggml_tensor *) ggml_tensor_ptr);
+ }
++
++extern "C" {
++static bool ggml_vk_weight_flushed_at_repack(const void * ggml_tensor_ptr) {
++    return ggml_vk_tensor_is_repacked_q4_xdna2(static_cast<const ggml_tensor *>(ggml_tensor_ptr), true);
++}
++}
+ #endif
+ 
+ ggml_backend_buffer_type_t ggml_backend_vk_buffer_type(size_t dev_num) {
+@@ -20356,6 +20361,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+     if (strcmp(name, "ggml_vk_tensor_is_q4_xdna2") == 0) {
+         return (void *) ggml_vk_tensor_is_q4_xdna2;
+     }
++    if (strcmp(name, "ggml_vk_weight_flushed_at_repack") == 0) {
++        return (void *) ggml_vk_weight_flushed_at_repack;
++    }
+ #endif
+     if (strcmp(name, "ggml_backend_get_features") == 0) {
+         return (void *) ggml_backend_vk_get_features;

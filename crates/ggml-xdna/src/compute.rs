@@ -74,7 +74,7 @@ fn pack_bf16_block<T: Copy + Into<f32>>(src: &[T], dst: &mut [u8]) -> bool {
     })
 }
 
-/// Pack one 64-token activation block in the native K-tile and 8x8 microtile order.
+/// Pack one 64-token tile or two tiles interleaved by K in 8x8 microtile order.
 /// Returns false if any value cannot be represented as a finite operand.
 pub fn pack_activations_fp<T: Copy + Into<f32> + Sync>(
     rows: &[T],
@@ -82,11 +82,13 @@ pub fn pack_activations_fp<T: Copy + Into<f32> + Sync>(
     dst: &mut [u8],
     format: ActivationFormat,
 ) -> bool {
-    debug_assert_eq!(rows.len(), TILE_M * k);
-    debug_assert_eq!(dst.len(), (k / Q4_XDNA2_TILE_K) * format.tile_bytes());
+    let token_tiles = rows.len() / (TILE_M * k);
+    debug_assert!(matches!(token_tiles, 1 | 2));
+    debug_assert_eq!(rows.len(), token_tiles * TILE_M * k);
+    debug_assert_eq!(dst.len(), token_tiles * (k / Q4_XDNA2_TILE_K) * format.tile_bytes());
     match format {
-        ActivationFormat::Bfp16 => pack_fp_tiles(rows, k, dst, 9, pack_bfp16_block),
-        ActivationFormat::Bf16 => pack_fp_tiles(rows, k, dst, 16, pack_bf16_block),
+        ActivationFormat::Bfp16 => pack_fp_tiles(rows, k, dst, token_tiles, 9, pack_bfp16_block),
+        ActivationFormat::Bf16 => pack_fp_tiles(rows, k, dst, token_tiles, 16, pack_bf16_block),
         ActivationFormat::Q8_1 => false,
     }
 }
@@ -95,14 +97,15 @@ fn pack_fp_tiles<T: Sync>(
     rows: &[T],
     k: usize,
     dst: &mut [u8],
+    token_tiles: usize,
     row_bytes: usize,
     pack: impl Fn(&[T], &mut [u8]) -> bool + Sync,
 ) -> bool {
-    dst.par_chunks_exact_mut(row_bytes * TILE_M * (Q4_XDNA2_TILE_K / 8))
+    dst.par_chunks_exact_mut(row_bytes * TILE_M * (Q4_XDNA2_TILE_K / 8) * token_tiles)
         .enumerate()
         .all(|(tk, tile)| {
             let mut output_rows = tile.chunks_exact_mut(row_bytes);
-            for mb in (0..TILE_M).step_by(8) {
+            for mb in (0..TILE_M * token_tiles).step_by(8) {
                 for kb in (0..Q4_XDNA2_TILE_K).step_by(8) {
                     for m in mb..mb + 8 {
                         let start = m * k + tk * Q4_XDNA2_TILE_K + kb;
@@ -264,8 +267,40 @@ pub fn mul_mat_q4_xdna2_i8(
         });
 }
 
-/// Checks an output tensor for NaN/Inf values (Non-Negotiable Invariant #4).
-/// Returns `true` if ALL elements are finite, `false` if any NaN/Inf is detected.
+/// Numerical checks for native prefill outputs.
+#[derive(Clone, Copy)]
+pub(crate) enum Watchdog {
+    Sampled,
+    Full,
+    Off,
+}
+
+impl Watchdog {
+    pub(crate) fn from_env() -> Self {
+        match std::env::var("GGML_XDNA_WATCHDOG").as_deref() {
+            Ok("full") => Self::Full,
+            Ok("off") => Self::Off,
+            _ => Self::Sampled,
+        }
+    }
+
+    pub(crate) fn verify(self, dst: &[f32], m: usize, n: usize, stride: usize) -> bool {
+        match self {
+            Self::Full => watchdog_verify_finite(dst, m, n, stride),
+            Self::Off => true,
+            Self::Sampled => (0..m).all(|row| {
+                // Each array worker processes 16 rows and writes its NaN
+                // sentinel to the first lane of the first row.
+                let lane = if row % 16 == 0 { 0 } else { row % Q4_XDNA2_TILE_N };
+                dst[row * stride..row * stride + n]
+                    .chunks(Q4_XDNA2_TILE_N)
+                    .all(|tile| tile[lane.min(tile.len() - 1)].is_finite())
+            }),
+        }
+    }
+}
+
+/// Returns true only if every output value is finite.
 pub fn watchdog_verify_finite(dst: &[f32], m: usize, n: usize, stride_d: usize) -> bool {
     for row in 0..m {
         let slice = &dst[row * stride_d..row * stride_d + n];
@@ -279,7 +314,9 @@ pub fn watchdog_verify_finite(dst: &[f32], m: usize, n: usize, stride_d: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use q4_xdna2_abi::{tile_count, Q4_XDNA2_ACTIVATION_TILE_VALUES, Q4_XDNA2_GROUPS_PER_TILE};
+    use q4_xdna2_abi::{
+        tile_count, Q4_XDNA2_ACTIVATION_TILE_VALUES, Q4_XDNA2_GROUPS_PER_TILE, Q4_XDNA2_TILE_M,
+    };
 
     #[test]
     fn q8_1_uses_independent_groups_and_rounded_metadata() {
@@ -436,5 +473,31 @@ mod tests {
         // Verify NaN watchdog catches injected NaN
         dst[17] = f32::NAN;
         assert!(!watchdog_verify_finite(&dst, m, n, n));
+    }
+
+    #[test]
+    fn watchdog_checks_strided_rows_and_tiles() {
+        let m = Q4_XDNA2_TILE_M * 2;
+        let n = Q4_XDNA2_TILE_N + 7;
+        let stride = n + 3;
+        let mut dst = vec![0.0; m * stride];
+        dst[n] = f32::NAN; // Padding does not belong to the output.
+        assert!(Watchdog::Sampled.verify(&dst, m, n, stride));
+        assert!(Watchdog::Full.verify(&dst, m, n, stride));
+
+        for index in [
+            16 * stride + Q4_XDNA2_TILE_N, // Worker sentinel in the second tile.
+            (m - 1) * stride + n - 1,      // Sample in a partial tile.
+        ] {
+            dst[index] = f32::NAN;
+            assert!(!Watchdog::Full.verify(&dst, m, n, stride));
+            assert!(!Watchdog::Sampled.verify(&dst, m, n, stride));
+            assert!(Watchdog::Off.verify(&dst, m, n, stride));
+            dst[index] = 0.0;
+        }
+
+        dst[1] = f32::INFINITY;
+        assert!(!Watchdog::Full.verify(&dst, m, n, stride));
+        assert!(Watchdog::Sampled.verify(&dst, m, n, stride));
     }
 }

@@ -2,6 +2,7 @@
 //! with zero RAM duplication (`madvise(..., MADV_DONTNEED)`) and optional `.q4x` disk cache.
 
 pub mod cache;
+mod cache_flush;
 
 use q4_xdna2_abi::{
     group_index, qweight_byte_offset, tile_count, tiles_k, tiles_n, Q4Xdna2Tile, Q4_XDNA2_TILE_K,
@@ -138,6 +139,16 @@ pub fn repack_q4_0_to_xdna2(
     n: usize,
     k: usize,
 ) -> Result<()> {
+    repack_q4_0(src, dst, n, k, None)
+}
+
+fn repack_q4_0(
+    src: &[u8],
+    dst: &mut [Q4Xdna2Tile],
+    n: usize,
+    k: usize,
+    flush: Option<cache_flush::CacheFlush>,
+) -> Result<()> {
     if k % Q4_0_BLOCK_SIZE != 0 {
         return Err(RepackError::InvalidK {
             fmt: "Q4_0",
@@ -195,6 +206,9 @@ pub fn repack_q4_0_to_xdna2(
                     }
                 }
                 *dst_tile = tile;
+                if let Some(flush) = flush {
+                    flush.tile(dst_tile);
+                }
             }
         });
 
@@ -209,6 +223,16 @@ pub fn repack_q4_k_to_xdna2(
     dst: &mut [Q4Xdna2Tile],
     n: usize,
     k: usize,
+) -> Result<()> {
+    repack_q4_k(src, dst, n, k, None)
+}
+
+fn repack_q4_k(
+    src: &[u8],
+    dst: &mut [Q4Xdna2Tile],
+    n: usize,
+    k: usize,
+    flush: Option<cache_flush::CacheFlush>,
 ) -> Result<()> {
     if k % Q4_K_BLOCK_SIZE != 0 {
         return Err(RepackError::InvalidK {
@@ -268,6 +292,9 @@ pub fn repack_q4_k_to_xdna2(
                     repack_nibble_pairs(&mut tile, local_n, 0, qs_chunk);
                 }
                 *dst_tile = tile;
+                if let Some(flush) = flush {
+                    flush.tile(dst_tile);
+                }
             }
         });
 
@@ -431,7 +458,7 @@ pub fn dequantize_q4_xdna2(tiles: &[Q4Xdna2Tile], n: usize, k: usize) -> Vec<f32
     out
 }
 
-/// C ABI entry point for `ggml-vulkan` `set_tensor()` to repack `Q4_0` tensors directly
+/// C ABI entry point to repack `Q4_0` tensors directly
 /// into `Vulkan_XDNA_Shared` slabs and optionally release source GGUF mmap pages.
 ///
 /// # Safety
@@ -446,39 +473,10 @@ pub unsafe extern "C" fn xdna_repack_q4_0_to_xdna2(
     k: usize,
     release_src_pages: bool,
 ) -> bool {
-    let need = tile_count(n, k);
-    if src.is_null() || dst.is_null() || dst_tiles < need {
-        return false;
-    }
-    let src_slice = core::slice::from_raw_parts(src, src_len);
-    let dst_slice = core::slice::from_raw_parts_mut(dst, need);
-
-    let ok = if cache::cache_enabled() {
-        let fp = cache::tensor_fingerprint(0, n, k, src_slice);
-        if let Some(dir) = cache::default_cache_dir() {
-            if cache::try_load_cached(&dir, 0, n, k, fp, dst_slice) {
-                true
-            } else {
-                let res = repack_q4_0_to_xdna2(src_slice, dst_slice, n, k).is_ok();
-                if res {
-                    let _ = cache::save_cached(&dir, 0, n, k, fp, dst_slice);
-                }
-                res
-            }
-        } else {
-            repack_q4_0_to_xdna2(src_slice, dst_slice, n, k).is_ok()
-        }
-    } else {
-        repack_q4_0_to_xdna2(src_slice, dst_slice, n, k).is_ok()
-    };
-
-    if ok && release_src_pages {
-        madvise_dontneed(src, src_len);
-    }
-    ok
+    repack_ffi(src, src_len, dst, dst_tiles, n, k, false, release_src_pages, None)
 }
 
-/// C ABI entry point for `ggml-vulkan` `set_tensor()` to repack `Q4_K` tensors directly
+/// C ABI entry point to repack `Q4_K` tensors directly
 /// into `Vulkan_XDNA_Shared` slabs and optionally release source GGUF mmap pages.
 ///
 /// # Safety
@@ -493,6 +491,44 @@ pub unsafe extern "C" fn xdna_repack_q4_k_to_xdna2(
     k: usize,
     release_src_pages: bool,
 ) -> bool {
+    repack_ffi(src, src_len, dst, dst_tiles, n, k, true, release_src_pages, None)
+}
+
+/// Repacks shared Vulkan weights and reports whether the repacked bytes have
+/// been flushed to memory. `is_q4_k` selects Q4_K; false selects Q4_0.
+///
+/// # Safety
+/// `src` must be valid for `src_len` bytes, `dst` for `dst_tiles` tiles, and
+/// `flushed` must point to a writable bool. The regions must not overlap.
+#[no_mangle]
+pub unsafe extern "C" fn xdna_repack_shared_q4_to_xdna2(
+    src: *const u8,
+    src_len: usize,
+    dst: *mut Q4Xdna2Tile,
+    dst_tiles: usize,
+    n: usize,
+    k: usize,
+    is_q4_k: bool,
+    flushed: *mut bool,
+) -> bool {
+    let flush = cache_flush::CacheFlush::detect();
+    let ok = repack_ffi(src, src_len, dst, dst_tiles, n, k, is_q4_k, true, flush);
+    *flushed = ok && flush.is_some();
+    ok
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn repack_ffi(
+    src: *const u8,
+    src_len: usize,
+    dst: *mut Q4Xdna2Tile,
+    dst_tiles: usize,
+    n: usize,
+    k: usize,
+    is_q4_k: bool,
+    release_src_pages: bool,
+    flush: Option<cache_flush::CacheFlush>,
+) -> bool {
     let need = tile_count(n, k);
     if src.is_null() || dst.is_null() || dst_tiles < need {
         return false;
@@ -500,27 +536,34 @@ pub unsafe extern "C" fn xdna_repack_q4_k_to_xdna2(
     let src_slice = core::slice::from_raw_parts(src, src_len);
     let dst_slice = core::slice::from_raw_parts_mut(dst, need);
 
-    let ok = if cache::cache_enabled() {
-        let fp = cache::tensor_fingerprint(1, n, k, src_slice);
-        if let Some(dir) = cache::default_cache_dir() {
-            if cache::try_load_cached(&dir, 1, n, k, fp, dst_slice) {
-                true
-            } else {
-                let res = repack_q4_k_to_xdna2(src_slice, dst_slice, n, k).is_ok();
-                if res {
-                    let _ = cache::save_cached(&dir, 1, n, k, fp, dst_slice);
-                }
-                res
+    let format = u32::from(is_q4_k);
+    let repack = if is_q4_k { repack_q4_k } else { repack_q4_0 };
+    let dir = cache::cache_enabled().then(cache::default_cache_dir).flatten();
+    let ok = if let Some(dir) = dir {
+        let fp = cache::tensor_fingerprint(format, n, k, src_slice);
+        if cache::try_load_cached(&dir, format, n, k, fp, dst_slice) {
+            if let Some(flush) = flush {
+                dst_slice.par_iter().for_each(|tile| flush.tile(tile));
             }
+            true
         } else {
-            repack_q4_k_to_xdna2(src_slice, dst_slice, n, k).is_ok()
+            let ok = repack(src_slice, dst_slice, n, k, flush).is_ok();
+            if ok {
+                let _ = cache::save_cached(&dir, format, n, k, fp, dst_slice);
+            }
+            ok
         }
     } else {
-        repack_q4_k_to_xdna2(src_slice, dst_slice, n, k).is_ok()
+        repack(src_slice, dst_slice, n, k, flush).is_ok()
     };
 
-    if ok && release_src_pages {
-        madvise_dontneed(src, src_len);
+    if ok {
+        if release_src_pages {
+            madvise_dontneed(src, src_len);
+        }
+        if let Some(flush) = flush {
+            flush.finish();
+        }
     }
     ok
 }

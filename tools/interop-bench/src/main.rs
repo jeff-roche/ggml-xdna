@@ -8,7 +8,7 @@ use std::time::Instant;
 use ash::khr;
 use ash::vk;
 use xdna_driver::{
-    BoWindowManager, DrmSyncobj, SlabKey, XdnaDevice,
+    BoWindowManager, DrmSyncobj, PowerMode, SlabKey, XdnaDevice,
     DEFAULT_MAX_BO_BYTES,
 };
 
@@ -609,6 +609,23 @@ fn bench_prime_roundtrip(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--set-power-mode") {
+        let mode = match (args.len(), args.get(2).map(String::as_str)) {
+            (3, Some("default")) => PowerMode::Default,
+            (3, Some("performance")) => PowerMode::Performance,
+            (3, Some("turbo")) => PowerMode::Turbo,
+            _ => {
+                eprintln!("Usage: interop-bench --set-power-mode <default|performance|turbo>");
+                std::process::exit(2);
+            }
+        };
+        if let Err(err) = XdnaDevice::open_default().and_then(|device| device.set_power_mode(mode)) {
+            eprintln!("Failed to set NPU power mode: {err}");
+            std::process::exit(1);
+        }
+        println!("NPU power mode set to {}", args[2]);
+        return;
+    }
     if args.get(1).map(|s| s.as_str()) == Some("--telemetry") {
         let large_model = match args.get(3).map(String::as_str) {
             None => false,

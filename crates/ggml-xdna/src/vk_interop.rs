@@ -8,7 +8,7 @@ use crate::sys;
 
 type ExportDmabufFn = unsafe extern "C" fn(*const c_void, *mut XdnaVkSlabExport) -> bool;
 
-fn resolve_export(name: &[u8]) -> Option<ExportDmabufFn> {
+fn resolve_proc(name: &[u8]) -> *mut c_void {
     unsafe {
         let mut ptr = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr().cast());
         if ptr.is_null() {
@@ -25,12 +25,18 @@ fn resolve_export(name: &[u8]) -> Option<ExportDmabufFn> {
                 }
             }
         }
-        if ptr.is_null() {
-            None
-        } else {
-            Some(core::mem::transmute(ptr))
-        }
+        ptr
     }
+}
+
+pub fn weight_flushed_at_repack(tensor: *const c_void) -> bool {
+    let ptr = resolve_proc(b"ggml_vk_weight_flushed_at_repack\0");
+    if ptr.is_null() {
+        return false;
+    }
+    let is_flushed: unsafe extern "C" fn(*const c_void) -> bool =
+        unsafe { core::mem::transmute(ptr) };
+    unsafe { is_flushed(tensor) }
 }
 
 pub fn export_buffer_dmabuf(ggml_buffer: *const c_void) -> Option<XdnaVkSlabExport> {
@@ -42,7 +48,11 @@ pub fn export_tensor_dmabuf(ggml_tensor: *const c_void) -> Option<XdnaVkSlabExpo
 }
 
 fn export(name: &[u8], object: *const c_void) -> Option<XdnaVkSlabExport> {
-    let f = resolve_export(name)?;
+    let ptr = resolve_proc(name);
+    if ptr.is_null() {
+        return None;
+    }
+    let f: ExportDmabufFn = unsafe { core::mem::transmute(ptr) };
     let mut out = XdnaVkSlabExport {
         magic: 0,
         version: 0,

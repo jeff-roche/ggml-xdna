@@ -1,6 +1,7 @@
 //! Native KMQ submission for compiler-generated AIE2P GEMM programs.
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use q4_xdna2_abi::{
     ActivationFormat, Q4_XDNA2_ACTIVATION_TILE_BYTES, Q4_XDNA2_RMS_WIDTH, Q4_XDNA2_SWIGLU_HIDDEN,
@@ -239,6 +240,7 @@ impl GemmHeap {
 /// One configured AIE2P GEMM program. Retains its command BO, PDI and
 /// instruction BO across dispatches.
 pub struct GemmKernel {
+    timing: Option<DispatchTiming>,
     context: Option<Context>,
     command_map: MmapRegion,
     command: Bo,
@@ -248,6 +250,12 @@ pub struct GemmKernel {
     _pdi: Bo,
     heap: Arc<GemmHeap>,
     geometry: Geometry,
+}
+
+#[derive(Default)]
+pub struct DispatchTiming {
+    pub dma_patch: Duration,
+    pub instruction_sync: Duration,
 }
 
 struct Instructions {
@@ -290,6 +298,14 @@ enum Geometry {
 }
 
 impl GemmKernel {
+    /// Number of 64-token activation tiles sharing one streamed weight tile.
+    pub fn token_tiles_per_block(&self) -> usize {
+        match &self.geometry {
+            Geometry::Runtime(dma) => dma.token_tiles_per_block(),
+            Geometry::Fixed(..) => 1,
+        }
+    }
+
     pub fn new(
         device: &Arc<XdnaDevice>,
         k: usize,
@@ -465,6 +481,7 @@ impl GemmKernel {
         let command_map = command.map(4096)?;
 
         Ok(Self {
+            timing: None,
             context: Some(context),
             command_map,
             command,
@@ -475,6 +492,14 @@ impl GemmKernel {
             heap,
             geometry,
         })
+    }
+
+    pub fn profile_dispatches(&mut self, enabled: bool) {
+        self.timing = enabled.then(DispatchTiming::default);
+    }
+
+    pub fn take_dispatch_timing(&mut self) -> Option<DispatchTiming> {
+        self.timing.as_mut().map(std::mem::take)
     }
 
     /// Dispatch one 64-token block, using BO handles and their
@@ -528,7 +553,8 @@ impl GemmKernel {
     /// Dispatch consecutive 64-token blocks with one KMQ command.
     ///
     /// # Safety
-    /// The packed activation blocks each begin with the same shape header.
+    /// Each group of `token_tiles_per_block()` activation tiles begins with a shape
+    /// header. A partial group uses a single tile and header. `blocks` counts 64-token tiles.
     /// All bindings must remain valid and synchronized as for `dispatch`.
     pub unsafe fn dispatch_runtime_batch(
         &mut self,
@@ -620,31 +646,39 @@ impl GemmKernel {
             Dispatch::SwiGlu => self.swiglu.as_ref(),
         }
         .ok_or(XdnaError::InvalidKernel("kernel entry is not configured"))?;
-        let (blocks, strides) = match dispatch {
+        let token_tiles = self.token_tiles_per_block();
+        let (groups, strides) = match dispatch {
             Dispatch::Projection(Some((shape, blocks))) => {
-                (blocks, [shape.activation_bo_bytes(), 0, shape.output_bytes])
+                (
+                    blocks.div_ceil(token_tiles),
+                    [shape.activation_bo_bytes() * token_tiles, 0, shape.output_bytes * token_tiles],
+                )
             }
             _ => (1, [0; 3]),
         };
         let record_bytes = instructions.bytes as usize - TXN_HEADER_BYTES;
-        let txn_bytes = TXN_HEADER_BYTES + record_bytes * blocks;
+        let txn_bytes = TXN_HEADER_BYTES + record_bytes * groups;
+        let patch_start = self.timing.as_ref().map(|_| Instant::now());
         let mut heap_map = self.heap.mapping()?;
         let scratch =
             &mut heap_map.as_mut_slice()[instructions.offset..instructions.offset + txn_bytes];
-        if let (Geometry::Runtime(dma), Dispatch::Projection(Some((shape, _)))) =
+        if let (Geometry::Runtime(dma), Dispatch::Projection(Some((shape, blocks)))) =
             (&self.geometry, dispatch)
         {
-            dma.patch(scratch, shape);
+            dma.patch(scratch, shape, token_tiles.min(blocks), 0);
             scratch[8..12]
-                .copy_from_slice(&(instructions.operations * blocks as u32).to_le_bytes());
+                .copy_from_slice(&(instructions.operations * groups as u32).to_le_bytes());
             scratch[12..16].copy_from_slice(&(txn_bytes as u32).to_le_bytes());
             // The transaction's output wait retires each block before the
             // next block reuses its shim descriptors.
-            for block in 1..blocks {
+            for group in 1..groups {
                 scratch.copy_within(
                     TXN_HEADER_BYTES..instructions.bytes as usize,
-                    TXN_HEADER_BYTES + block * record_bytes,
+                    TXN_HEADER_BYTES + group * record_bytes,
                 );
+            }
+            if groups > 1 && blocks % token_tiles != 0 {
+                dma.patch(scratch, shape, blocks % token_tiles, (groups - 1) * record_bytes);
             }
         }
         // The KMQ firmware reads addresses from the shim DMA descriptors.
@@ -656,21 +690,28 @@ impl GemmKernel {
                 }
                 _ => patch.addend,
             };
-            for block in 0..blocks {
+            for group in 0..groups {
                 let addend = offset
-                    .checked_add((block * strides.get(patch.binding).copied().unwrap_or(0)) as u64)
+                    .checked_add((group * strides.get(patch.binding).copied().unwrap_or(0)) as u64)
                     .filter(|&addend| addend < bytes as u64)
                     .ok_or(XdnaError::InvalidKernel("DMA address exceeds its binding"))?;
                 let address = base
                     .checked_add(addend)
                     .and_then(|addr| addr.checked_add(DDR_APERTURE_OFFSET))
                     .ok_or(XdnaError::InvalidKernel("DMA address overflow"))?;
-                let offset = patch.offset + block * record_bytes;
+                let offset = patch.offset + group * record_bytes;
                 scratch[offset..offset + 8].copy_from_slice(&address.to_le_bytes());
             }
         }
         drop(heap_map);
+        if let Some((timing, start)) = self.timing.as_mut().zip(patch_start) {
+            timing.dma_patch += start.elapsed();
+        }
+        let sync_start = self.timing.as_ref().map(|_| Instant::now());
         instructions.bo.sync_to_device(txn_bytes)?;
+        if let Some((timing, start)) = self.timing.as_mut().zip(sync_start) {
+            timing.instruction_sync += start.elapsed();
+        }
         // ERT_START_NPU: CU mask, instruction descriptor, and the MLIR_AIE
         // instruction-buffer opcode.
         let payload = [

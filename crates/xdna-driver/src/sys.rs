@@ -206,6 +206,7 @@ pub const DRM_AMDXDNA_GET_POWER_MODE: u32 = 9;
 pub const DRM_AMDXDNA_QUERY_TELEMETRY: u32 = 10;
 pub const DRM_AMDXDNA_GET_FORCE_PREEMPT_STATE: u32 = 11;
 pub const DRM_AMDXDNA_QUERY_RESOURCE_INFO: u32 = 12;
+pub const DRM_AMDXDNA_SET_POWER_MODE: u32 = 0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -376,6 +377,21 @@ pub struct amdxdna_drm_get_info {
     pub buffer: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct amdxdna_drm_set_state {
+    pub param: u32,
+    pub buffer_size: u32,
+    pub buffer: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct amdxdna_drm_set_power_mode {
+    pub power_mode: u8,
+    pub pad: [u8; 7],
+}
+
 pub const DRM_IOCTL_AMDXDNA_CREATE_HWCTX: libc::c_ulong =
     drm_iowr::<amdxdna_drm_create_hwctx>(DRM_COMMAND_BASE + DRM_AMDXDNA_CREATE_HWCTX);
 pub const DRM_IOCTL_AMDXDNA_DESTROY_HWCTX: libc::c_ulong =
@@ -392,6 +408,8 @@ pub const DRM_IOCTL_AMDXDNA_EXEC_CMD: libc::c_ulong =
     drm_iowr::<amdxdna_drm_exec_cmd>(DRM_COMMAND_BASE + DRM_AMDXDNA_EXEC_CMD);
 pub const DRM_IOCTL_AMDXDNA_GET_INFO: libc::c_ulong =
     drm_iowr::<amdxdna_drm_get_info>(DRM_COMMAND_BASE + DRM_AMDXDNA_GET_INFO);
+pub const DRM_IOCTL_AMDXDNA_SET_STATE: libc::c_ulong =
+    drm_iowr::<amdxdna_drm_set_state>(DRM_COMMAND_BASE + DRM_AMDXDNA_SET_STATE);
 pub const DRM_IOCTL_AMDXDNA_WAIT_CMD: libc::c_ulong =
     drm_iow::<amdxdna_drm_wait_cmd>(DRM_COMMAND_BASE + DRM_AMDXDNA_WAIT_CMD);
 
@@ -419,5 +437,26 @@ mod tests {
         assert_eq!(size_of::<amdxdna_drm_wait_cmd>(), 16);
         assert_eq!(size_of::<amdxdna_drm_get_info>(), 16);
         assert_eq!(size_of::<amdxdna_drm_query_aie_metadata>(), 64);
+    }
+
+    #[test]
+    fn test_set_power_mode_uapi() {
+        use core::mem::{align_of, offset_of};
+
+        // Values checked against <drm/amdxdna_accel.h>.
+        assert_eq!(size_of::<amdxdna_drm_set_state>(), 16);
+        assert_eq!(align_of::<amdxdna_drm_set_state>(), 8);
+        assert_eq!(offset_of!(amdxdna_drm_set_state, param), 0);
+        assert_eq!(offset_of!(amdxdna_drm_set_state, buffer_size), 4);
+        assert_eq!(offset_of!(amdxdna_drm_set_state, buffer), 8);
+        assert_eq!(size_of::<amdxdna_drm_set_power_mode>(), 8);
+        assert_eq!(align_of::<amdxdna_drm_set_power_mode>(), 1);
+        assert_eq!(offset_of!(amdxdna_drm_set_power_mode, power_mode), 0);
+        assert_eq!(offset_of!(amdxdna_drm_set_power_mode, pad), 1);
+        assert_eq!(DRM_AMDXDNA_SET_POWER_MODE, 0);
+        assert_eq!(DRM_IOCTL_AMDXDNA_SET_STATE, 0xc010_6448);
+        assert_eq!(crate::PowerMode::Default as u8, 0);
+        assert_eq!(crate::PowerMode::Performance as u8, 3);
+        assert_eq!(crate::PowerMode::Turbo as u8, 4);
     }
 }

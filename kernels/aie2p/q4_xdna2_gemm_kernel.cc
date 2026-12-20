@@ -505,10 +505,13 @@ static inline Acc32Float dequantization_offset(const aie::vector<float, 32> & of
 // Unpack and dequantize eight weight rows at a time, reusing the native
 // operands across every token block before moving to the next eight rows.
 [[gnu::noinline]] static void dequantize_strip(const q4_xdna2_tile_t * w, const WeightMetadata & meta,
-                                               unsigned nb, FpWeight * dst) {
+                                               unsigned nb, FpWeight * dst, [[maybe_unused]] unsigned slot = 0) {
     const auto zeros = aie::load_v<64>(meta.zeros[nb * 8]);
 #ifdef Q4_XDNA2_COMPUTE_BFP16
     aie::block_vector_output_buffer_stream<FpWeight, 64> packed(dst);
+#ifdef Q4_XDNA2_PAIR_TOKENS
+    packed.seek(slot);
+#endif
 #endif
     for (unsigned group = 0; group < 2; ++group) {
         const auto [scale0, scale1] = repeat_row_factors(aie::load_v<8>(meta.scales[group] + nb * 8));
@@ -524,7 +527,13 @@ static inline Acc32Float dequantization_offset(const aie::vector<float, 32> & of
             const auto weight1 = dequantize_quad(q.extract<32>(1), scales1, offset1);
 #ifdef Q4_XDNA2_COMPUTE_BFP16
             // B is transposed in the native BFP instruction.
-            packed.push(aie::concat(weight0, weight1).to_vector<FpWeight>());
+            const auto operand = aie::concat(weight0, weight1).to_vector<FpWeight>();
+#ifdef Q4_XDNA2_PAIR_TOKENS
+            // Put the adjacent N operands next to each other in K order.
+            packed.push_seek(operand, 1);
+#else
+            packed.push(operand);
+#endif
 #else
             const auto weights = aie::concat(weight0.to_vector<FpWeight>(), weight1.to_vector<FpWeight>());
             aie::store_v(dst + (group * 4 + kb) * 64, aie::transpose(weights, 8, 8));
@@ -553,9 +562,15 @@ template<unsigned Rows>
             const auto a2 = in_a.pop();
             const auto a3 = in_a.pop_seek(-8);
             const auto b0 = in_w.pop();
+#ifdef Q4_XDNA2_PAIR_TOKENS
+            const auto b2 = in_w.pop();
+            const auto b1 = in_w.pop();
+            const auto b3 = in_w.pop();
+#else
             const auto b1 = in_w.pop_seek(6);
             const auto b2 = in_w.pop();
             const auto b3 = in_w.pop_seek(-8);
+#endif
             top0.mac(a0, aie::op_transpose(b0));
             top1.mac(a0, aie::op_transpose(b2));
             bot0.mac(a2, aie::op_transpose(b0));
@@ -585,25 +600,47 @@ template<unsigned Rows>
 #endif
 }
 
-template<unsigned Rows>
-static void gemm_fp_tile(const uint8_t * activation, const q4_xdna2_tile_t * w, float * c) {
+template<unsigned Rows, bool Paired = false>
+static void gemm_fp_tile(const uint8_t * activation, const q4_xdna2_tile_t * w, float * c,
+                         const uint8_t * second_activation = nullptr, float * second_c = nullptr) {
     WeightMetadata meta;
     alignas(64) uint8_t dequantized[FpStripCount * FpStripBytes];
     auto * weights = reinterpret_cast<FpWeight *>(dequantized);
     decode_weights(w, meta);
     // BFP has no NaN mantissa. Keep a sentinel in the FP32 output tile
     // until it is released to the host's nonfinite-output watchdog.
-    if (!meta.finite || (__builtin_bit_cast(uint32_t, c[0]) & 0x7f800000) == 0x7f800000) {
+    const bool first_valid = meta.finite && (__builtin_bit_cast(uint32_t, c[0]) & 0x7f800000) != 0x7f800000;
+    if (!first_valid) {
         c[0] = __builtin_nanf("");
+    }
+    bool second_valid = false;
+    if constexpr (Paired) {
+        second_valid = meta.finite && (__builtin_bit_cast(uint32_t, second_c[0]) & 0x7f800000) != 0x7f800000;
+        if (!second_valid) {
+            second_c[0] = __builtin_nanf("");
+        }
+    }
+    if (!first_valid && !second_valid) {
         return;
     }
     for (unsigned nb = 0; nb < 8; nb += FpStripCount) {
         for (unsigned strip = 0; strip < FpStripCount; ++strip) {
+#ifdef Q4_XDNA2_PAIR_TOKENS
+            dequantize_strip(w, meta, nb + strip, weights, strip);
+#else
             dequantize_strip(w, meta, nb + strip, reinterpret_cast<FpWeight *>(dequantized + strip * FpStripBytes));
+#endif
         }
         // Checkpoint the hardware accumulator as FP32 across the K=64 FIFO
         // boundary. The output FIFO is released only after the entire K loop.
-        fp_update_strip<Rows>(activation, weights, c + nb * 64);
+        if (first_valid) {
+            fp_update_strip<Rows>(activation, weights, c + nb * 64);
+        }
+        if constexpr (Paired) {
+            if (second_valid) {
+                fp_update_strip<Rows>(second_activation, weights, second_c + nb * 64);
+            }
+        }
     }
 }
 #endif
@@ -749,3 +786,14 @@ extern "C" void q4_xdna2_gemm_tile_16x64(
     gemm_tile<16>(PlanarActivations{a, static_cast<unsigned>(row)}, w, c_acc);
 #endif
 }
+
+#if defined(__AIE_ARCH__) && defined(Q4_XDNA2_PAIR_TOKENS)
+extern "C" void q4_xdna2_gemm_pair_16x64(
+    const uint8_t * a, const uint8_t * second_a, const q4_xdna2_tile_t * w,
+    float * c, float * second_c, int32_t row
+) {
+    constexpr unsigned row_bytes = Q4_XDNA2_ACTIVATION_BFP16_BYTES / Q4_XDNA2_TILE_M;
+    const auto offset = row * row_bytes;
+    gemm_fp_tile<16, true>(a + offset, w, c, second_a + offset, second_c);
+}
+#endif

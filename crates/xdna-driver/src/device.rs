@@ -13,6 +13,16 @@ pub struct XdnaDevice {
     file: File,
 }
 
+/// Power modes exposed by the manual `DRM_IOCTL_AMDXDNA_SET_STATE` helper.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerMode {
+    Default = 0,
+    /// `POWER_MODE_HIGH` in the kernel UAPI.
+    Performance = 3,
+    Turbo = 4,
+}
+
 /// Information returned by `DRM_IOCTL_AMDXDNA_GET_BO_INFO`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BoInfo {
@@ -128,6 +138,25 @@ impl XdnaDevice {
 
     pub fn as_raw_fd(&self) -> RawFd {
         self.file.as_raw_fd()
+    }
+
+    /// Changes the device-wide NPU power mode. The kernel requires root.
+    pub fn set_power_mode(&self, mode: PowerMode) -> Result<()> {
+        let mut power = sys::amdxdna_drm_set_power_mode {
+            power_mode: mode as u8,
+            pad: [0; 7],
+        };
+        let mut req = sys::amdxdna_drm_set_state {
+            param: sys::DRM_AMDXDNA_SET_POWER_MODE,
+            buffer_size: core::mem::size_of_val(&power) as u32,
+            buffer: (&mut power as *mut sys::amdxdna_drm_set_power_mode) as u64,
+        };
+        do_ioctl(
+            self.as_raw_fd(),
+            sys::DRM_IOCTL_AMDXDNA_SET_STATE,
+            &mut req,
+            "DRM_IOCTL_AMDXDNA_SET_STATE",
+        )
     }
 
     /// Queries raw `AMDXDNA_GET_INFO` parameter into `out`.

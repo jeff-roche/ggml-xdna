@@ -11,7 +11,7 @@ pub mod sys;
 
 pub use bo_window::{BoBackend, BoWindowManager, BoWindowStats, MappedBo, SlabKey, DEFAULT_MAX_BO_BYTES};
 pub use device::{
-    dmabuf_sync, mmap_fd, AieMetadata, BoInfo, FirmwareVersion, MmapRegion, ResourceInfo,
+    dmabuf_sync, mmap_fd, AieMetadata, BoInfo, FirmwareVersion, MmapRegion, PowerMode, ResourceInfo,
     XdnaDevice, DEFAULT_DEVICE_PATH,
 };
 pub use dma_patch::RuntimeGemmShape;
