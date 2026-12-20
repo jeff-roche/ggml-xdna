@@ -110,9 +110,19 @@ fn runtime() -> Option<&'static Mutex<Runtime>> {
     static NATIVE: OnceLock<Option<Mutex<Runtime>>> = OnceLock::new();
     NATIVE
         .get_or_init(|| {
-            let path = std::env::var_os("GGML_XDNA_KERNEL_DIR")?;
-            let path = PathBuf::from(path);
-            match Runtime::new(path) {
+            let runtime = if let Some(path) = std::env::var_os("GGML_XDNA_KERNEL_DIR") {
+                if path.is_empty() {
+                    return None;
+                }
+                Runtime::new(PathBuf::from(path))
+            } else {
+                let cache = PathBuf::from(std::env::var_os("HOME")?).join(".cache/ggml-xdna/kernels");
+                [cache.clone(), cache.join("wp05d-runtime-bfp16")]
+                    .into_iter()
+                    .filter_map(Runtime::new)
+                    .find(|runtime| runtime.activation_format == ActivationFormat::Bfp16)
+            };
+            match runtime {
                 Some(runtime) => Some(Mutex::new(runtime)),
                 None => {
                     eprintln!("[ggml-xdna] WARN: no compatible native GEMM catalog; using Vulkan");

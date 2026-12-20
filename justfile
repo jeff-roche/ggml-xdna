@@ -47,7 +47,7 @@ install-plugin: build-rust
 build-kernels-image:
     {{container_engine}} build -t {{iron_image}} -f kernels/aie2p/Containerfile kernels/aie2p
 
-# Compile AIE2P Q4_XDNA2 kernels inside the container into ~/.cache/ggml-xdna/kernels/
+# Compile AIE2P kernels into ~/.cache/ggml-xdna/kernels/ (default: BFP16 4×8 runtime)
 build-kernels *options:
     mkdir -p "{{kernel_out_dir}}"
     {{container_engine}} run --rm \

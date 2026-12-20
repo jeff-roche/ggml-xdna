@@ -280,13 +280,14 @@ impl<B: BoBackend> Drop for BoWindowManager<B> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
-    use std::fs::OpenOptions;
-    use std::os::fd::AsRawFd;
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::MetadataExt;
 
     struct MockBackend {
         next_handle: RefCell<u32>,
         closed: RefCell<Vec<u32>>,
-        mapped: RefCell<HashMap<u32, usize>>,
+        mapped: RefCell<HashMap<u32, File>>,
     }
 
     impl MockBackend {
@@ -308,28 +309,29 @@ mod tests {
         }
 
         fn close_bo(&self, handle: u32) -> Result<()> {
-            if let Some(address) = self.mapped.borrow_mut().remove(&handle) {
-                let mut page_state = 0;
-                let rc = unsafe { libc::mincore(address as *mut libc::c_void, 1, &mut page_state) };
-                assert_eq!(rc, -1, "SVA mapping must be gone before GEM_CLOSE");
-                assert_eq!(
-                    std::io::Error::last_os_error().raw_os_error(),
-                    Some(libc::ENOMEM)
-                );
+            if let Some(file) = self.mapped.borrow_mut().remove(&handle) {
+                let inode = file.metadata().unwrap().ino().to_string();
+                let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+                // Look for this backing file, not the address. Parallel
+                // threads can map something else at the just-freed address.
+                assert!(!maps.lines().any(|line| {
+                    let mut fields = line.split_whitespace().skip(4);
+                    fields.next() == Some(inode.as_str())
+                        && fields.next() == Some("/memfd:ggml-xdna-bo-test")
+                }), "SVA mapping must be gone before GEM_CLOSE");
             }
             self.closed.borrow_mut().push(handle);
             Ok(())
         }
 
         fn map_bo(&self, handle: u32, size: usize) -> Result<(BoInfo, MmapRegion)> {
-            let zero = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/zero")
-                .unwrap();
-            let mapping = crate::mmap_fd(zero.as_raw_fd(), 0, size)?;
+            let fd = unsafe { libc::memfd_create(c"ggml-xdna-bo-test".as_ptr(), libc::MFD_CLOEXEC) };
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            let file = unsafe { File::from_raw_fd(fd) };
+            file.set_len(size as u64).unwrap();
+            let mapping = crate::mmap_fd(file.as_raw_fd(), 0, size)?;
             let address = mapping.as_ptr() as usize;
-            assert!(self.mapped.borrow_mut().insert(handle, address).is_none());
+            assert!(self.mapped.borrow_mut().insert(handle, file).is_none());
             Ok((
                 BoInfo {
                     handle,

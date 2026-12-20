@@ -335,8 +335,8 @@ def main():
     probes.add_argument("--single-tile", action="store_true", help="Build only the fixed 64x2048x64 G5A probe")
     parser.add_argument("--profile-phases", action="store_true", help="Record per-phase tile cycles for --single-tile")
     parser.add_argument("--epilogue", choices=["compensated", "bf16-acc32"], default="compensated")
-    parser.add_argument("--compute-mode", choices=["int8", "bfp16", "bf16"], default="int8",
-                        help="Select the matrix operand format")
+    parser.add_argument("--compute-mode", choices=["int8", "bfp16", "bf16"], default="bfp16",
+                        help="Select the matrix operand format (default: bfp16)")
     probes.add_argument("--array-columns", type=int, choices=[4, 8], default=0, help="Build the standalone 512x2048x2048 array")
     probes.add_argument("--runtime-array", type=int, choices=[4, 8], default=0, help="Build a runtime-shaped array catalog")
     parser.add_argument("--rmsnorm", action="store_true", help="Include the fused RMSNorm input path")
@@ -349,14 +349,18 @@ def main():
         parser.error("--runtime-array and --legacy-fixed cannot be combined")
     if args.profile_phases and not args.single_tile:
         parser.error("--profile-phases requires --single-tile")
-    if args.compute_mode != "int8" and (not (args.single_tile or args.array_columns or args.runtime_array)
-                                       or args.profile_phases or args.epilogue != "compensated"):
-        parser.error("Floating-point modes require a single-tile or array build without INT8 epilogue or profiling options")
+    if args.compute_mode != "int8" and (args.profile_phases or args.epilogue != "compensated"
+                                       or args.rmsnorm or args.swiglu
+                                       or (args.legacy_fixed and not (args.single_tile or args.array_columns))):
+        parser.error("Use --compute-mode int8 for legacy fixed shapes, fusion, or INT8 epilogue and phase options")
+    array_columns = args.array_columns or args.runtime_array
+    if not array_columns and not args.single_tile and args.compute_mode != "int8":
+        array_columns = 8
 
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     build_catalog(out_dir, args.abi_include.resolve(), fixed, args.rmsnorm or args.swiglu, args.swiglu,
-                  args.single_tile, args.array_columns or args.runtime_array, args.profile_phases,
+                  args.single_tile, array_columns, args.profile_phases,
                   args.epilogue, args.compute_mode)
 
 

@@ -49,7 +49,9 @@ ggml-xdna/
   * `Q4_0`: Each tile row stores the original binary16 `d` for each group. The dequantization formula is `(q - 8) * d`.
 * **Padding Rule:** If `N` or `K` is not a multiple of 64, pad trailing rows/cols with zeros (`q = 0, scale = 0, min = 0`).
 
-Native prefill packs activations in 64-token by 64-element DMA tiles. Each 32-element group uses Vulkan's Q8_1 convention: signed INT8 values, with the scale and scaled sum independently rounded to binary16 and widened to FP32 for the AIE kernel. This activation format is versioned independently of the shared weight layout.
+Native prefill defaults to BFP16 activation ABI v3 on the 4×8 array. It packs each 64-token by 64-element DMA tile directly from F32 or F16 into 8×8 microtiles with one shared exponent per eight values. Explicit INT8 catalogs retain activation ABI v2 (Vulkan-compatible Q8_1), and BF16 catalogs use ABI v3. The activation ABI is independent of the shared weight layout.
+
+`just build-kernels` installs the default catalog under `~/.cache/ggml-xdna/kernels/`. When `GGML_XDNA_KERNEL_DIR` is unset, the plug-in tries that BFP16 catalog, then the verified `wp05d-runtime-bfp16` catalog under the same directory. Point `GGML_XDNA_KERNEL_DIR` at an explicit catalog to select another mode, or set it to an empty value to opt out of native prefill.
 
 ---
 
@@ -95,7 +97,7 @@ bool ggml_vk_export_dmabuf(const void* ggml_buffer, xdna_vk_slab_export_t* out);
 ## 5. Scheduler Routing Policy (`libggml-xdna.so`)
 
 Vulkan keeps graph allocation and scheduling ownership and calls `libggml-xdna.so` through the backend registry for eligible nodes. This preserves the existing tensor allocations for downstream Vulkan ops and allows Vulkan to recompute a failed projection in place. Native GEMM eligibility requires:
-1. `op->op == GGML_OP_MUL_MAT` with a catalog entry for K and N, and contiguous F32 activations and output. The current kernels process full 64-token blocks.
+1. `op->op == GGML_OP_MUL_MAT` with a catalog entry for K and N, contiguous F32 output, and contiguous F32 activations (F16 is also supported by ABI v3). Kernels process full 64-token blocks; runtime projections can submit up to 32 blocks in one command, subject to activation scratch capacity.
 2. `op->src[1]->ne[1] >= min_prefill_tokens` (default `32`, env `GGML_XDNA_MIN_TOKENS`).
 3. `M * N * K >= min_mac_threshold` (default `32768`).
 4. Weights, activations and output reside in XDNA-mappable `Vulkan_XDNA_Shared` buffers; the weight tensor has the `Q4_XDNA2` flag set.
@@ -108,7 +110,7 @@ Vulkan keeps graph allocation and scheduling ownership and calls `libggml-xdna.s
 | Metric | Target |
 | :--- | :--- |
 | **Repack / Shader Numerical Accuracy** | Max abs diff vs. `ggml-cpu` FP32 reference <= `1e-3`; WikiText-2 PPL delta <= `0.05` |
-| **NPU Prefill Accuracy** | Cosine similarity >= `0.999` vs. FP32 ref on 1k-token prompt; PPL delta <= `0.15` |
+| **NPU Prefill Accuracy** | Cosine similarity >= `0.999` on a 1k-token prompt; relative WikiText-2 PPL degradation `(hybrid_ppl - stock_ppl) / stock_ppl <= 0.01` vs. same-build stock Vulkan. Lower PPL always passes. |
 | **Memory Footprint (32B Q4 on 48 GB)** | Peak RSS <= `1.05x` model file size + KV cache (~19.5 GB weights) |
 | **Decode Throughput (`tg128`)** | Within `3%` of stock `ggml-vulkan` on `Q4_K_M`. The accepted v0.1 selective-placement baseline is `−2.450%` vs. tiled Vulkan. |
 | **NPU -> Vulkan Backend Handoff** | `< 5 ms` from the final successful NPU timeline wait returning to the first dependent Vulkan submission (v0.1: `0.351 ms`). Remaining Vulkan prefill and decode execution are outside this interval. |
