@@ -51,7 +51,7 @@ ggml-xdna/
 
 Native prefill defaults to BFP16 activation ABI v3 on the 4×8 array. It packs each 64-token by 64-element DMA tile directly from F32 or F16 into 8×8 microtiles with one shared exponent per eight values. Explicit INT8 catalogs retain activation ABI v2 (Vulkan-compatible Q8_1), and BF16 catalogs use ABI v3. The activation ABI is independent of the shared weight layout.
 
-`just build-kernels` installs the default catalog under `~/.cache/ggml-xdna/kernels/`. When `GGML_XDNA_KERNEL_DIR` is unset, the plug-in tries that BFP16 catalog, then the verified `wp05d-runtime-bfp16` catalog under the same directory. Point `GGML_XDNA_KERNEL_DIR` at an explicit catalog to select another mode, or set it to an empty value to opt out of native prefill.
+`just build-kernels` installs the default catalog under `~/.cache/ggml-xdna/kernels/`. `just bench` sets `GGML_XDNA_KERNEL_DIR=auto` unless the caller supplies a value. Use the same value when invoking `llama.cpp` directly: the plug-in tries the default BFP16 catalog, then the verified `wp05d-runtime-bfp16` catalog under the same directory. Vulkan requires the variable to be present to enable native routing. An explicit catalog path selects another mode; unsetting the variable or setting it to an empty value disables native prefill.
 
 ---
 

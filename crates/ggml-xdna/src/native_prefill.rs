@@ -4,6 +4,7 @@ use std::ffi::{c_int, c_void, CStr};
 use std::os::fd::IntoRawFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use q4_xdna2_abi::{
     ActivationFormat, Q4Xdna2ActivationTile, Q4Xdna2GemmControl,
@@ -103,6 +104,7 @@ struct Runtime {
     device: Arc<XdnaDevice>,
     cache: SharedCacheFlush,
     activation_format: ActivationFormat,
+    profile_prefill: bool,
     failed: bool,
 }
 
@@ -110,17 +112,17 @@ fn runtime() -> Option<&'static Mutex<Runtime>> {
     static NATIVE: OnceLock<Option<Mutex<Runtime>>> = OnceLock::new();
     NATIVE
         .get_or_init(|| {
-            let runtime = if let Some(path) = std::env::var_os("GGML_XDNA_KERNEL_DIR") {
-                if path.is_empty() {
-                    return None;
-                }
-                Runtime::new(PathBuf::from(path))
-            } else {
+            let selection = std::env::var_os("GGML_XDNA_KERNEL_DIR")?;
+            let runtime = if selection == "auto" {
                 let cache = PathBuf::from(std::env::var_os("HOME")?).join(".cache/ggml-xdna/kernels");
                 [cache.clone(), cache.join("wp05d-runtime-bfp16")]
                     .into_iter()
                     .filter_map(Runtime::new)
                     .find(|runtime| runtime.activation_format == ActivationFormat::Bfp16)
+            } else if selection.is_empty() {
+                return None;
+            } else {
+                Runtime::new(PathBuf::from(selection))
             };
             match runtime {
                 Some(runtime) => Some(Mutex::new(runtime)),
@@ -261,6 +263,7 @@ impl Runtime {
             device,
             cache,
             activation_format,
+            profile_prefill: std::env::var_os("GGML_XDNA_PROFILE_PREFILL").is_some(),
             failed: false,
         })
     }
@@ -461,6 +464,7 @@ impl Runtime {
         ops: &[Operation],
         rms: Option<RmsInput>,
     ) -> Result<bool, Box<dyn std::error::Error>> {
+        let mut timing = self.profile_prefill.then(PrefillTiming::new);
         let first = &ops[0];
         let Operation {
             shape: Shape { k, .. },
@@ -509,7 +513,7 @@ impl Runtime {
                 .imports
                 .mapping(weight)
                 .ok_or(XdnaError::InvalidKernel("missing weight mapping"))?;
-            self.cache.flush_shared(w_map, op.w.offset, op.w.bytes)?;
+            time_flush(&mut timing, || self.cache.flush_shared(w_map, op.w.offset, op.w.bytes))?;
         }
         let host_map = if let Some(gamma) = gamma_key {
             for (key, buffer) in [(activation_key, a), (gamma, rms.unwrap().gamma)] {
@@ -517,12 +521,12 @@ impl Runtime {
                     .imports
                     .mapping(key)
                     .ok_or(XdnaError::InvalidKernel("missing RMSNorm mapping"))?;
-                self.cache.flush_shared(map, buffer.offset, buffer.bytes)?;
+                time_flush(&mut timing, || self.cache.flush_shared(map, buffer.offset, buffer.bytes))?;
             }
             None
         } else {
             let map = mmap_fd(a.fd, 0, a.slab_bytes as usize)?;
-            self.cache.flush_shared(&map, a.offset, a.bytes)?;
+            time_flush(&mut timing, || self.cache.flush_shared(&map, a.offset, a.bytes))?;
             Some(map)
         };
         let active = self.active.as_mut().unwrap();
@@ -565,6 +569,7 @@ impl Runtime {
                     active.scratch.binding(),
                 )?;
             } else {
+                let pack_start = timing.as_ref().map(|_| Instant::now());
                 let block_values = Q4_XDNA2_TILE_M * k;
                 let a_ptr = host_map.as_ref().unwrap().as_ptr().add(a.offset);
                 for local in 0..blocks {
@@ -591,6 +596,9 @@ impl Runtime {
                         return Err(XdnaError::InvalidKernel("nonfinite floating-point activation").into());
                     }
                 }
+                if let Some((timing, start)) = timing.as_mut().zip(pack_start) {
+                    timing.packing += start.elapsed();
+                }
                 if !runtime {
                     active.scratch.sync_to_device()?;
                 }
@@ -606,7 +614,7 @@ impl Runtime {
                 let block_bytes = Q4_XDNA2_TILE_M * n * std::mem::size_of::<f32>();
                 let out_bytes = blocks * block_bytes;
                 let c_offset = op.c.offset + block * block_bytes;
-                self.cache.flush_shared(c_map, c_offset, out_bytes)?;
+                time_flush(&mut timing, || self.cache.flush_shared(c_map, c_offset, out_bytes))?;
                 let (a_handle, a_addr, a_bytes) = active.scratch.binding();
                 let a_binding = (
                     a_handle,
@@ -641,7 +649,7 @@ impl Runtime {
                 } else {
                     active.kernel.dispatch(a_binding, w_binding, c_binding)?;
                 }
-                self.cache.flush_shared(c_map, c_offset, out_bytes)?;
+                time_flush(&mut timing, || self.cache.flush_shared(c_map, c_offset, out_bytes))?;
                 let block_values = Q4_XDNA2_TILE_M * n;
                 let values = std::slice::from_raw_parts(
                     c_map.as_ptr().add(c_offset).cast::<f32>(),
@@ -655,6 +663,14 @@ impl Runtime {
                     );
                 }
             }
+        }
+        if let Some(timing) = timing {
+            eprintln!(
+                "[ggml-xdna] prefill timing: packing_ns={} flush_ns={} native_ns={}",
+                timing.packing.as_nanos(),
+                timing.flush.as_nanos(),
+                timing.start.elapsed().as_nanos(),
+            );
         }
         if std::env::var_os("GGML_XDNA_TRACE").is_some() {
             for op in ops {
@@ -678,6 +694,26 @@ impl Runtime {
         }
         Ok(true)
     }
+}
+
+struct PrefillTiming {
+    start: Instant,
+    packing: Duration,
+    flush: Duration,
+}
+
+impl PrefillTiming {
+    fn new() -> Self {
+        Self { start: Instant::now(), packing: Duration::ZERO, flush: Duration::ZERO }
+    }
+}
+
+fn time_flush<T>(timing: &mut Option<PrefillTiming>, flush: impl FnOnce() -> T) -> T {
+    let Some(timing) = timing else { return flush() };
+    let start = Instant::now();
+    let result = flush();
+    timing.flush += start.elapsed();
+    result
 }
 
 struct SharedCacheFlush {

@@ -68,7 +68,7 @@ test-ops: build-llama install-plugin
 
 # Run llama-bench against a local GGUF model
 bench model=(cache_dir + "/models/gemma-4-E2B-it-Q4_K_M.gguf"): build-llama install-plugin
-    ./{{llama_build_dir}}/bin/llama-bench -m "{{model}}" -p 512,2048 -n 128
+    GGML_XDNA_KERNEL_DIR="${GGML_XDNA_KERNEL_DIR-auto}" ./{{llama_build_dir}}/bin/llama-bench -m "{{model}}" -p 512,2048 -n 128
 
 # Export commits from third_party/llama.cpp branch into patches/llama.cpp/
 export-patches:

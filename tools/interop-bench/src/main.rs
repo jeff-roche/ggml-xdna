@@ -610,6 +610,14 @@ fn bench_prime_roundtrip(
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("--telemetry") {
+        let large_model = match args.get(3).map(String::as_str) {
+            None => false,
+            Some("--large") if args.len() == 4 => true,
+            _ => {
+                eprintln!("Usage: interop-bench --telemetry [MODEL [--large]]");
+                std::process::exit(2);
+            }
+        };
         let home = std::env::var("HOME").unwrap_or_default();
         let model = args
             .get(2)
@@ -619,6 +627,7 @@ fn main() {
             "./build/llama.cpp/bin/llama-bench",
             "./build/llama.cpp/bin/libggml-xdna.so",
             &model,
+            large_model,
         )
         .expect("telemetry sweep failed");
         return;

@@ -98,6 +98,7 @@ pub fn run_telemetry_sweep(
     llama_bench: &str,
     plugin_so: &str,
     model_path: &str,
+    large_model: bool,
 ) -> Result<(), String> {
     let package = Path::new(RAPL).join("energy_uj");
     let energy_range = read_u64(&Path::new(RAPL).join("max_energy_range_uj"));
@@ -118,7 +119,13 @@ pub fn run_telemetry_sweep(
             .unwrap_or("unavailable"),
         gpu_label.as_deref().map(str::trim).unwrap_or("no label"),
     );
-    let mut child = Command::new(llama_bench)
+    let (prompts, microbatch, workloads) = if large_model {
+        ("512,2048", "128", 3)
+    } else {
+        ("512,2048,8192", "512", 4)
+    };
+    let mut command = Command::new(llama_bench);
+    command
         .env("GGML_BACKEND_PATH", plugin_so)
         .args([
             "-m",
@@ -130,13 +137,13 @@ pub fn run_telemetry_sweep(
             "-lm",
             "mmap",
             "-p",
-            "512,2048,8192",
+            prompts,
             "-n",
             "128",
             "-b",
             "512",
             "-ub",
-            "512",
+            microbatch,
             "-r",
             "1",
             "--no-warmup",
@@ -145,7 +152,11 @@ pub fn run_telemetry_sweep(
             "jsonl",
             "-oe",
             "jsonl",
-        ])
+        ]);
+    if large_model {
+        command.arg("-v");
+    }
+    let mut child = command
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("failed to run llama-bench: {e}"))?;
@@ -180,7 +191,7 @@ pub fn run_telemetry_sweep(
     let samples = sampler.join().map_err(|_| "power sampler failed")?;
     let measurements = measurements.map_err(|e| format!("reading benchmark results: {e}"))?;
     let status = status.map_err(|e| format!("waiting for llama-bench: {e}"))?;
-    if !status.success() || measurements.len() != 4 {
+    if !status.success() || measurements.len() != workloads {
         return Err(format!(
             "llama-bench: {status}; {} workloads reported",
             measurements.len()
