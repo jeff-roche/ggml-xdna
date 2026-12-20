@@ -19,6 +19,7 @@ def build_q4_xdna2_gemm_mlir(
     k_dim: int, activation_tile_bytes: int, kernel_obj: str, n_dim: int = TILE_N,
     control_bytes: int = 0, rms_obj: str | None = None, rms_width: int = 0, activation_row_bytes: int = 0,
     swiglu_width: int = 0, swiglu_hidden: int = 0,
+    timing_words: int = 0, profile_phases: bool = False, compute_mode: str = "int8",
 ) -> str:
     """Build a GEMM, optionally with K/N loop bounds streamed from the host."""
     assert k_dim % TILE_K == 0, f"K={k_dim} must be a multiple of {TILE_K}"
@@ -32,11 +33,14 @@ def build_q4_xdna2_gemm_mlir(
     a_dtype = np.dtype[np.int32] if control_bytes else np.dtype[np.uint8]
     a_tile_ty = np.ndarray[(a_elements,), a_dtype]
     w_tile_ty = np.ndarray[(Q4_XDNA2_TILE_BYTES,), np.dtype[np.uint8]]
-    c_tile_ty = np.ndarray[(TILE_M * TILE_N,), np.dtype[np.float32]]
+    c_tile_ty = np.ndarray[(TILE_M * TILE_N + timing_words,), np.dtype[np.float32]]
 
     of_a = ObjectFifo(a_tile_ty, name="in_a", depth=2)
     of_w = ObjectFifo(w_tile_ty, name="in_w", depth=2)
-    of_c = ObjectFifo(c_tile_ty, name="out_c", depth=2)
+    # The floating-point probe publishes one output per dispatch. Keep both
+    # input FIFOs double-buffered and use the space for the wider activations.
+    fp_probe = compute_mode != "int8"
+    of_c = ObjectFifo(c_tile_ty, name="out_c", depth=1 if fp_probe else 2)
 
     gemm_kernel = Kernel(
         "q4_xdna2_gemm_tile_64x64",
@@ -44,17 +48,29 @@ def build_q4_xdna2_gemm_mlir(
         [a_tile_ty, w_tile_ty, c_tile_ty],
     )
     zero_kernel = Kernel("q4_xdna2_gemm_zero_64x64", kernel_obj, [c_tile_ty])
+    finalize_kernel = Kernel("q4_xdna2_gemm_finalize_64x64", kernel_obj, [c_tile_ty])
 
-    def project(in_a, in_w, out_c, kernel, zero, ks, ns):
+    def project(in_a, in_w, out_c, kernel, zero, finalize, ks, ns, mark=None, record=None):
         for _ in range_(ns):
+            if mark:
+                mark()
             elem_c = out_c.acquire(1)
             zero(elem_c)
             for _ in range_(ks):
+                if mark:
+                    mark()
                 elem_a = in_a.acquire(1)
                 elem_w = in_w.acquire(1)
+                if record:
+                    record(elem_c)
                 kernel(elem_a, elem_w, elem_c)
+                if mark:
+                    mark()
                 in_a.release(1)
                 in_w.release(1)
+                if record:
+                    record(elem_c)
+            finalize(elem_c)
             out_c.release(1)
 
     activation_elements = k_tiles * a_elements
@@ -62,7 +78,8 @@ def build_q4_xdna2_gemm_mlir(
     a_full_size = max(prefix + activation_elements, TILE_M * rms_width)
     w_full_size = max(n_tiles * k_tiles * Q4_XDNA2_TILE_BYTES, rms_width * 4,
                       (swiglu_width // TILE_K) * (swiglu_hidden // TILE_N) * Q4_XDNA2_TILE_BYTES)
-    c_full_size = max(TILE_M * n_dim, rms_width + TILE_M * (rms_width // TILE_K) * activation_row_bytes // 4,
+    c_full_size = max(TILE_M * n_dim + timing_words,
+                      rms_width + TILE_M * (rms_width // TILE_K) * activation_row_bytes // 4,
                       TILE_M * swiglu_width)
     a_full_ty = np.ndarray[(a_full_size,), a_dtype]
     w_full_ty = np.ndarray[(w_full_size,), np.dtype[np.uint8]]
@@ -70,9 +87,9 @@ def build_q4_xdna2_gemm_mlir(
     runtime_types = [a_full_ty, w_full_ty, c_full_ty]
     if swiglu_width:
         runtime_types.extend([w_full_ty, w_full_ty])
-    fn_args = [of_a.cons(), of_w.cons(), of_c.prod(), gemm_kernel, zero_kernel]
+    fn_args = [of_a.cons(), of_w.cons(), of_c.prod(), gemm_kernel, zero_kernel, finalize_kernel]
 
-    def core_body(in_a, in_w, out_c, kernel, zero):
+    def core_body(in_a, in_w, out_c, kernel, zero, finalize, *profilers):
         if control_bytes:
             cfg = in_a.acquire(1)
             ks = arith.index_cast(IndexType.get(), cfg[0])
@@ -80,18 +97,18 @@ def build_q4_xdna2_gemm_mlir(
             in_a.release(1)
         else:
             ks, ns = k_tiles, n_tiles
-        project(in_a, in_w, out_c, kernel, zero, ks, ns)
+        project(in_a, in_w, out_c, kernel, zero, finalize, ks, ns, *profilers)
 
-    def core_body_rms(in_a, in_w, out_c, kernel, zero, row_kernel):
+    def core_body_rms(in_a, in_w, out_c, kernel, zero, finalize, row_kernel):
         cfg = in_a.acquire(1)
         ks = arith.index_cast(IndexType.get(), cfg[0])
         ns = arith.index_cast(IndexType.get(), cfg[1])
         row_layout = cfg[2] != 0
         in_a.release(1)
         with if_(row_layout) as branch:
-            project(in_a, in_w, out_c, row_kernel, zero, ks, ns)
+            project(in_a, in_w, out_c, row_kernel, zero, finalize, ks, ns)
         with else_(branch):
-            project(in_a, in_w, out_c, kernel, zero, ks, ns)
+            project(in_a, in_w, out_c, kernel, zero, finalize, ks, ns)
 
     def seq_fn(in_a_fifo, in_w_fifo, out_c_fifo, a_in, w_in, c_out, *unused):
         if n_tiles == 1 and not control_bytes:
@@ -132,7 +149,11 @@ def build_q4_xdna2_gemm_mlir(
             workers.extend(swiglu_workers)
             runtime.append(swiglu_runtime)
     else:
-        workers = [Worker(core_body, fn_args=fn_args)]
+        if profile_phases:
+            fn_args.extend([Kernel("q4_xdna2_mark_fifo", kernel_obj, []),
+                            Kernel("q4_xdna2_record_fifo", kernel_obj, [c_tile_ty])])
+        worker_options = {"stack_size": 8192} if fp_probe else {}
+        workers = [Worker(core_body, fn_args=fn_args, **worker_options)]
 
     program = Program(NPU2(), runtime, workers=workers)
     module = program.resolve_program()

@@ -21,6 +21,49 @@ pub const Q4_XDNA2_ACTIVATION_TILE_VALUES: usize = 4096;
 pub const Q4_XDNA2_ACTIVATION_TILE_BYTES: usize = 5120;
 /// DMA activation format version, independent of the weight format version.
 pub const Q4_XDNA2_ACTIVATION_TILE_VERSION: u32 = 2;
+/// Blocked floating-point activation streams for the native matrix kernels.
+pub const Q4_XDNA2_ACTIVATION_FP_VERSION: u32 = 3;
+pub const Q4_XDNA2_ACTIVATION_BFP16_BYTES: usize = 4608;
+pub const Q4_XDNA2_ACTIVATION_BF16_BYTES: usize = 8192;
+
+/// A BFP16 row inside an 8x8 activation microtile.
+#[repr(C)]
+pub struct Q4Xdna2Bfp16Block {
+    pub exponent: u8,
+    pub mantissas: [i8; 8],
+}
+
+/// Both v3 layouts use [token block][K block][token lane][K lane].
+#[repr(C)]
+pub struct Q4Xdna2Bfp16ActivationTile {
+    pub blocks: [Q4Xdna2Bfp16Block; 512],
+}
+
+#[repr(C)]
+pub struct Q4Xdna2Bf16ActivationTile {
+    pub values: [u16; Q4_XDNA2_ACTIVATION_TILE_VALUES],
+}
+
+const _: () = assert!(size_of::<Q4Xdna2Bfp16ActivationTile>() == Q4_XDNA2_ACTIVATION_BFP16_BYTES);
+const _: () = assert!(size_of::<Q4Xdna2Bf16ActivationTile>() == Q4_XDNA2_ACTIVATION_BF16_BYTES);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActivationFormat {
+    Q8_1,
+    Bfp16,
+    Bf16,
+}
+
+impl ActivationFormat {
+    pub const fn tile_bytes(self) -> usize {
+        match self {
+            Self::Q8_1 => Q4_XDNA2_ACTIVATION_TILE_BYTES,
+            Self::Bfp16 => Q4_XDNA2_ACTIVATION_BFP16_BYTES,
+            Self::Bf16 => Q4_XDNA2_ACTIVATION_BF16_BYTES,
+        }
+    }
+}
+
 /// Version of the runtime-shaped GEMM instruction template and control block.
 pub const Q4_XDNA2_GEMM_RUNTIME_VERSION: u32 = 1;
 pub const Q4_XDNA2_GEMM_CONTROL_BYTES: usize = 64;

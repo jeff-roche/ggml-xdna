@@ -1,9 +1,9 @@
-//! Native KMQ submission for a compiler-generated AIE2P GEMM tile.
+//! Native KMQ submission for compiler-generated AIE2P GEMM programs.
 
 use std::sync::{Arc, Mutex};
 
 use q4_xdna2_abi::{
-    Q4_XDNA2_ACTIVATION_TILE_BYTES, Q4_XDNA2_RMS_WIDTH, Q4_XDNA2_SWIGLU_HIDDEN,
+    ActivationFormat, Q4_XDNA2_ACTIVATION_TILE_BYTES, Q4_XDNA2_RMS_WIDTH, Q4_XDNA2_SWIGLU_HIDDEN,
     Q4_XDNA2_SWIGLU_WIDTH, Q4_XDNA2_TILE_BYTES, Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_M, Q4_XDNA2_TILE_N,
 };
 
@@ -11,6 +11,8 @@ use crate::dma_patch::{RuntimeDma, RuntimeGemmShape};
 use crate::{sys, BoInfo, DrmSyncobj, MmapRegion, Result, XdnaDevice, XdnaError};
 
 pub const HEAP_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_RUNTIME_GEMM_BLOCKS: usize = 32;
+const TXN_HEADER_BYTES: usize = 16;
 const ERT_START_NPU: u32 = 20;
 const ERT_NEW: u32 = 1;
 const ERT_COMPLETED: u32 = 4;
@@ -209,27 +211,33 @@ impl GemmHeap {
     }
 
     fn load(&self, data: &[u8]) -> Result<(Bo, u64, usize)> {
-        let bo = Bo::new(&self.bo.device, data.len(), sys::AMDXDNA_BO_DEV)?;
+        self.load_with_capacity(data, data.len())
+    }
+
+    fn load_with_capacity(&self, data: &[u8], capacity: usize) -> Result<(Bo, u64, usize)> {
+        let bo = Bo::new(&self.bo.device, capacity, sys::AMDXDNA_BO_DEV)?;
         let address = bo.info()?.xdna_addr;
         let offset = address
             .checked_sub(self.address)
             .and_then(|offset| usize::try_from(offset).ok())
             .ok_or(XdnaError::InvalidKernel("device BO outside of heap"))?;
         let end = offset
-            .checked_add(data.len())
+            .checked_add(capacity)
             .ok_or(XdnaError::InvalidKernel("device BO extent overflow"))?;
-        self.mapping()?
+        let mut mapping = self.mapping()?;
+        let extent = mapping
             .as_mut_slice()
             .get_mut(offset..end)
-            .ok_or(XdnaError::InvalidKernel("device BO exceeds heap"))?
-            .copy_from_slice(data);
+            .ok_or(XdnaError::InvalidKernel("device BO exceeds heap"))?;
+        extent[..data.len()].copy_from_slice(data);
+        drop(mapping);
         bo.sync_to_device(data.len())?;
         Ok((bo, address, offset))
     }
 }
 
-/// One configured AIE2P tile kernel. Retains its command BO, PDI and instruction
-/// BO across dispatches.
+/// One configured AIE2P GEMM program. Retains its command BO, PDI and
+/// instruction BO across dispatches.
 pub struct GemmKernel {
     context: Option<Context>,
     command_map: MmapRegion,
@@ -246,28 +254,32 @@ struct Instructions {
     bo: Bo,
     address: u64,
     bytes: u32,
+    operations: u32,
     offset: usize,
     patches: Vec<AddressPatch>,
 }
 
 impl Instructions {
-    fn load(heap: &GemmHeap, data: &[u8], bindings: usize) -> Result<Self> {
+    fn load(heap: &GemmHeap, data: &[u8], bindings: usize, max_blocks: usize) -> Result<Self> {
         let patches = address_patches(data, bindings).ok_or(XdnaError::InvalidKernel(
             "unrecognized AIE2P DMA transaction",
         ))?;
-        let (bo, address, offset) = heap.load(data)?;
+        let capacity = TXN_HEADER_BYTES + (data.len() - TXN_HEADER_BYTES) * max_blocks;
+        let (bo, address, offset) = heap.load_with_capacity(data, capacity)?;
         Ok(Self {
             bo,
             address,
             bytes: data.len() as u32,
+            operations: u32::from_le_bytes(data[8..12].try_into().unwrap()),
             offset,
             patches,
         })
     }
 }
 
+#[derive(Clone, Copy)]
 enum Dispatch<'a> {
-    Projection(Option<&'a RuntimeGemmShape>),
+    Projection(Option<(&'a RuntimeGemmShape, usize)>),
     RmsNorm,
     SwiGlu,
 }
@@ -348,6 +360,41 @@ impl GemmKernel {
         )
     }
 
+    pub fn with_array_heap(
+        heap: Arc<GemmHeap>,
+        partition_columns: u32,
+        array_columns: u32,
+        pdi: &[u8],
+        instructions: &[u8],
+    ) -> Result<Self> {
+        Self::with_array_heap_for_format(
+            heap, partition_columns, array_columns, pdi, instructions, ActivationFormat::Q8_1,
+        )
+    }
+
+    pub fn with_array_heap_for_format(
+        heap: Arc<GemmHeap>,
+        partition_columns: u32,
+        array_columns: u32,
+        pdi: &[u8],
+        instructions: &[u8],
+        format: ActivationFormat,
+    ) -> Result<Self> {
+        if array_columns > partition_columns {
+            return Err(XdnaError::InvalidKernel("array exceeds its NPU partition"));
+        }
+        let dma = RuntimeDma::array(instructions, array_columns, format)?;
+        Self::configure(
+            heap,
+            Geometry::Runtime(dma),
+            partition_columns,
+            pdi,
+            instructions,
+            None,
+            None,
+        )
+    }
+
     fn configure(
         heap: Arc<GemmHeap>,
         geometry: Geometry,
@@ -371,12 +418,16 @@ impl GemmKernel {
             return Err(XdnaError::InvalidKernel("invalid GEMM artifact size"));
         }
         let (pdi_bo, _, _) = heap.load(pdi)?;
-        let instructions = Instructions::load(&heap, instructions, 3)?;
+        let max_blocks = match geometry {
+            Geometry::Runtime(_) => MAX_RUNTIME_GEMM_BLOCKS,
+            Geometry::Fixed(..) => 1,
+        };
+        let instructions = Instructions::load(&heap, instructions, 3, max_blocks)?;
         let rmsnorm = rms_instructions
-            .map(|data| Instructions::load(&heap, data, 3))
+            .map(|data| Instructions::load(&heap, data, 3, 1))
             .transpose()?;
         let swiglu = swiglu_instructions
-            .map(|data| Instructions::load(&heap, data, 5))
+            .map(|data| Instructions::load(&heap, data, 5, 1))
             .transpose()?;
         let device = &heap.bo.device;
         let metadata = device.query_aie_metadata()?;
@@ -471,14 +522,40 @@ impl GemmKernel {
         w: (u32, u64, usize),
         c: (u32, u64, usize),
     ) -> Result<()> {
-        if !matches!(self.geometry, Geometry::Runtime(_))
-            || a.2 < shape.activation_bo_bytes()
+        unsafe { self.dispatch_runtime_batch(shape, 1, a, w, c) }
+    }
+
+    /// Dispatch consecutive 64-token blocks with one KMQ command.
+    ///
+    /// # Safety
+    /// The packed activation blocks each begin with the same shape header.
+    /// All bindings must remain valid and synchronized as for `dispatch`.
+    pub unsafe fn dispatch_runtime_batch(
+        &mut self,
+        shape: &RuntimeGemmShape,
+        blocks: usize,
+        a: Binding,
+        w: Binding,
+        c: Binding,
+    ) -> Result<()> {
+        let Geometry::Runtime(dma) = &self.geometry else {
+            return Err(XdnaError::InvalidKernel("runtime GEMM is not configured"));
+        };
+        if !dma.supports(shape)
+            || !(1..=MAX_RUNTIME_GEMM_BLOCKS).contains(&blocks)
+            || shape
+                .activation_bo_bytes()
+                .checked_mul(blocks)
+                .is_none_or(|bytes| a.2 < bytes)
             || w.2 < shape.weight_bytes
-            || c.2 < shape.output_bytes
+            || shape
+                .output_bytes
+                .checked_mul(blocks)
+                .is_none_or(|bytes| c.2 < bytes)
         {
             return Err(XdnaError::InvalidKernel("invalid runtime GEMM bindings"));
         }
-        unsafe { self.submit(&[a, w, c], Dispatch::Projection(Some(shape))) }
+        unsafe { self.submit(&[a, w, c], Dispatch::Projection(Some((shape, blocks)))) }
     }
 
     /// Normalize and quantize 64 rows with the same configured PDI.
@@ -543,37 +620,64 @@ impl GemmKernel {
             Dispatch::SwiGlu => self.swiglu.as_ref(),
         }
         .ok_or(XdnaError::InvalidKernel("kernel entry is not configured"))?;
+        let (blocks, strides) = match dispatch {
+            Dispatch::Projection(Some((shape, blocks))) => {
+                (blocks, [shape.activation_bo_bytes(), 0, shape.output_bytes])
+            }
+            _ => (1, [0; 3]),
+        };
+        let record_bytes = instructions.bytes as usize - TXN_HEADER_BYTES;
+        let txn_bytes = TXN_HEADER_BYTES + record_bytes * blocks;
         let mut heap_map = self.heap.mapping()?;
-        let scratch = &mut heap_map.as_mut_slice()
-            [instructions.offset..instructions.offset + instructions.bytes as usize];
-        if let (Geometry::Runtime(dma), Dispatch::Projection(Some(shape))) =
+        let scratch =
+            &mut heap_map.as_mut_slice()[instructions.offset..instructions.offset + txn_bytes];
+        if let (Geometry::Runtime(dma), Dispatch::Projection(Some((shape, _)))) =
             (&self.geometry, dispatch)
         {
             dma.patch(scratch, shape);
+            scratch[8..12]
+                .copy_from_slice(&(instructions.operations * blocks as u32).to_le_bytes());
+            scratch[12..16].copy_from_slice(&(txn_bytes as u32).to_le_bytes());
+            // The transaction's output wait retires each block before the
+            // next block reuses its shim descriptors.
+            for block in 1..blocks {
+                scratch.copy_within(
+                    TXN_HEADER_BYTES..instructions.bytes as usize,
+                    TXN_HEADER_BYTES + block * record_bytes,
+                );
+            }
         }
         // The KMQ firmware reads addresses from the shim DMA descriptors.
         for patch in &instructions.patches {
             let (_, base, bytes) = bindings[patch.binding];
-            if patch.addend >= bytes as u64 {
-                return Err(XdnaError::InvalidKernel("DMA address exceeds its binding"));
+            let offset = match (&self.geometry, dispatch) {
+                (Geometry::Runtime(dma), Dispatch::Projection(Some((shape, _)))) => {
+                    dma.binding_offset(shape, patch.binding, patch.addend)
+                }
+                _ => patch.addend,
+            };
+            for block in 0..blocks {
+                let addend = offset
+                    .checked_add((block * strides.get(patch.binding).copied().unwrap_or(0)) as u64)
+                    .filter(|&addend| addend < bytes as u64)
+                    .ok_or(XdnaError::InvalidKernel("DMA address exceeds its binding"))?;
+                let address = base
+                    .checked_add(addend)
+                    .and_then(|addr| addr.checked_add(DDR_APERTURE_OFFSET))
+                    .ok_or(XdnaError::InvalidKernel("DMA address overflow"))?;
+                let offset = patch.offset + block * record_bytes;
+                scratch[offset..offset + 8].copy_from_slice(&address.to_le_bytes());
             }
-            let address = base
-                .checked_add(patch.addend)
-                .and_then(|addr| addr.checked_add(DDR_APERTURE_OFFSET))
-                .ok_or(XdnaError::InvalidKernel("DMA address overflow"))?;
-            scratch[patch.offset..patch.offset + 8].copy_from_slice(&address.to_le_bytes());
         }
         drop(heap_map);
-        instructions
-            .bo
-            .sync_to_device(instructions.bytes as usize)?;
+        instructions.bo.sync_to_device(txn_bytes)?;
         // ERT_START_NPU: CU mask, instruction descriptor, and the MLIR_AIE
         // instruction-buffer opcode.
         let payload = [
             1u32,
             instructions.address as u32,
             (instructions.address >> 32) as u32,
-            instructions.bytes,
+            txn_bytes as u32,
             0,
             3,
             0,

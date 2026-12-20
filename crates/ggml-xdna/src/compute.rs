@@ -1,10 +1,10 @@
 //! Dynamic INT8 activation quantization, Q4_XDNA2 tiled affine GEMM execution,
 //! and NaN/Inf watchdog (Non-Negotiable Architectural Invariant #4).
 
-use half::f16;
+use half::{bf16, f16};
 use q4_xdna2_abi::{
-    tiles_k, tiles_n, Q4Xdna2ActivationTile, Q4Xdna2Tile, Q4_XDNA2_GROUP_SIZE,
-    Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_N,
+    tiles_k, tiles_n, ActivationFormat, Q4Xdna2ActivationTile, Q4Xdna2Tile,
+    Q4_XDNA2_GROUP_SIZE, Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_N,
 };
 use rayon::prelude::*;
 
@@ -34,6 +34,86 @@ pub fn pack_activations_q8_1(rows: &[f32], k: usize, tiles: &mut [Q4Xdna2Activat
             }
         }
     });
+}
+
+fn pack_bfp16_block<T: Copy + Into<f32>>(src: &[T], dst: &mut [u8]) -> bool {
+    let max_bits = src.iter().map(|&x| x.into().to_bits() & 0x7fff_ffff).max().unwrap();
+    let exponent = (max_bits >> 23).max(1);
+    if exponent == 255 {
+        return false;
+    }
+    dst[0] = exponent as u8;
+    for (dst, &value) in dst[1..].iter_mut().zip(src) {
+        let bits = value.into().to_bits();
+        let exp = (bits >> 23) & 255;
+        let significand = (bits & 0x7f_ffff) | (u32::from(exp != 0) << 23);
+        // A signed BFP16 mantissa has six fractional bits. Account for
+        // the other 17 bits plus the gap to the block's shared exponent.
+        let shift = 17 + exponent - exp.max(1);
+        let rounded = if shift <= 24 {
+            let truncated = significand >> shift;
+            (significand + ((1 << (shift - 1)) - 1) + (truncated & 1)) >> shift
+        } else {
+            0
+        };
+        let signed = if bits >> 31 == 0 {
+            rounded.min(127) as i8
+        } else {
+            -(rounded as i16) as i8
+        };
+        *dst = signed as u8;
+    }
+    true
+}
+
+fn pack_bf16_block<T: Copy + Into<f32>>(src: &[T], dst: &mut [u8]) -> bool {
+    dst.chunks_exact_mut(2).zip(src).all(|(dst, &value)| {
+        let rounded = bf16::from_f32(value.into());
+        dst.copy_from_slice(&rounded.to_bits().to_le_bytes());
+        rounded.is_finite()
+    })
+}
+
+/// Pack one 64-token activation block in the native K-tile and 8x8 microtile order.
+/// Returns false if any value cannot be represented as a finite operand.
+pub fn pack_activations_fp<T: Copy + Into<f32> + Sync>(
+    rows: &[T],
+    k: usize,
+    dst: &mut [u8],
+    format: ActivationFormat,
+) -> bool {
+    debug_assert_eq!(rows.len(), TILE_M * k);
+    debug_assert_eq!(dst.len(), (k / Q4_XDNA2_TILE_K) * format.tile_bytes());
+    match format {
+        ActivationFormat::Bfp16 => pack_fp_tiles(rows, k, dst, 9, pack_bfp16_block),
+        ActivationFormat::Bf16 => pack_fp_tiles(rows, k, dst, 16, pack_bf16_block),
+        ActivationFormat::Q8_1 => false,
+    }
+}
+
+fn pack_fp_tiles<T: Sync>(
+    rows: &[T],
+    k: usize,
+    dst: &mut [u8],
+    row_bytes: usize,
+    pack: impl Fn(&[T], &mut [u8]) -> bool + Sync,
+) -> bool {
+    dst.par_chunks_exact_mut(row_bytes * TILE_M * (Q4_XDNA2_TILE_K / 8))
+        .enumerate()
+        .all(|(tk, tile)| {
+            let mut output_rows = tile.chunks_exact_mut(row_bytes);
+            for mb in (0..TILE_M).step_by(8) {
+                for kb in (0..Q4_XDNA2_TILE_K).step_by(8) {
+                    for m in mb..mb + 8 {
+                        let start = m * k + tk * Q4_XDNA2_TILE_K + kb;
+                        if !pack(&rows[start..start + 8], output_rows.next().unwrap()) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        })
 }
 
 /// Dynamically quantized INT8 activations for `M` tokens (padded to multiple of `TILE_M = 64`).
@@ -223,6 +303,78 @@ mod tests {
         assert_eq!(tiles[1].values[Q4_XDNA2_TILE_K], -127);
         assert_eq!(tiles[1].scales[..4], [0.0, 0.0, 1.0, 0.0]);
         assert_eq!(tiles[1].scaled_sums[..4], [0.0, 0.0, -127.0, 0.0]);
+    }
+
+    #[test]
+    fn fp_activation_tiles_preserve_microtile_order_and_rounding() {
+        let k = 128;
+        let mut rows = vec![0.0; TILE_M * k];
+        rows[..8].copy_from_slice(&[1.0, 1.0 / 128.0, 3.0 / 128.0, -3.0 / 128.0, 0.0, 0.0, 0.0, 0.0]);
+        rows[8] = -2.0;
+        rows[k + 64] = 4.0;
+        let bfp = ActivationFormat::Bfp16;
+        let mut packed = vec![0; 2 * bfp.tile_bytes()];
+        assert!(pack_activations_fp(&rows, k, &mut packed, bfp));
+        assert_eq!(packed[..9], [127, 64, 0, 2, 254, 0, 0, 0, 0]);
+        assert_eq!(packed[72..74], [128, 192]);
+        assert_eq!(packed[bfp.tile_bytes() + 9..bfp.tile_bytes() + 11], [129, 64]);
+        let rows_f16: Vec<_> = rows.iter().copied().map(f16::from_f32).collect();
+        let mut packed_f16 = vec![0; packed.len()];
+        assert!(pack_activations_fp(&rows_f16, k, &mut packed_f16, bfp));
+        assert_eq!(packed_f16, packed);
+        let bf16 = ActivationFormat::Bf16;
+        packed.resize(2 * bf16.tile_bytes(), 0);
+        assert!(pack_activations_fp(&rows, k, &mut packed, bf16));
+        assert_eq!(packed[..2], 0x3f80u16.to_le_bytes());
+        assert_eq!(packed[128..130], 0xc000u16.to_le_bytes());
+        assert_eq!(packed[bf16.tile_bytes() + 16..bf16.tile_bytes() + 18], 0x4080u16.to_le_bytes());
+        packed_f16.resize(packed.len(), 0);
+        assert!(pack_activations_fp(&rows_f16, k, &mut packed_f16, bf16));
+        assert_eq!(packed_f16, packed);
+        rows[k + 64] = f32::NAN;
+        assert!(!pack_activations_fp(&rows, k, &mut packed, bf16));
+        assert!(!pack_activations_fp(&rows, k, &mut packed[..2 * bfp.tile_bytes()], bfp));
+    }
+
+    #[test]
+    #[ignore = "host activation packing benchmark"]
+    fn activation_packing_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let (m, k) = (512, 2048);
+        let rows: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 2_654_435_761usize) >> 16) & 0xffff) as f32 / 16_384.0 - 2.0)
+            .collect();
+        for format in [ActivationFormat::Q8_1, ActivationFormat::Bfp16, ActivationFormat::Bf16] {
+            let mut q8_tiles: Vec<_> = (0..m / TILE_M * k / Q4_XDNA2_TILE_K)
+                .map(|_| Q4Xdna2ActivationTile {
+                    values: [0; Q4_XDNA2_ACTIVATION_TILE_VALUES],
+                    scales: [0.0; Q4_XDNA2_GROUPS_PER_TILE],
+                    scaled_sums: [0.0; Q4_XDNA2_GROUPS_PER_TILE],
+                })
+                .collect();
+            let bytes = k / Q4_XDNA2_TILE_K * format.tile_bytes();
+            let mut fp_tiles = vec![0; m / TILE_M * bytes];
+            let mut samples = Vec::new();
+            for rep in 0..21 {
+                let start = Instant::now();
+                for (i, block) in rows.chunks_exact(TILE_M * k).enumerate() {
+                    if format == ActivationFormat::Q8_1 {
+                        let count = k / Q4_XDNA2_TILE_K;
+                        pack_activations_q8_1(black_box(block), k, &mut q8_tiles[i * count..][..count]);
+                    } else {
+                        assert!(pack_activations_fp(black_box(block), k, &mut fp_tiles[i * bytes..][..bytes], format));
+                    }
+                }
+                if rep != 0 {
+                    samples.push(start.elapsed());
+                }
+                black_box((&q8_tiles, &fp_tiles));
+            }
+            samples.sort_unstable();
+            println!("{format:?}: {:.3} ms", samples[samples.len() / 2].as_secs_f64() * 1000.0);
+        }
     }
 
     #[test]

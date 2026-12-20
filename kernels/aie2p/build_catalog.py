@@ -17,6 +17,16 @@ from q4_xdna2_gemm import build_q4_xdna2_gemm_mlir, Q4_XDNA2_TILE_BYTES, TILE_M,
 CATALOG_K_DIMS = [2048, 3072, 4096, 5120, 8192, 14336]
 # Attention K/V projections in the Gemma E2B and Qwen verification models.
 PREFILL_SHAPES = [(1536, 256), (5120, 1024)]
+ARRAY_SHAPES = [
+    # Gemma E2B
+    (1536, 256), (1536, 512), (1536, 2048), (1536, 4096), (1536, 6144), (1536, 12288),
+    (2048, 1536), (4096, 1536), (6144, 1536), (12288, 1536),
+    # Qwen 27B and 32B
+    (5120, 1024), (5120, 5120), (5120, 6144), (5120, 10240), (5120, 12288),
+    (5120, 17408), (5120, 27648), (6144, 5120), (12288, 5120), (17408, 5120), (27648, 5120),
+    # TinyLlama
+    (2048, 256), (2048, 2048), (2048, 5632), (5632, 2048),
+]
 
 
 def find_peano_clang() -> str:
@@ -53,29 +63,35 @@ def read_layout_constants(abi_include: pathlib.Path) -> dict[str, int]:
     return constants
 
 
-def make_kernel_fixture(layout: dict[str, int], k_dim: int, seed: int = 42, n_dim: int = TILE_N):
+def make_kernel_fixture(layout: dict[str, int], k_dim: int, seed: int = 42, n_dim: int = TILE_N,
+                         m_dim: int = TILE_M, edge_factors: bool = False, compute_mode: str = "int8"):
     rng = np.random.default_rng(seed)
     k_tiles = k_dim // TILE_K
-    a_fp32 = rng.standard_normal((TILE_M, k_dim), dtype=np.float32)
+    a_fp32 = rng.standard_normal((m_dim, k_dim), dtype=np.float32)
 
     group_size = layout["Q4_XDNA2_GROUP_SIZE"]
     groups_per_tile = TILE_K // group_size
-    groups = a_fp32.reshape(TILE_M, k_tiles, groups_per_tile, group_size)
-    a_scales = np.max(np.abs(groups), axis=-1) / np.float32(127)
-    inv = np.divide(np.float32(1), a_scales, out=np.zeros_like(a_scales), where=a_scales != 0)
-    a_i8 = np.rint(groups * inv[..., None]).astype(np.int8)
-    scaled_sums = a_i8.sum(axis=-1, dtype=np.int32).astype(np.float32) * a_scales
-    activation_type = np.dtype([
-        ("values", np.int8, (TILE_M, TILE_K)),
-        ("scales", "<f4", (TILE_M, groups_per_tile)),
-        ("scaled_sums", "<f4", (TILE_M, groups_per_tile)),
-    ])
-    if activation_type.itemsize != layout["Q4_XDNA2_ACTIVATION_TILE_BYTES"]:
-        raise RuntimeError("Invalid activation tile size")
-    a_tiles = np.empty(k_tiles, dtype=activation_type)
-    a_tiles["values"] = a_i8.reshape(TILE_M, k_tiles, TILE_K).transpose(1, 0, 2)
-    a_tiles["scales"] = a_scales.astype(np.float16).transpose(1, 0, 2)
-    a_tiles["scaled_sums"] = scaled_sums.astype(np.float16).transpose(1, 0, 2)
+    if compute_mode == "int8":
+        groups = a_fp32.reshape(m_dim, k_tiles, groups_per_tile, group_size)
+        a_scales = np.max(np.abs(groups), axis=-1) / np.float32(127)
+        inv = np.divide(np.float32(1), a_scales, out=np.zeros_like(a_scales), where=a_scales != 0)
+        a_i8 = np.rint(groups * inv[..., None]).astype(np.int8)
+        scaled_sums = a_i8.sum(axis=-1, dtype=np.int32).astype(np.float32) * a_scales
+        activation_type = np.dtype([
+            ("values", np.int8, (TILE_M, TILE_K)),
+            ("scales", "<f4", (TILE_M, groups_per_tile)),
+            ("scaled_sums", "<f4", (TILE_M, groups_per_tile)),
+        ])
+        if activation_type.itemsize != layout["Q4_XDNA2_ACTIVATION_TILE_BYTES"]:
+            raise RuntimeError("Invalid activation tile size")
+        m_tiles = m_dim // TILE_M
+        a_tiles = np.empty((m_tiles, k_tiles), dtype=activation_type)
+        a_tiles["values"] = a_i8.reshape(m_tiles, TILE_M, k_tiles, TILE_K).transpose(0, 2, 1, 3)
+        a_tiles["scales"] = a_scales.astype(np.float16).reshape(m_tiles, TILE_M, k_tiles, groups_per_tile).transpose(0, 2, 1, 3)
+        a_tiles["scaled_sums"] = scaled_sums.astype(np.float16).reshape(m_tiles, TILE_M, k_tiles, groups_per_tile).transpose(0, 2, 1, 3)
+    else:
+        from fp_activations import pack_fp_activations
+        a_tiles = pack_fp_activations(a_fp32, compute_mode)
 
     # Exercise both row formats and compute the FP32 reference from the original factors.
     alignment = layout["Q4_XDNA2_TILE_ALIGN"]
@@ -88,6 +104,12 @@ def make_kernel_fixture(layout: dict[str, int], k_dim: int, seed: int = 42, n_di
     for ti, tile_buf in enumerate(w_tiles):
         tn, tk = divmod(ti, k_tiles)
         factors = rng.uniform(0.001, 0.012, size=(TILE_N, 2)).astype("<f2")
+        if edge_factors:
+            # Include zero, binary16 subnormals, and negative normal factors
+            # in both the Q4_0 and Q4_K rows.
+            factors[:6] = [[0.0, -0.0], [-0.0, 0.0],
+                           [-2**-24, 2**-24], [2**-24, -2**-24],
+                           [-0.007, 0.003], [-0.005, 0.004]]
         sc = rng.integers(0, 64, size=(TILE_N, 2))
         mn = rng.integers(0, 64, size=(TILE_N, 2))
         qs = rng.integers(0, 16, size=(TILE_N, TILE_K), dtype=np.uint8)
@@ -135,14 +157,20 @@ def verify_kernel_accuracy(so_path: pathlib.Path, layout: dict[str, int]):
 
 
 def compile_artifact(stage, stem, k_dim, n_dim, activation_bytes, kernel_obj, peano_root, control_bytes=0,
-                     rms_obj=None, rms_width=0, row_bytes=0, swiglu_width=0, swiglu_hidden=0):
+                     rms_obj=None, rms_width=0, row_bytes=0, swiglu_width=0, swiglu_hidden=0, timing_words=0,
+                     m_dim=TILE_M, array_columns=0, profile_phases=False, compute_mode="int8"):
     mlir = stage / f"{stem}.mlir"
     xclbin = stage / f"{stem}.xclbin"
     insts_name = f"{stem}.{{0}}.insts.bin" if rms_obj else f"{stem}.insts.bin"
-    mlir.write_text(build_q4_xdna2_gemm_mlir(
-        k_dim, activation_bytes, kernel_obj.name, n_dim, control_bytes,
-        rms_obj.name if rms_obj else None, rms_width, row_bytes, swiglu_width, swiglu_hidden,
-    ))
+    if array_columns:
+        from q4_xdna2_array import build_array_mlir
+        mlir.write_text(build_array_mlir(m_dim, k_dim, n_dim, array_columns, activation_bytes, kernel_obj.name))
+    else:
+        mlir.write_text(build_q4_xdna2_gemm_mlir(
+            k_dim, activation_bytes, kernel_obj.name, n_dim, control_bytes,
+            rms_obj.name if rms_obj else None, rms_width, row_bytes, swiglu_width, swiglu_hidden,
+            timing_words, profile_phases, compute_mode,
+        ))
     subprocess.run([
         "aiecc", f"--peano={peano_root}", "--get-xclbin", "--get-npu-insts",
         f"--xclbin-name={xclbin.name}", f"--npu-insts-name={insts_name}",
@@ -178,6 +206,15 @@ def compile_artifact(stage, stem, k_dim, n_dim, activation_bytes, kernel_obj, pe
         "columns": int(partition["partition"]["column_width"]), "mlir": mlir.name,
         "xclbin": xclbin.name, "insts": insts.name, "pdi": pdi.name,
     }
+    if timing_words:
+        entry["timing_words"] = timing_words
+    if profile_phases:
+        entry["cycle_fields"] = [
+            "core", "weight_metadata", "weight_unpack", "activation_pack",
+            "mmul", "epilogue", "input_fifo", "output_acquire", "output_clear", "output_finalize",
+        ]
+    if array_columns:
+        entry.update(m=m_dim, array_columns=array_columns)
     if rms_insts:
         files.append(rms_insts)
         entry["rmsnorm"] = {"width": rms_width, "insts": rms_insts.name}
@@ -189,7 +226,9 @@ def compile_artifact(stage, stem, k_dim, n_dim, activation_bytes, kernel_obj, pe
 
 
 def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed: bool = False,
-                  include_rms: bool = False, include_swiglu: bool = False):
+                  include_rms: bool = False, include_swiglu: bool = False, single_tile: bool = False,
+                  array_columns: int = 0, profile_phases: bool = False, epilogue: str = "compensated",
+                  compute_mode: str = "int8"):
     layout = read_layout_constants(abi_include)
     kernel_cc = pathlib.Path(__file__).resolve().parent / "q4_xdna2_gemm_kernel.cc"
     clang = find_peano_clang()
@@ -206,14 +245,37 @@ def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed
             clang, "-O2", "-std=c++20", "--target=aie2p-none-unknown-elf",
             "-D__AIE_API_AIE_ADF_HPP__", "-fstack-size-section", f"-I{abi_include}", f"-I{aie_include}",
         ]
+        timing_words = 32 if profile_phases else (16 if single_tile else 0)
+        if timing_words:
+            compile_flags.append(f"-DQ4_XDNA2_PROFILE_WORDS={timing_words}")
+        if profile_phases:
+            compile_flags.append("-DQ4_XDNA2_PROFILE_PHASES")
+        if epilogue == "bf16-acc32":
+            compile_flags.append("-DQ4_XDNA2_BF16_ACC32")
+        if compute_mode != "int8":
+            compile_flags.append(f"-DQ4_XDNA2_COMPUTE_{compute_mode.upper()}")
         subprocess.run([*compile_flags, "-c", str(kernel_cc), "-o", str(kernel_obj)], check=True)
         print(f"[Peano] Compiled AIE2P kernel object: {kernel_obj.name}", flush=True)
 
         catalog = {"abi_version": layout["Q4_XDNA2_TILE_VERSION"], "tile_bytes": layout["Q4_XDNA2_TILE_BYTES"],
                    "activation_tile_bytes": layout["Q4_XDNA2_ACTIVATION_TILE_BYTES"],
-                   "activation_tile_version": layout["Q4_XDNA2_ACTIVATION_TILE_VERSION"], "entries": {}}
+                   "activation_tile_version": layout["Q4_XDNA2_ACTIVATION_TILE_VERSION"],
+                   "epilogue": epilogue, "entries": {}}
+        if compute_mode != "int8":
+            from fp_activations import FP_TILE_BYTE_KEYS
+            catalog.update(compute_mode=compute_mode, activation_tile_bytes=layout[FP_TILE_BYTE_KEYS[compute_mode]],
+                           activation_tile_version=layout["Q4_XDNA2_ACTIVATION_FP_VERSION"])
         artifacts = [kernel_obj]
         shapes = [(k_dim, TILE_N) for k_dim in CATALOG_K_DIMS] + PREFILL_SHAPES
+        if single_tile:
+            shapes = [(2048, TILE_N)]
+            assembly = stage / "q4_xdna2_gemm_kernel.s"
+            subprocess.run([*compile_flags, "-S", str(kernel_cc), "-o", str(assembly)], check=True)
+            artifacts.append(assembly)
+        if array_columns and legacy_fixed:
+            shapes = [(2048, 2048)]
+        elif array_columns:
+            shapes = [(k, n) for k, n in ARRAY_SHAPES if n % (array_columns * TILE_N) == 0]
         rms_obj = None
         if include_rms:
             rms_obj = stage / "q4_xdna2_rmsnorm.o"
@@ -221,15 +283,17 @@ def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed
             subprocess.run([*compile_flags, "-c", str(rms_src), "-o", str(rms_obj)], check=True)
             artifacts.append(rms_obj)
         if not legacy_fixed:
+            reference_k, reference_n = (2048, 2048) if array_columns else (1536, 256)
             files, entry = compile_artifact(
-                stage, "q4_xdna2_gemm_runtime", 1536, 256, catalog["activation_tile_bytes"], kernel_obj,
+                stage, "q4_xdna2_gemm_runtime", reference_k, reference_n, catalog["activation_tile_bytes"], kernel_obj,
                 peano_root, layout["Q4_XDNA2_GEMM_CONTROL_BYTES"],
                 rms_obj, layout["Q4_XDNA2_RMS_WIDTH"] if rms_obj else 0,
                 layout["Q4_XDNA2_ACTIVATION_ROW_BYTES"] if rms_obj else 0,
                 layout["Q4_XDNA2_SWIGLU_WIDTH"] if include_swiglu else 0,
                 layout["Q4_XDNA2_SWIGLU_HIDDEN"] if include_swiglu else 0,
+                array_columns=array_columns,
             )
-            entry.update(version=layout["Q4_XDNA2_GEMM_RUNTIME_VERSION"], k=1536, n=256)
+            entry.update(version=layout["Q4_XDNA2_GEMM_RUNTIME_VERSION"], k=reference_k, n=reference_n)
             if rms_obj:
                 entry["rmsnorm"]["version"] = layout["Q4_XDNA2_RMS_VERSION"]
                 shapes += [(2048, 256), (2048, 2048)]
@@ -246,11 +310,15 @@ def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed
                 stem = f"q4_xdna2_gemm_K{key.replace('x', '_N')}"
                 files, fixed = compile_artifact(
                     stage, stem, k_dim, n_dim, catalog["activation_tile_bytes"], kernel_obj, peano_root,
+                    timing_words=timing_words,
+                    m_dim=512 if array_columns else TILE_M, array_columns=array_columns,
+                    profile_phases=profile_phases, compute_mode=compute_mode,
                 )
                 artifacts.extend(files)
                 entry.update(fixed)
             catalog["entries"][key] = entry
-        manifest = stage / "catalog.json"
+        # Standalone probes use a different binding layout than the plug-in.
+        manifest = stage / ("benchmark.json" if single_tile or (array_columns and legacy_fixed) else "catalog.json")
         manifest.write_text(json.dumps(catalog, indent=2) + "\n")
         for artifact in artifacts:
             artifact.replace(out_dir / artifact.name)
@@ -263,15 +331,33 @@ def main():
     parser.add_argument("--out-dir", required=True, type=pathlib.Path)
     parser.add_argument("--abi-include", required=True, type=pathlib.Path)
     parser.add_argument("--legacy-fixed", action="store_true", help="Build static per-shape artifacts")
+    probes = parser.add_mutually_exclusive_group()
+    probes.add_argument("--single-tile", action="store_true", help="Build only the fixed 64x2048x64 G5A probe")
+    parser.add_argument("--profile-phases", action="store_true", help="Record per-phase tile cycles for --single-tile")
+    parser.add_argument("--epilogue", choices=["compensated", "bf16-acc32"], default="compensated")
+    parser.add_argument("--compute-mode", choices=["int8", "bfp16", "bf16"], default="int8",
+                        help="Select the matrix operand format")
+    probes.add_argument("--array-columns", type=int, choices=[4, 8], default=0, help="Build the standalone 512x2048x2048 array")
+    probes.add_argument("--runtime-array", type=int, choices=[4, 8], default=0, help="Build a runtime-shaped array catalog")
     parser.add_argument("--rmsnorm", action="store_true", help="Include the fused RMSNorm input path")
     parser.add_argument("--swiglu", action="store_true", help="Include the MemTile SwiGLU path and RMSNorm")
     args = parser.parse_args()
-    if args.legacy_fixed and (args.rmsnorm or args.swiglu):
-        parser.error("Fusion requires the runtime-shaped catalog")
+    fixed = args.legacy_fixed or args.single_tile or bool(args.array_columns)
+    if (fixed or args.runtime_array) and (args.rmsnorm or args.swiglu):
+        parser.error("Fusion requires the single-worker runtime catalog")
+    if args.legacy_fixed and args.runtime_array:
+        parser.error("--runtime-array and --legacy-fixed cannot be combined")
+    if args.profile_phases and not args.single_tile:
+        parser.error("--profile-phases requires --single-tile")
+    if args.compute_mode != "int8" and (not (args.single_tile or args.array_columns or args.runtime_array)
+                                       or args.profile_phases or args.epilogue != "compensated"):
+        parser.error("Floating-point modes require a single-tile or array build without INT8 epilogue or profiling options")
 
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    build_catalog(out_dir, args.abi_include.resolve(), args.legacy_fixed, args.rmsnorm or args.swiglu, args.swiglu)
+    build_catalog(out_dir, args.abi_include.resolve(), fixed, args.rmsnorm or args.swiglu, args.swiglu,
+                  args.single_tile, args.array_columns or args.runtime_array, args.profile_phases,
+                  args.epilogue, args.compute_mode)
 
 
 if __name__ == "__main__":

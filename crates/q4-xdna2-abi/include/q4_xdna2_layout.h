@@ -44,6 +44,15 @@
 #define Q4_XDNA2_ACTIVATION_TILE_VERSION 2
 
 /**
+ * Blocked floating-point activation streams for the native matrix kernels.
+ */
+#define Q4_XDNA2_ACTIVATION_FP_VERSION 3
+
+#define Q4_XDNA2_ACTIVATION_BFP16_BYTES 4608
+
+#define Q4_XDNA2_ACTIVATION_BF16_BYTES 8192
+
+/**
  * Version of the runtime-shaped GEMM instruction template and control block.
  */
 #define Q4_XDNA2_GEMM_RUNTIME_VERSION 1
@@ -181,6 +190,25 @@ typedef struct q4_xdna2_activation_row_t {
     float scales[2];
     float scaled_sums[2];
 } q4_xdna2_activation_row_t;
+
+/**
+ * A BFP16 row inside an 8x8 activation microtile.
+ */
+typedef struct q4_xdna2_bfp16_block_t {
+    uint8_t exponent;
+    int8_t mantissas[8];
+} q4_xdna2_bfp16_block_t;
+
+/**
+ * Both v3 layouts use [token block][K block][token lane][K lane].
+ */
+typedef struct q4_xdna2_bfp16_activation_tile_t {
+    struct q4_xdna2_bfp16_block_t blocks[512];
+} q4_xdna2_bfp16_activation_tile_t;
+
+typedef struct q4_xdna2_bf16_activation_tile_t {
+    uint16_t values[Q4_XDNA2_ACTIVATION_TILE_VALUES];
+} q4_xdna2_bf16_activation_tile_t;
 
 /**
  * Shape header at the start of the runtime GEMM activation BO.

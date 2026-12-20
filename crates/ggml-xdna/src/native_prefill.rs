@@ -6,21 +6,26 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use q4_xdna2_abi::{
-    Q4Xdna2ActivationTile, Q4Xdna2GemmControl, Q4_XDNA2_ACTIVATION_TILE_BYTES,
+    ActivationFormat, Q4Xdna2ActivationTile, Q4Xdna2GemmControl,
+    Q4_XDNA2_ACTIVATION_FP_VERSION, Q4_XDNA2_ACTIVATION_TILE_BYTES,
     Q4_XDNA2_ACTIVATION_TILE_VERSION, Q4_XDNA2_GEMM_ROW_ACTIVATIONS, Q4_XDNA2_GEMM_RUNTIME_VERSION,
     Q4_XDNA2_RMS_VERSION, Q4_XDNA2_RMS_WIDTH, Q4_XDNA2_SWIGLU_HIDDEN, Q4_XDNA2_SWIGLU_VERSION,
     Q4_XDNA2_SWIGLU_WIDTH, Q4_XDNA2_TILE_BYTES, Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_M, Q4_XDNA2_TILE_N,
     Q4_XDNA2_TILE_VERSION, XDNA_VK_FLAG_NPU_MAPPABLE, XDNA_VK_FLAG_Q4_XDNA2,
 };
-use xdna_driver::gemm::GemmHeap;
+use xdna_driver::gemm::{GemmHeap, MAX_RUNTIME_GEMM_BLOCKS};
 use xdna_driver::{
     mmap_fd, sys as drm, BoWindowManager, GemmKernel, MappedBo, MmapRegion, RuntimeGemmShape,
     SharedBo, SlabKey, XdnaDevice, XdnaError,
 };
 
-use crate::{compute::pack_activations_q8_1, global_state, sys, vk_interop};
+use crate::{
+    compute::{pack_activations_fp, pack_activations_q8_1},
+    global_state, sys, vk_interop,
+};
 
 const RMS_ROW_BYTES: usize = Q4_XDNA2_RMS_WIDTH * std::mem::size_of::<f32>();
+const MAX_BATCH_SCRATCH_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Shape {
@@ -34,6 +39,7 @@ struct Artifact {
     rmsnorm: Option<PathBuf>,
     swiglu: Option<PathBuf>,
     columns: u32,
+    array_columns: u32,
 }
 
 impl Artifact {
@@ -59,18 +65,29 @@ impl Artifact {
         } else {
             None
         };
+        let array_columns = match entry.get("array_columns") {
+            Some(count) => u32::try_from(count.as_u64()?).ok()?,
+            None => 1,
+        };
+        if !matches!(array_columns, 1 | 4 | 8)
+            || (array_columns > 1 && (rmsnorm.is_some() || swiglu.is_some()))
+        {
+            return None;
+        }
         Some(Self {
             pdi: path.join(entry["pdi"].as_str()?),
             instructions: path.join(entry["insts"].as_str()?),
             rmsnorm,
             swiglu,
             columns: u32::try_from(entry["columns"].as_u64()?).ok()?,
+            array_columns,
         })
     }
 }
 
 struct ActiveKernel {
     fixed_shape: Option<Shape>,
+    array_columns: u32,
     kernel: GemmKernel,
     scratch: SharedBo,
 }
@@ -85,6 +102,7 @@ struct Runtime {
     imports: BoWindowManager<Arc<XdnaDevice>>,
     device: Arc<XdnaDevice>,
     cache: SharedCacheFlush,
+    activation_format: ActivationFormat,
     failed: bool,
 }
 
@@ -145,10 +163,19 @@ impl Runtime {
         let catalog: serde_json::Value = serde_json::from_slice(&manifest).ok()?;
         if catalog["abi_version"].as_u64()? != u64::from(Q4_XDNA2_TILE_VERSION)
             || catalog["tile_bytes"].as_u64()? != Q4_XDNA2_TILE_BYTES as u64
-            || catalog["activation_tile_version"].as_u64()?
-                != u64::from(Q4_XDNA2_ACTIVATION_TILE_VERSION)
-            || catalog["activation_tile_bytes"].as_u64()? != Q4_XDNA2_ACTIVATION_TILE_BYTES as u64
         {
+            return None;
+        }
+        let activation_format = match (
+            u32::try_from(catalog["activation_tile_version"].as_u64()?).ok()?,
+            catalog["compute_mode"].as_str(),
+        ) {
+            (Q4_XDNA2_ACTIVATION_TILE_VERSION, None | Some("int8")) => ActivationFormat::Q8_1,
+            (Q4_XDNA2_ACTIVATION_FP_VERSION, Some("bfp16")) => ActivationFormat::Bfp16,
+            (Q4_XDNA2_ACTIVATION_FP_VERSION, Some("bf16")) => ActivationFormat::Bf16,
+            _ => return None,
+        };
+        if catalog["activation_tile_bytes"].as_u64()? != activation_format.tile_bytes() as u64 {
             return None;
         }
         let universal = if let Some(entry) = catalog.get("runtime_gemm") {
@@ -159,6 +186,11 @@ impl Runtime {
         } else {
             None
         };
+        if activation_format != ActivationFormat::Q8_1
+            && !universal.as_ref().is_some_and(|artifact| artifact.array_columns > 1)
+        {
+            return None;
+        }
         let mut artifacts = HashMap::new();
         let mut shapes = HashSet::new();
         let mut max_scratch = 0usize;
@@ -180,14 +212,25 @@ impl Runtime {
             {
                 return None;
             }
-            let bytes = if universal.is_some() {
-                RuntimeGemmShape::new(shape.k, shape.n)?.activation_bo_bytes()
+            let bytes = if let Some(artifact) = &universal {
+                RuntimeGemmShape::for_format(shape.k, shape.n, artifact.array_columns, activation_format)?
+                    .activation_bo_bytes()
             } else {
-                artifacts.insert(shape, Artifact::from_manifest(&path, entry)?);
+                let artifact = Artifact::from_manifest(&path, entry)?;
+                if artifact.array_columns != 1 {
+                    return None;
+                }
+                artifacts.insert(shape, artifact);
                 scratch_bytes(shape.k)?
             };
             max_scratch = max_scratch.max(bytes);
             shapes.insert(shape);
+        }
+        if universal.is_some() {
+            max_scratch = max_scratch
+                .saturating_mul(MAX_RUNTIME_GEMM_BLOCKS)
+                .min(MAX_BATCH_SCRATCH_BYTES)
+                .max(max_scratch);
         }
         let cap = BoWindowManager::from_env(Arc::clone(&device))
             .stats()
@@ -207,6 +250,7 @@ impl Runtime {
             imports,
             device,
             cache,
+            activation_format,
             failed: false,
         })
     }
@@ -233,7 +277,19 @@ impl Runtime {
             Some(heap) => heap,
             slot @ None => slot.insert(Arc::new(GemmHeap::new(&self.device)?)),
         };
-        let (kernel, scratch_extent) = if self.universal.is_some() {
+        let (kernel, scratch_extent) = if artifact.array_columns > 1 {
+            (
+                GemmKernel::with_array_heap_for_format(
+                    Arc::clone(heap),
+                    artifact.columns,
+                    artifact.array_columns,
+                    &pdi,
+                    &instructions,
+                    self.activation_format,
+                )?,
+                self.max_scratch,
+            )
+        } else if self.universal.is_some() {
             (
                 GemmKernel::with_runtime_heap(
                     Arc::clone(heap),
@@ -261,6 +317,7 @@ impl Runtime {
         let scratch = SharedBo::new(&self.device, scratch_extent)?;
         self.active = Some(ActiveKernel {
             fixed_shape,
+            array_columns: artifact.array_columns,
             kernel,
             scratch,
         });
@@ -282,6 +339,13 @@ impl Runtime {
             imported.insert(
                 key,
                 self.imports.acquire_mapped(key, slab.fd, slab.slab_bytes)?,
+            );
+        }
+        if std::env::var_os("GGML_XDNA_TRACE").is_some() {
+            let stats = self.imports.stats();
+            eprintln!(
+                "[ggml-xdna] PRIME window: {} of {} bytes mapped",
+                stats.mapped_bytes, stats.max_bo_bytes
             );
         }
         Ok(Some(imported))
@@ -453,17 +517,27 @@ impl Runtime {
         };
         let active = self.active.as_mut().unwrap();
         let runtime = active.fixed_shape.is_none();
+        let activation_tile_bytes = self.activation_format.tile_bytes();
         let a_offset = if rms.is_some() {
             RMS_ROW_BYTES
         } else if runtime {
-            Q4_XDNA2_ACTIVATION_TILE_BYTES
+            activation_tile_bytes
         } else {
             0
         };
-        let scratch_extent =
-            scratch_bytes(k).ok_or(XdnaError::InvalidKernel("scratch extent"))? + a_offset;
-        let control_offset = a_offset.saturating_sub(Q4_XDNA2_ACTIVATION_TILE_BYTES);
-        for block in 0..tokens / Q4_XDNA2_TILE_M {
+        let activation_bytes = (k / Q4_XDNA2_TILE_K)
+            .checked_mul(activation_tile_bytes)
+            .ok_or(XdnaError::InvalidKernel("scratch extent"))?;
+        let scratch_extent = activation_bytes + a_offset;
+        let control_offset = a_offset.saturating_sub(activation_tile_bytes);
+        let total_blocks = tokens / Q4_XDNA2_TILE_M;
+        let batch_blocks = if runtime && rms.is_none() {
+            (active.scratch.binding().2 / scratch_extent).min(MAX_RUNTIME_GEMM_BLOCKS)
+        } else {
+            1
+        };
+        for block in (0..total_blocks).step_by(batch_blocks) {
+            let blocks = (total_blocks - block).min(batch_blocks);
             if let Some(rms) = rms {
                 let raw = imported[&activation_key];
                 let gamma = imported[&gamma_key.unwrap()];
@@ -482,21 +556,31 @@ impl Runtime {
                 )?;
             } else {
                 let block_values = Q4_XDNA2_TILE_M * k;
-                let a_ptr = host_map
-                    .as_ref()
-                    .unwrap()
-                    .as_ptr()
-                    .add(a.offset)
-                    .cast::<f32>();
-                let rows =
-                    std::slice::from_raw_parts(a_ptr.add(block * block_values), block_values);
-                let scratch = std::slice::from_raw_parts_mut(
-                    active.scratch.as_bytes_mut()[a_offset..]
-                        .as_mut_ptr()
-                        .cast::<Q4Xdna2ActivationTile>(),
-                    k / Q4_XDNA2_TILE_K,
-                );
-                pack_activations_q8_1(rows, k, scratch);
+                let a_ptr = host_map.as_ref().unwrap().as_ptr().add(a.offset);
+                for local in 0..blocks {
+                    let start = (block + local) * block_values;
+                    let offset = local * scratch_extent + a_offset;
+                    let scratch = &mut active.scratch.as_bytes_mut()[offset..offset + activation_bytes];
+                    if first.activation_f16 {
+                        let rows = std::slice::from_raw_parts(
+                            a_ptr.cast::<half::f16>().add(start), block_values,
+                        );
+                        if !pack_activations_fp(rows, k, scratch, self.activation_format) {
+                            return Err(XdnaError::InvalidKernel("nonfinite floating-point activation").into());
+                        }
+                        continue;
+                    }
+                    let rows = std::slice::from_raw_parts(a_ptr.cast::<f32>().add(start), block_values);
+                    if self.activation_format == ActivationFormat::Q8_1 {
+                        let tiles = std::slice::from_raw_parts_mut(
+                            scratch.as_mut_ptr().cast::<Q4Xdna2ActivationTile>(),
+                            k / Q4_XDNA2_TILE_K,
+                        );
+                        pack_activations_q8_1(rows, k, tiles);
+                    } else if !pack_activations_fp(rows, k, scratch, self.activation_format) {
+                        return Err(XdnaError::InvalidKernel("nonfinite floating-point activation").into());
+                    }
+                }
                 if !runtime {
                     active.scratch.sync_to_device()?;
                 }
@@ -509,8 +593,9 @@ impl Runtime {
                     .ok_or(XdnaError::InvalidKernel("missing output mapping"))?;
                 let w_bo = imported[&weight];
                 let c_bo = imported[&output];
-                let out_bytes = Q4_XDNA2_TILE_M * n * std::mem::size_of::<f32>();
-                let c_offset = op.c.offset + block * out_bytes;
+                let block_bytes = Q4_XDNA2_TILE_M * n * std::mem::size_of::<f32>();
+                let out_bytes = blocks * block_bytes;
+                let c_offset = op.c.offset + block * block_bytes;
                 self.cache.flush_shared(c_map, c_offset, out_bytes)?;
                 let (a_handle, a_addr, a_bytes) = active.scratch.binding();
                 let a_binding = (
@@ -521,35 +606,40 @@ impl Runtime {
                 let w_binding = (w_bo.handle, w_bo.xdna_addr + op.w.offset as u64, op.w.bytes);
                 let c_binding = (c_bo.handle, c_bo.xdna_addr + c_offset as u64, out_bytes);
                 if runtime {
-                    let shape = RuntimeGemmShape::new(k, n)
+                    let shape = RuntimeGemmShape::for_format(k, n, active.array_columns, self.activation_format)
                         .ok_or(XdnaError::InvalidKernel("GEMM shape"))?;
-                    let mut control = shape.control();
-                    if rms.is_some() {
-                        control.input_layout = Q4_XDNA2_GEMM_ROW_ACTIVATIONS;
+                    for local in 0..blocks {
+                        let mut control = shape.control();
+                        if rms.is_some() {
+                            control.input_layout = Q4_XDNA2_GEMM_ROW_ACTIVATIONS;
+                        }
+                        active.scratch.as_bytes_mut()[local * scratch_extent + control_offset..]
+                            .as_mut_ptr()
+                            .cast::<Q4Xdna2GemmControl>()
+                            .write(control);
                     }
-                    active.scratch.as_bytes_mut()[control_offset..]
-                        .as_mut_ptr()
-                        .cast::<Q4Xdna2GemmControl>()
-                        .write(control);
-                    active
-                        .scratch
-                        .sync_prefix_to_device(if i == 0 && rms.is_none() {
-                            scratch_extent
+                    active.scratch.sync_prefix_to_device(
+                        if rms.is_none() && (i == 0 || blocks > 1) {
+                            scratch_extent * blocks
                         } else {
                             a_offset
-                        })?;
+                        },
+                    )?;
                     active
                         .kernel
-                        .dispatch_runtime(&shape, a_binding, w_binding, c_binding)?;
+                        .dispatch_runtime_batch(&shape, blocks, a_binding, w_binding, c_binding)?;
                 } else {
                     active.kernel.dispatch(a_binding, w_binding, c_binding)?;
                 }
                 self.cache.flush_shared(c_map, c_offset, out_bytes)?;
+                let block_values = Q4_XDNA2_TILE_M * n;
                 let values = std::slice::from_raw_parts(
                     c_map.as_ptr().add(c_offset).cast::<f32>(),
-                    Q4_XDNA2_TILE_M * n,
+                    blocks * block_values,
                 );
-                if !crate::compute::watchdog_verify_finite(values, Q4_XDNA2_TILE_M, n, n) {
+                if !values.chunks_exact(block_values).all(|values| {
+                    crate::compute::watchdog_verify_finite(values, Q4_XDNA2_TILE_M, n, n)
+                }) {
                     return Err(
                         XdnaError::InvalidKernel("prefill NaN/Inf watchdog triggered").into(),
                     );
@@ -561,7 +651,7 @@ impl Runtime {
                 let n = op.shape.n;
                 eprintln!(
                     "[ggml-xdna] NPU prefill M={tokens} K={k} N={n}; {} dispatches",
-                    tokens / Q4_XDNA2_TILE_M
+                    total_blocks.div_ceil(batch_blocks)
                 );
             }
             if rms.is_some() {
@@ -755,6 +845,7 @@ impl TensorBuffer {
 struct Operation {
     shape: Shape,
     tokens: usize,
+    activation_f16: bool,
     a: TensorBuffer,
     w: TensorBuffer,
     c: TensorBuffer,
@@ -811,10 +902,14 @@ impl Operation {
         }
         let weight = node.src[0].as_ref()?;
         let input = node.src[1].as_ref()?;
+        let input_bytes = match input.type_ {
+            sys::ggml_type_GGML_TYPE_F32 => 4,
+            sys::ggml_type_GGML_TYPE_F16 if runtime.activation_format != ActivationFormat::Q8_1 => 2,
+            _ => return None,
+        };
         if [weight, input, node]
             .iter()
             .any(|tensor| tensor.ne[2..] != [1, 1] || !tensor.view_src.is_null())
-            || input.type_ != sys::ggml_type_GGML_TYPE_F32
             || node.type_ != sys::ggml_type_GGML_TYPE_F32
         {
             return None;
@@ -842,7 +937,7 @@ impl Operation {
         if m % Q4_XDNA2_TILE_M != 0
             || input.ne[0] != k as i64
             || node.ne[..2] != [n as i64, m as i64]
-            || input.nb[..2] != [4, k.checked_mul(4)?]
+            || input.nb[..2] != [input_bytes, k.checked_mul(input_bytes)?]
             || node.nb[..2] != [4, n.checked_mul(4)?]
         {
             return None;
@@ -854,7 +949,8 @@ impl Operation {
         Some(Self {
             shape,
             tokens: m,
-            a: TensorBuffer::get(input, 0, m.checked_mul(k)?.checked_mul(4)?)?,
+            activation_f16: input_bytes == 2,
+            a: TensorBuffer::get(input, 0, m.checked_mul(k)?.checked_mul(input_bytes)?)?,
             w: TensorBuffer::get(
                 weight,
                 XDNA_VK_FLAG_Q4_XDNA2,

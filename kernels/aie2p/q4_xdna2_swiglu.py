@@ -31,9 +31,10 @@ def build_swiglu_workers(runtime_types, gemm_obj, quant_obj, width, hidden, acti
     gemm = Kernel("q4_xdna2_gemm_tile_64x64", gemm_obj, [a_type, w_type, c_type])
     gemm_rows = Kernel("q4_xdna2_gemm_tile_64x64_rows", gemm_obj, [a_type, w_type, c_type])
     zero = Kernel("q4_xdna2_gemm_zero_64x64", gemm_obj, [c_type])
+    finalize = Kernel("q4_xdna2_gemm_finalize_64x64", gemm_obj, [c_type])
     swiglu = Kernel("q4_xdna2_swiglu_pack", quant_obj, [c_type, c_type, a_type])
 
-    def gemm_worker(a, w, c, kernel, clear, reduction, output):
+    def gemm_worker(a, w, c, kernel, clear, finish, reduction, output):
         for _ in range_(output):
             dest = c.acquire(1)
             clear(dest)
@@ -43,6 +44,7 @@ def build_swiglu_workers(runtime_types, gemm_obj, quant_obj, width, hidden, acti
                 kernel(act, weights, dest)
                 a.release(1)
                 w.release(1)
+            finish(dest)
             c.release(1)
 
     def activation_worker(gate, up, packed, combine):
@@ -55,17 +57,17 @@ def build_swiglu_workers(runtime_types, gemm_obj, quant_obj, width, hidden, acti
             up.release(1)
             packed.release(1)
 
-    def down_worker(a, w, c, kernel, clear):
-        gemm_worker(a, w, c, kernel, clear, nt, kt)
+    def down_worker(a, w, c, kernel, clear, finish):
+        gemm_worker(a, w, c, kernel, clear, finish, nt, kt)
 
-    def gate_worker(a, w, c, kernel, clear):
-        gemm_worker(a, w, c, kernel, clear, kt, nt)
+    def gate_worker(a, w, c, kernel, clear, finish):
+        gemm_worker(a, w, c, kernel, clear, finish, kt, nt)
 
     workers = [
-        Worker(gate_worker, fn_args=[a_gate.cons(), w_gate.cons(), gate.prod(), gemm, zero]),
-        Worker(gate_worker, fn_args=[a_up.cons(), w_up.cons(), up.prod(), gemm, zero]),
+        Worker(gate_worker, fn_args=[a_gate.cons(), w_gate.cons(), gate.prod(), gemm, zero, finalize]),
+        Worker(gate_worker, fn_args=[a_up.cons(), w_up.cons(), up.prod(), gemm, zero, finalize]),
         Worker(activation_worker, fn_args=[gate.cons(), up.cons(), fused.prod(), swiglu]),
-        Worker(down_worker, fn_args=[replay.cons(depth=2), w_down.cons(), out.prod(), gemm_rows, zero]),
+        Worker(down_worker, fn_args=[replay.cons(depth=2), w_down.cons(), out.prod(), gemm_rows, zero, finalize]),
     ]
 
     def sequence(a0, wg, sink, wu, wd, a1, source, weights_gate, dest, weights_up, weights_down):
