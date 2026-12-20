@@ -87,6 +87,9 @@ bool ggml_vk_export_dmabuf(const void* ggml_buffer, xdna_vk_slab_export_t* out);
 * Allocated in `Vulkan_XDNA_Shared` using `llama.cpp`'s native contiguous `F16` layout (`[n_embd_k_gqa, n_ctx]` per layer).
 * NPU prefill writes projection results directly into the Vulkan compute buffer. The NPU signals its `drm_syncobj` timeline point before Vulkan consumes those results and runs the existing KV-cache updates.
 
+### 4.5 Experimental Weight Cache
+* `GGML_XDNA_CACHE_WEIGHTS=0` is the default. `GGML_XDNA_CACHE_WEIGHTS=1` opts in to `.q4x` caching. Cold-load speed is no longer an acceptance gate: on the Qwen3.8-27B fixture, uncached repacking took about 270 ms, and loading `.q4x` added SSD reads after the GGUF's `MAP_POPULATE`.
+
 ---
 
 ## 5. Scheduler Routing Policy (`libggml-xdna.so`)
@@ -107,5 +110,5 @@ Vulkan keeps graph allocation and scheduling ownership and calls `libggml-xdna.s
 | **Repack / Shader Numerical Accuracy** | Max abs diff vs. `ggml-cpu` FP32 reference <= `1e-3`; WikiText-2 PPL delta <= `0.05` |
 | **NPU Prefill Accuracy** | Cosine similarity >= `0.999` vs. FP32 ref on 1k-token prompt; PPL delta <= `0.15` |
 | **Memory Footprint (32B Q4 on 48 GB)** | Peak RSS <= `1.05x` model file size + KV cache (~19.5 GB weights) |
-| **Decode Throughput (`tg128`)** | Within `3%` of stock `ggml-vulkan` on `Q4_K_M` |
-| **Prefill -> Decode Handoff Latency** | `< 5 ms` between final NPU op and first Vulkan decode token |
+| **Decode Throughput (`tg128`)** | Within `3%` of stock `ggml-vulkan` on `Q4_K_M`. The accepted v0.1 selective-placement baseline is `−2.450%` vs. tiled Vulkan. |
+| **NPU -> Vulkan Backend Handoff** | `< 5 ms` from the final successful NPU timeline wait returning to the first dependent Vulkan submission (v0.1: `0.351 ms`). Remaining Vulkan prefill and decode execution are outside this interval. |

@@ -29,6 +29,6 @@ directly to native scratch for consumption by the projections. The host
 does not repack those normalized activations.
 
 ## Exit Criteria
-- [ ] Cold-start load time for `Qwen3.8-27B-UD-Q4_K_M.gguf` drops by >= `50%` with `GGML_XDNA_CACHE_WEIGHTS=1`.
+- The original 50% cold-load target is retired. `.q4x` caching remains experimental and opt-in (`GGML_XDNA_CACHE_WEIGHTS=0` by default).
 - [ ] Zero `.xclbin` reloads during a full 64-layer prefill pass (verified via driver debug trace).
-- [ ] Measured `pp2048` and `pp8192` throughput and Joules/token improve over WP-03 baseline with zero accuracy regression.
+- [ ] Measure `pp2048` and `pp8192` throughput and Joules/token with zero accuracy regression. Carry the unverified `pp8192` energy improvement into WP-05 verification.

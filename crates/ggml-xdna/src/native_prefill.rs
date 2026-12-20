@@ -1,4 +1,4 @@
-use std::arch::x86_64::{__cpuid, _mm_clflush, _mm_mfence};
+use std::arch::x86_64::{__cpuid, __cpuid_count, _mm_clflush, _mm_mfence};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_void, CStr};
 use std::os::fd::IntoRawFd;
@@ -84,7 +84,7 @@ struct Runtime {
     heap: Option<Arc<GemmHeap>>,
     imports: BoWindowManager<Arc<XdnaDevice>>,
     device: Arc<XdnaDevice>,
-    cache_line: usize,
+    cache: SharedCacheFlush,
     failed: bool,
 }
 
@@ -139,11 +139,7 @@ pub extern "C" fn release_shared(fd: c_int, bytes: u64) {
 
 impl Runtime {
     fn new(path: PathBuf) -> Option<Self> {
-        let cpu = __cpuid(1);
-        let cache_line = ((cpu.ebx >> 8) & 0xff) as usize * 8;
-        if cpu.edx & (1 << 19) == 0 || !cache_line.is_power_of_two() {
-            return None;
-        }
+        let cache = SharedCacheFlush::detect()?;
         let device = Arc::clone(global_state().device.as_ref()?);
         let manifest = std::fs::read(path.join("catalog.json")).ok()?;
         let catalog: serde_json::Value = serde_json::from_slice(&manifest).ok()?;
@@ -210,7 +206,7 @@ impl Runtime {
             heap: None,
             imports,
             device,
-            cache_line,
+            cache,
             failed: false,
         })
     }
@@ -319,14 +315,14 @@ impl Runtime {
                 .imports
                 .mapping(key)
                 .ok_or(XdnaError::InvalidKernel("missing SwiGLU weight mapping"))?;
-            flush_shared(map, buffer.offset, buffer.bytes, self.cache_line);
+            self.cache.flush_shared(map, buffer.offset, buffer.bytes)?;
         }
         let c_map = self
             .imports
             .mapping(c_key)
             .ok_or(XdnaError::InvalidKernel("missing SwiGLU output mapping"))?;
         let a_map = mmap_fd(a.fd, 0, a.slab_bytes as usize)?;
-        flush_shared(&a_map, a.offset, a.bytes, self.cache_line);
+        self.cache.flush_shared(&a_map, a.offset, a.bytes)?;
         let inputs = std::slice::from_raw_parts(
             a_map.as_ptr().add(a.offset).cast::<f32>(),
             gate.tokens * gate.shape.k,
@@ -351,7 +347,7 @@ impl Runtime {
                 .scratch
                 .sync_prefix_to_device(tile_count * Q4_XDNA2_ACTIVATION_TILE_BYTES)?;
             let offset = c.offset + block * output_bytes;
-            flush_shared(c_map, offset, output_bytes, self.cache_line);
+            self.cache.flush_shared(c_map, offset, output_bytes)?;
             let c_bo = imported[&c_key];
             active.kernel.dispatch_swiglu(
                 active.scratch.binding(),
@@ -360,7 +356,7 @@ impl Runtime {
                 up.w.binding(imported[&up_key]),
                 down.w.binding(imported[&down_key]),
             )?;
-            flush_shared(c_map, offset, output_bytes, self.cache_line);
+            self.cache.flush_shared(c_map, offset, output_bytes)?;
             let outputs = std::slice::from_raw_parts(
                 c_map.as_ptr().add(offset).cast::<f32>(),
                 Q4_XDNA2_TILE_M * down.shape.n,
@@ -439,7 +435,7 @@ impl Runtime {
                 .imports
                 .mapping(weight)
                 .ok_or(XdnaError::InvalidKernel("missing weight mapping"))?;
-            flush_shared(w_map, op.w.offset, op.w.bytes, self.cache_line);
+            self.cache.flush_shared(w_map, op.w.offset, op.w.bytes)?;
         }
         let host_map = if let Some(gamma) = gamma_key {
             for (key, buffer) in [(activation_key, a), (gamma, rms.unwrap().gamma)] {
@@ -447,12 +443,12 @@ impl Runtime {
                     .imports
                     .mapping(key)
                     .ok_or(XdnaError::InvalidKernel("missing RMSNorm mapping"))?;
-                flush_shared(map, buffer.offset, buffer.bytes, self.cache_line);
+                self.cache.flush_shared(map, buffer.offset, buffer.bytes)?;
             }
             None
         } else {
             let map = mmap_fd(a.fd, 0, a.slab_bytes as usize)?;
-            flush_shared(&map, a.offset, a.bytes, self.cache_line);
+            self.cache.flush_shared(&map, a.offset, a.bytes)?;
             Some(map)
         };
         let active = self.active.as_mut().unwrap();
@@ -515,7 +511,7 @@ impl Runtime {
                 let c_bo = imported[&output];
                 let out_bytes = Q4_XDNA2_TILE_M * n * std::mem::size_of::<f32>();
                 let c_offset = op.c.offset + block * out_bytes;
-                flush_shared(c_map, c_offset, out_bytes, self.cache_line);
+                self.cache.flush_shared(c_map, c_offset, out_bytes)?;
                 let (a_handle, a_addr, a_bytes) = active.scratch.binding();
                 let a_binding = (
                     a_handle,
@@ -548,7 +544,7 @@ impl Runtime {
                 } else {
                     active.kernel.dispatch(a_binding, w_binding, c_binding)?;
                 }
-                flush_shared(c_map, c_offset, out_bytes, self.cache_line);
+                self.cache.flush_shared(c_map, c_offset, out_bytes)?;
                 let values = std::slice::from_raw_parts(
                     c_map.as_ptr().add(c_offset).cast::<f32>(),
                     Q4_XDNA2_TILE_M * n,
@@ -584,14 +580,128 @@ impl Runtime {
     }
 }
 
-/// SYNC_BO does not support these PRIME imports. Flush their shared WB pages
-/// after the producer has completed and before the next device consumes them.
-unsafe fn flush_shared(mapping: &MmapRegion, offset: usize, bytes: usize, cache_line: usize) {
-    let first_line = offset & !(cache_line - 1);
-    for line in (first_line..offset + bytes).step_by(cache_line) {
-        _mm_clflush(mapping.as_ptr().add(line));
+struct SharedCacheFlush {
+    line_bytes: usize,
+    optimized: bool,
+}
+
+impl SharedCacheFlush {
+    fn detect() -> Option<Self> {
+        let cpu = __cpuid(1);
+        let line_bytes = ((cpu.ebx >> 8) & 0xff) as usize * 8;
+        if cpu.edx & (1 << 19) == 0 || !line_bytes.is_power_of_two() {
+            return None;
+        }
+        let optimized = __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx & (1 << 23) != 0;
+        Some(Self {
+            line_bytes,
+            optimized,
+        })
     }
-    _mm_mfence();
+
+    fn lines(&self, len: usize, offset: usize, bytes: usize) -> Option<std::ops::Range<usize>> {
+        let end = offset.checked_add(bytes).filter(|&end| end <= len)?;
+        let first = if bytes == 0 {
+            offset
+        } else {
+            offset & !(self.line_bytes - 1)
+        };
+        Some(first..end)
+    }
+
+    /// SYNC_BO does not support these PRIME imports. Flush between producers
+    /// and consumers, including only cache lines that intersect the tensor.
+    unsafe fn flush_shared(
+        &self,
+        mapping: &MmapRegion,
+        offset: usize,
+        bytes: usize,
+    ) -> xdna_driver::Result<()> {
+        let lines = self
+            .lines(mapping.len(), offset, bytes)
+            .ok_or(XdnaError::InvalidKernel("shared cache flush range"))?;
+        self.flush_lines(mapping.as_ptr(), lines);
+        Ok(())
+    }
+
+    // The base must be cache-line aligned, and all line starts must be mapped.
+    unsafe fn flush_lines(&self, base: *const u8, lines: std::ops::Range<usize>) {
+        if self.optimized {
+            for line in lines.step_by(self.line_bytes) {
+                std::arch::asm!("clflushopt [{address}]", address = in(reg) base.add(line),
+                    options(nostack, preserves_flags));
+            }
+        } else {
+            for line in lines.step_by(self.line_bytes) {
+                _mm_clflush(base.add(line));
+            }
+        }
+        _mm_mfence();
+    }
+}
+
+#[cfg(test)]
+mod cache_flush_tests {
+    use super::SharedCacheFlush;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn flush_bounds() {
+        let cache = SharedCacheFlush {
+            line_bytes: 64,
+            optimized: false,
+        };
+        let lines = |offset, bytes| {
+            cache
+                .lines(256, offset, bytes)
+                .unwrap()
+                .step_by(64)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lines(65, 63), [64]);
+        assert_eq!(lines(65, 64), [64, 128]);
+        assert_eq!(lines(192, 64), [192]);
+        assert!(lines(65, 0).is_empty());
+        assert!(lines(256, 0).is_empty());
+        assert!(cache.lines(256, 255, 2).is_none());
+        assert!(cache.lines(256, usize::MAX, 2).is_none());
+    }
+
+    #[test]
+    #[ignore = "hardware-dependent cache flush bandwidth"]
+    fn cache_flush_bandwidth() {
+        const BYTES: usize = 16 * 1024 * 1024;
+        let mut cache = SharedCacheFlush::detect().expect("CLFLUSH is required");
+        let mut storage = vec![0u8; BYTES + cache.line_bytes];
+        let offset = storage.as_ptr().align_offset(cache.line_bytes);
+        let buffer = &mut storage[offset..offset + BYTES];
+        let mut measure = |cache: &SharedCacheFlush| {
+            let mut samples = [Duration::ZERO; 9];
+            for sample in &mut samples {
+                buffer.fill(0x5a);
+                let base = std::hint::black_box(buffer.as_ptr());
+                let start = Instant::now();
+                unsafe { cache.flush_lines(base, 0..BYTES) };
+                *sample = start.elapsed();
+            }
+            samples.sort_unstable();
+            samples[samples.len() / 2]
+        };
+        let optimized = cache.optimized.then(|| measure(&cache));
+        cache.optimized = false;
+        let fallback = measure(&cache);
+        eprintln!(
+            "16 MiB CLFLUSH median: {:.3} ms",
+            fallback.as_secs_f64() * 1e3
+        );
+        if let Some(optimized) = optimized {
+            eprintln!(
+                "16 MiB CLFLUSHOPT median: {:.3} ms",
+                optimized.as_secs_f64() * 1e3
+            );
+            assert!(optimized < Duration::from_millis(2));
+        }
+    }
 }
 
 fn scratch_bytes(k: usize) -> Option<usize> {
