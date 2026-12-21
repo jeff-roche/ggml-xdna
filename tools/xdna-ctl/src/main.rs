@@ -1,4 +1,5 @@
 mod models;
+mod update;
 
 use std::ffi::{CStr, OsStr, OsString};
 use std::fs;
@@ -17,9 +18,15 @@ Usage: xdna-ctl <command>
   doctor                                       Check the installation
   set-power-mode <default|performance|turbo>   Change the NPU power mode
   model --help                                 List, inspect, or launch local GGUF models
-  completions bash                             Print the Bash completion script";
+  completions bash                             Print the Bash completion script
+  update [--check]                             Update xdna-ctl or check for a newer release
+  --version                                    Show this executable's release version";
 const BANKED: &str = include_str!("../../../assets/kernels/xdna2-m256-4x8-bfp16/SHA256SUMS");
 const BASH_COMPLETIONS: &str = include_str!("../completions/xdna-ctl.bash");
+const RELEASE_VERSION: &str = match option_env!("GGML_XDNA_RELEASE_VERSION") {
+    Some(version) => version,
+    None => "dev",
+};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action<'a> {
@@ -28,6 +35,8 @@ enum Action<'a> {
     SetPowerMode(PowerMode),
     Model(models::Action<'a>),
     BashCompletions,
+    Update { check_only: bool },
+    Version,
     Help,
 }
 
@@ -35,6 +44,11 @@ fn parse(args: &[OsString]) -> Result<Action<'_>, &'static str> {
     match args {
         [arg] if arg == "status" => Ok(Action::Status),
         [arg] if arg == "doctor" => Ok(Action::Doctor),
+        [arg] if arg == "--version" || arg == "-V" => Ok(Action::Version),
+        [arg] if arg == "update" => Ok(Action::Update { check_only: false }),
+        [arg, flag] if arg == "update" && flag == "--check" => {
+            Ok(Action::Update { check_only: true })
+        }
         [arg] if arg == "-h" || arg == "--help" => Ok(Action::Help),
         [arg, mode] if arg == "set-power-mode" => match mode.to_str() {
             Some("default") => Ok(Action::SetPowerMode(PowerMode::Default)),
@@ -223,14 +237,18 @@ fn doctor() -> bool {
     passed
 }
 
+fn sudo_command(exe: &str, args: &str) -> String {
+    let exe = exe.replace('\'', "'\\''");
+    format!("sudo -- '{exe}' {args}")
+}
+
 fn power_mode_sudo_command(exe: &str, mode: PowerMode) -> String {
     let mode = match mode {
         PowerMode::Default => "default",
         PowerMode::Performance => "performance",
         PowerMode::Turbo => "turbo",
     };
-    let exe = exe.replace('\'', "'\\''");
-    format!("sudo -- '{exe}' set-power-mode {mode}")
+    sudo_command(exe, &format!("set-power-mode {mode}"))
 }
 
 fn set_power_mode(mode: PowerMode) -> Result<(), XdnaError> {
@@ -263,6 +281,11 @@ fn main() -> ExitCode {
         }
         Ok(Action::SetPowerMode(mode)) => set_power_mode(mode).map_err(Into::into),
         Ok(Action::Model(action)) => models::execute(action).map_err(Into::into),
+        Ok(Action::Update { check_only }) => update::run(RELEASE_VERSION, check_only),
+        Ok(Action::Version) => {
+            println!("xdna-ctl {RELEASE_VERSION}");
+            return ExitCode::SUCCESS;
+        }
         Ok(Action::BashCompletions) => std::io::stdout()
             .lock()
             .write_all(BASH_COMPLETIONS.as_bytes())
@@ -302,6 +325,10 @@ mod tests {
             Ok(Action::BashCompletions)
         );
         assert!(parse(&["completions".into(), "zsh".into()]).is_err());
+        assert_eq!(
+            parse(&["update".into(), "--check".into()]),
+            Ok(Action::Update { check_only: true })
+        );
     }
 
     #[test]

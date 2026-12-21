@@ -9,6 +9,11 @@ List and launch local GGUF files with xdna-ctl model --help.
 To enable Bash completion, add this to ~/.bashrc:
     source <(xdna-ctl completions bash)
 
+Check for a newer stable CLI: xdna-ctl update --check
+Update just xdna-ctl system-wide: sudo -- /usr/local/bin/xdna-ctl update
+For a user-only install, run xdna-ctl update without sudo.
+Install a new release archive to upgrade llama.cpp, libraries, or kernels.
+
 The bundled tools use the verified xdna2-m256-4x8-bfp16 catalog by default. An explicit
 GGML_XDNA_KERNEL_DIR overrides discovery; an empty value disables NPU dispatch.
 The host must provide glibc 2.39 or newer, the Vulkan loader, Mesa RADV,

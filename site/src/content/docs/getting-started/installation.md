@@ -36,3 +36,14 @@ PREFIX="$HOME/.local" ./install.sh
 ```
 
 For privileged power-mode commands with a user-only install, pass `"$HOME/.local/bin/xdna-ctl"` as the full executable path. Remove this installation with `"$HOME/.local/share/ggml-xdna/uninstall.sh"`.
+
+## Update `xdna-ctl`
+
+On releases with the updater, check for a newer stable CLI as your normal user. To apply it to a system-wide installation, run:
+
+```sh
+/usr/local/bin/xdna-ctl update --check
+sudo -- /usr/local/bin/xdna-ctl update
+```
+
+For a user-only install, run `"$HOME/.local/bin/xdna-ctl" update` without `sudo`. The updater needs `curl`, `tar`, and `sha256sum`. It verifies the release archive against GitHub's `SHA256SUMS` asset and replaces only `xdna-ctl`. To update the bundled llama.cpp tools, libraries, and kernel catalog as well, uninstall the previous bundle and install the new full archive.

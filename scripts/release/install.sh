@@ -36,7 +36,7 @@ done < SHA256SUMS
 while read -r _ file; do
     mkdir -p -- "$prefix/$(dirname "$file")"
     installed+=("$prefix/$file")
-    cp -a -- "$file" "$prefix/$file"
+    cp -a --no-preserve=ownership -- "$file" "$prefix/$file"
 done < SHA256SUMS
 installed+=("$prefix/share/ggml-xdna/uninstall.sh" "$manifest")
 install -m 755 uninstall.sh "$prefix/share/ggml-xdna/uninstall.sh"

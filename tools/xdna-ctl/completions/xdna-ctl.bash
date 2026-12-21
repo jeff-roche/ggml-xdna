@@ -2,10 +2,11 @@ _xdna_ctl() {
     local cur=${COMP_WORDS[COMP_CWORD]-} choices model
     COMPREPLY=()
     case "$COMP_CWORD:${COMP_WORDS[1]-}:${COMP_WORDS[2]-}" in
-        1:*) choices='status doctor set-power-mode model completions --help' ;;
+        1:*) choices='status doctor set-power-mode model completions update --help --version' ;;
         2:set-power-mode:*) choices='default performance turbo' ;;
         2:model:*) choices='list show run serve --help' ;;
         2:completions:*) choices='bash' ;;
+        2:update:*) choices='--check' ;;
         3:model:list) choices='--print0' ;;
         3:model:show|3:model:run|3:model:serve)
             case "$cur" in

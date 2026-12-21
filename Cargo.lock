@@ -716,6 +716,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "serde_json",
+ "tempfile",
  "xdna-driver",
 ]
 

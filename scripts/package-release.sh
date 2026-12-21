@@ -31,6 +31,7 @@ done < "$sums"
 install -m 644 "$sums" "$kernels/SHA256SUMS"
 (cd "$kernels" && sha256sum --check SHA256SUMS)
 
+GGML_XDNA_RELEASE_VERSION="$version" cargo build --locked --release -p xdna-ctl
 for tool in llama-cli llama-server llama-bench; do
     install -m 755 "$build/bin/$tool" "$stage/bin/$tool"
 done

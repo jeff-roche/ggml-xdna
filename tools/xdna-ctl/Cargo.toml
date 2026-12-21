@@ -8,3 +8,4 @@ license.workspace = true
 ash.workspace = true
 xdna-driver = { path = "../../crates/xdna-driver" }
 serde_json = "1"
+tempfile = "3"
