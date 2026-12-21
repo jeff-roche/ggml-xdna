@@ -1297,10 +1297,25 @@ impl Operation {
         };
         if [weight, input, node]
             .iter()
-            .any(|tensor| tensor.ne[2..] != [1, 1] || !tensor.view_src.is_null())
+            .any(|tensor| tensor.ne[2..] != [1, 1])
+            || !weight.view_src.is_null()
+            || !node.view_src.is_null()
             || node.type_ != sys::ggml_type_GGML_TYPE_F32
         {
             return None;
+        }
+        // Square attention outputs can read the existing Flash Attention allocation.
+        // Keep expanding and contracting projections on their existing Vulkan path.
+        if let Some(base) = input.view_src.as_ref() {
+            if input.op != sys::ggml_op_GGML_OP_RESHAPE
+                || weight.ne[0] != weight.ne[1]
+                || input.view_offs != 0
+                || input.type_ != base.type_
+                || input.buffer != base.buffer
+                || input.data != base.data
+            {
+                return None;
+            }
         }
         let state = global_state();
         let [k, n, m] = [weight.ne[0], weight.ne[1], input.ne[1]];

@@ -737,4 +737,26 @@ mod tests {
             assert_eq!(round_trip, src);
         }
     }
+
+    #[test]
+    fn test_q4_k_unpadded_expert_slices() {
+        let experts = 3;
+        for (k, n) in [(2048, 768), (768, 2048)] {
+            let src = make_synthetic_q4_k(n * experts, k);
+            let slice_tiles = tile_count(n, k);
+            let mut tiles = vec![Q4Xdna2Tile::zeroed(); slice_tiles * experts];
+            repack_q4_k_to_xdna2(&src, &mut tiles, n * experts, k).unwrap();
+
+            let slice_bytes = src.len() / experts;
+            let mut decoded = vec![0; slice_bytes];
+            for (expert, (packed, original)) in tiles
+                .chunks_exact(slice_tiles)
+                .zip(src.chunks_exact(slice_bytes))
+                .enumerate()
+            {
+                unpack_xdna2_to_q4_k(packed, &mut decoded, n, k).unwrap();
+                assert!(decoded.as_slice() == original, "K={k} N={n} expert {expert}");
+            }
+        }
+    }
 }
