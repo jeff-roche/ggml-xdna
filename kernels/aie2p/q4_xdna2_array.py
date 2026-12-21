@@ -3,7 +3,7 @@
 import numpy as np
 from aie.dialects import arith
 from aie.helpers.taplib import TensorAccessPattern
-from aie.iron import Kernel, ObjectFifo, Program, Runtime, Worker
+from aie.iron import Buffer, Kernel, ObjectFifo, Program, Runtime, Worker
 from aie.iron.controlflow import else_, if_, range_
 from aie.iron.device import NPU2, Tile
 from aie.iron.runtime import TaskGroup
@@ -12,13 +12,13 @@ from aie.ir import IndexType, IntegerType
 from q4_xdna2_gemm import Q4_XDNA2_TILE_BYTES, TILE_K, TILE_M, TILE_N
 
 
-def build_array_mlir(m, k, n, columns, activation_tile_bytes, kernel_obj, pair_tokens=False):
+def build_array_mlir(m, k, n, columns, activation_tile_bytes, kernel_obj, token_tiles=1):
     rows = 4
     worker_rows = TILE_M // rows
     k_tiles, n_tiles = k // TILE_K, n // TILE_N
     assert m % TILE_M == k % TILE_K == n % (TILE_N * columns) == 0
     stripe_tiles = n_tiles // columns
-    block_rows = 2 * TILE_M if pair_tokens else TILE_M
+    block_rows = token_tiles * TILE_M
     assert m % block_rows == 0
     activation_words = activation_tile_bytes // 4
     activation_tiles = k_tiles * (block_rows // TILE_M)
@@ -69,12 +69,12 @@ def build_array_mlir(m, k, n, columns, activation_tile_bytes, kernel_obj, pair_t
         cfg = in_a.acquire(1)
         ks = arith.index_cast(IndexType.get(), cfg[0])
         ns = arith.index_cast(IndexType.get(), cfg[1])
-        if pair_tokens:
+        if token_tiles == 2:
             # The first reserved control word selects the paired path.
             paired = cfg[3] != 0
         in_a.release(1)
         multiply, clear, finalize = kernels[:3]
-        if pair_tokens:
+        if token_tiles == 2:
             with if_(paired) as branch:
                 project_pair(in_a, in_w, out_c, kernels[3], clear, finalize, row, ks, ns)
             with else_(branch):
@@ -83,9 +83,51 @@ def build_array_mlir(m, k, n, columns, activation_tile_bytes, kernel_obj, pair_t
             project(in_a, in_w, out_c, multiply, clear, finalize, row, ks, ns)
 
     kernels = [multiply, clear, finalize]
-    if pair_tokens:
+    if token_tiles == 2:
         kernels.append(Kernel("q4_xdna2_gemm_pair_16x64", kernel_obj,
                               [a_type, a_type, w_type, row_type, row_type, np.int32]))
+
+    def worker_quad(in_a, in_w, out_c, row, space, staged, prepare, update, clear, finalize, emit):
+        row = arith.ConstantOp(IntegerType.get_signless(32), row).result
+        cfg = in_a.acquire(1)
+        ks = arith.index_cast(IndexType.get(), cfg[0])
+        ns = arith.index_cast(IndexType.get(), cfg[1])
+        extra = cfg[3]
+        in_a.release(1)
+        active = [extra > i for i in range(len(staged))]
+
+        for _ in range_(ns):
+            c = out_c.acquire(1)
+            clear(c)
+            for needed, strip in zip(active, staged):
+                with if_(needed):
+                    clear(strip)
+            for _ in range_(ks):
+                w = in_w.acquire(1)
+                prepare(w, space)
+                in_w.release(1)
+                a = in_a.acquire(1)
+                update(a, space, c, row)
+                in_a.release(1)
+                for needed, strip in zip(active, staged):
+                    with if_(needed):
+                        a = in_a.acquire(1)
+                        update(a, space, strip, row)
+                        in_a.release(1)
+            finalize(c)
+            out_c.release(1)
+            for needed, strip in zip(active, staged):
+                with if_(needed):
+                    dst = out_c.acquire(1)
+                    emit(strip, dst)
+                    out_c.release(1)
+
+    if token_tiles == 4:
+        # 64x64 BFP16 operands plus a cache-line-sized validity record.
+        workspace_type = np.ndarray[(activation_words + 16,), np.dtype[np.int32]]
+        prepare = Kernel("q4_xdna2_gemm_prepare_bfp16", kernel_obj, [w_type, workspace_type])
+        update = Kernel("q4_xdna2_gemm_stream_16x64", kernel_obj, [a_type, workspace_type, row_type, np.int32])
+        emit = Kernel("q4_xdna2_gemm_emit_16x64", kernel_obj, [row_type, row_type])
 
     workers, dma_w, dma_c = [], [], []
     for col in range(columns):
@@ -100,11 +142,16 @@ def build_array_mlir(m, k, n, columns, activation_tile_bytes, kernel_obj, pair_t
         dma_w.append(weights.prod(tile=shim))
         dma_c.append(output.cons(tile=shim))
         for r, c_row in enumerate(output_rows):
-            workers.append(Worker(
-                worker, [shared_a.cons(), shared_w.cons(), c_row.prod(),
-                         r * worker_rows, *kernels],
-                tile=Tile(col, r + 2), stack_size=8192,
-            ))
+            if token_tiles == 4:
+                # Hold one output FIFO element during reduction, then emit the
+                # remaining 16-row strips from L1 staging after the K loop.
+                args = [shared_a.cons(), shared_w.cons(), c_row.prod(depth=1), r * worker_rows,
+                        Buffer(workspace_type), [Buffer(row_type) for _ in range(3)],
+                        prepare, update, clear, finalize, emit]
+                workers.append(Worker(worker_quad, args, tile=Tile(col, r + 2), stack_size=8192))
+            else:
+                args = [shared_a.cons(), shared_w.cons(), c_row.prod(), r * worker_rows, *kernels]
+                workers.append(Worker(worker, args, tile=Tile(col, r + 2), stack_size=8192))
 
     a_full = np.ndarray[(m // block_rows * block_words,), np.dtype[np.int32]]
     w_full = np.ndarray[(columns * stripe_bytes,), np.dtype[np.uint8]]

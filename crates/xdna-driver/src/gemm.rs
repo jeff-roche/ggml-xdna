@@ -554,7 +554,7 @@ impl GemmKernel {
     ///
     /// # Safety
     /// Each group of `token_tiles_per_block()` activation tiles begins with a shape
-    /// header. A partial group uses a single tile and header. `blocks` counts 64-token tiles.
+    /// header. A partial group contains only its remaining tiles. `blocks` counts 64-token tiles.
     /// All bindings must remain valid and synchronized as for `dispatch`.
     pub unsafe fn dispatch_runtime_batch(
         &mut self,

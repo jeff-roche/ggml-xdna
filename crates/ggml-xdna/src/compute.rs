@@ -74,7 +74,7 @@ fn pack_bf16_block<T: Copy + Into<f32>>(src: &[T], dst: &mut [u8]) -> bool {
     })
 }
 
-/// Pack one 64-token tile or two tiles interleaved by K in 8x8 microtile order.
+/// Pack up to four 64-token tiles interleaved by K in 8x8 microtile order.
 /// Returns false if any value cannot be represented as a finite operand.
 pub fn pack_activations_fp<T: Copy + Into<f32> + Sync>(
     rows: &[T],
@@ -83,7 +83,7 @@ pub fn pack_activations_fp<T: Copy + Into<f32> + Sync>(
     format: ActivationFormat,
 ) -> bool {
     let token_tiles = rows.len() / (TILE_M * k);
-    debug_assert!(matches!(token_tiles, 1 | 2));
+    debug_assert!((1..=4).contains(&token_tiles));
     debug_assert_eq!(rows.len(), token_tiles * TILE_M * k);
     debug_assert_eq!(dst.len(), token_tiles * (k / Q4_XDNA2_TILE_K) * format.tile_bytes());
     match format {

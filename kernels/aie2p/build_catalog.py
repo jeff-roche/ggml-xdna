@@ -158,14 +158,14 @@ def verify_kernel_accuracy(so_path: pathlib.Path, layout: dict[str, int]):
 
 def compile_artifact(stage, stem, k_dim, n_dim, activation_bytes, kernel_obj, peano_root, control_bytes=0,
                      rms_obj=None, rms_width=0, row_bytes=0, swiglu_width=0, swiglu_hidden=0, timing_words=0,
-                     m_dim=TILE_M, array_columns=0, profile_phases=False, compute_mode="int8", pair_tokens=False):
+                     m_dim=TILE_M, array_columns=0, profile_phases=False, compute_mode="int8", token_tiles=1):
     mlir = stage / f"{stem}.mlir"
     xclbin = stage / f"{stem}.xclbin"
     insts_name = f"{stem}.{{0}}.insts.bin" if rms_obj else f"{stem}.insts.bin"
     if array_columns:
         from q4_xdna2_array import build_array_mlir
         mlir.write_text(build_array_mlir(m_dim, k_dim, n_dim, array_columns, activation_bytes,
-                                        kernel_obj.name, pair_tokens))
+                                        kernel_obj.name, token_tiles))
     else:
         mlir.write_text(build_q4_xdna2_gemm_mlir(
             k_dim, activation_bytes, kernel_obj.name, n_dim, control_bytes,
@@ -216,8 +216,10 @@ def compile_artifact(stage, stem, k_dim, n_dim, activation_bytes, kernel_obj, pe
         ]
     if array_columns:
         entry.update(m=m_dim, array_columns=array_columns)
-    if pair_tokens:
+    if token_tiles == 2:
         entry["pair_tokens"] = True
+    elif token_tiles == 4:
+        entry["token_tiles"] = token_tiles
     if rms_insts:
         files.append(rms_insts)
         entry["rmsnorm"] = {"width": rms_width, "insts": rms_insts.name}
@@ -231,7 +233,7 @@ def compile_artifact(stage, stem, k_dim, n_dim, activation_bytes, kernel_obj, pe
 def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed: bool = False,
                   include_rms: bool = False, include_swiglu: bool = False, single_tile: bool = False,
                   array_columns: int = 0, profile_phases: bool = False, epilogue: str = "compensated",
-                  compute_mode: str = "int8", pair_tokens: bool = False):
+                  compute_mode: str = "int8", token_tiles: int = 1):
     layout = read_layout_constants(abi_include)
     kernel_cc = pathlib.Path(__file__).resolve().parent / "q4_xdna2_gemm_kernel.cc"
     clang = find_peano_clang()
@@ -257,8 +259,10 @@ def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed
             compile_flags.append("-DQ4_XDNA2_BF16_ACC32")
         if compute_mode != "int8":
             compile_flags.append(f"-DQ4_XDNA2_COMPUTE_{compute_mode.upper()}")
-        if pair_tokens:
+        if token_tiles > 1:
             compile_flags.append("-DQ4_XDNA2_PAIR_TOKENS")
+        if token_tiles == 4:
+            compile_flags.append("-DQ4_XDNA2_QUAD_TOKENS")
         subprocess.run([*compile_flags, "-c", str(kernel_cc), "-o", str(kernel_obj)], check=True)
         print(f"[Peano] Compiled AIE2P kernel object: {kernel_obj.name}", flush=True)
 
@@ -272,7 +276,7 @@ def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed
                            activation_tile_version=layout["Q4_XDNA2_ACTIVATION_FP_VERSION"])
         artifacts = [kernel_obj]
         shapes = [(k_dim, TILE_N) for k_dim in CATALOG_K_DIMS] + PREFILL_SHAPES
-        if single_tile or pair_tokens:
+        if single_tile or token_tiles > 1:
             assembly = stage / "q4_xdna2_gemm_kernel.s"
             subprocess.run([*compile_flags, "-S", str(kernel_cc), "-o", str(assembly)], check=True)
             artifacts.append(assembly)
@@ -282,6 +286,8 @@ def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed
             shapes = [(2048, 2048)]
         elif array_columns:
             shapes = [(k, n) for k, n in ARRAY_SHAPES if n % (array_columns * TILE_N) == 0]
+            if token_tiles == 4:
+                shapes.extend([(6656, 19968), (19968, 6656)])
         rms_obj = None
         if include_rms:
             rms_obj = stage / "q4_xdna2_rmsnorm.o"
@@ -297,8 +303,8 @@ def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed
                 layout["Q4_XDNA2_ACTIVATION_ROW_BYTES"] if rms_obj else 0,
                 layout["Q4_XDNA2_SWIGLU_WIDTH"] if include_swiglu else 0,
                 layout["Q4_XDNA2_SWIGLU_HIDDEN"] if include_swiglu else 0,
-                m_dim=2 * TILE_M if pair_tokens else TILE_M,
-                array_columns=array_columns, pair_tokens=pair_tokens,
+                m_dim=token_tiles * TILE_M,
+                array_columns=array_columns, token_tiles=token_tiles,
             )
             entry.update(version=layout["Q4_XDNA2_GEMM_RUNTIME_VERSION"], k=reference_k, n=reference_n)
             if rms_obj:
@@ -319,7 +325,7 @@ def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed
                     stage, stem, k_dim, n_dim, catalog["activation_tile_bytes"], kernel_obj, peano_root,
                     timing_words=timing_words,
                     m_dim=512 if array_columns else TILE_M, array_columns=array_columns,
-                    profile_phases=profile_phases, compute_mode=compute_mode, pair_tokens=pair_tokens,
+                    profile_phases=profile_phases, compute_mode=compute_mode, token_tiles=token_tiles,
                 )
                 artifacts.extend(files)
                 entry.update(fixed)
@@ -346,7 +352,9 @@ def main():
                         help="Select the matrix operand format (default: bfp16)")
     probes.add_argument("--array-columns", type=int, choices=[4, 8], default=0, help="Build the standalone 512x2048x2048 array")
     probes.add_argument("--runtime-array", type=int, choices=[4, 8], default=0, help="Build a runtime-shaped array catalog")
-    parser.add_argument("--pair-tokens", action="store_true", help="Reuse weights across two BFP16 token tiles")
+    reuse = parser.add_mutually_exclusive_group()
+    reuse.add_argument("--pair-tokens", action="store_true", help="Reuse weights across two BFP16 token tiles")
+    reuse.add_argument("--quad-tokens", action="store_true", help="Reuse weights across four BFP16 token tiles")
     parser.add_argument("--rmsnorm", action="store_true", help="Include the fused RMSNorm input path")
     parser.add_argument("--swiglu", action="store_true", help="Include the MemTile SwiGLU path and RMSNorm")
     args = parser.parse_args()
@@ -364,14 +372,20 @@ def main():
     array_columns = args.array_columns or args.runtime_array
     if not array_columns and not args.single_tile and args.compute_mode != "int8":
         array_columns = 8
-    if args.pair_tokens and (not array_columns or args.compute_mode != "bfp16"):
-        parser.error("--pair-tokens requires a BFP16 array")
+    if args.pair_tokens:
+        token_tiles = 2
+    elif args.quad_tokens or (array_columns == 8 and args.compute_mode == "bfp16"):
+        token_tiles = 4
+    else:
+        token_tiles = 1
+    if token_tiles > 1 and (not array_columns or args.compute_mode != "bfp16"):
+        parser.error("--pair-tokens and --quad-tokens require a BFP16 array")
 
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     build_catalog(out_dir, args.abi_include.resolve(), fixed, args.rmsnorm or args.swiglu, args.swiglu,
                   args.single_tile, array_columns, args.profile_phases,
-                   args.epilogue, args.compute_mode, args.pair_tokens)
+                   args.epilogue, args.compute_mode, token_tiles)
 
 
 if __name__ == "__main__":

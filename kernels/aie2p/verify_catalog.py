@@ -66,14 +66,12 @@ def main():
         if runtime_gemm or entry.get("array_columns"):
             array_columns = entry.get("array_columns", 1)
             tile_bytes = catalog["activation_tile_bytes"]
-            if entry.get("pair_tokens"):
-                blocks = activation.reshape(-1, 2, k_dim // TILE_K, tile_bytes)
-                blocks = blocks.transpose(0, 2, 1, 3).reshape(len(blocks), -1)
-            else:
-                blocks = activation.reshape(m_dim // TILE_M, -1)
+            token_tiles = entry.get("token_tiles", 2 if entry.get("pair_tokens") else 1)
+            blocks = activation.reshape(-1, token_tiles, k_dim // TILE_K, tile_bytes)
+            blocks = blocks.transpose(0, 2, 1, 3).reshape(len(blocks), -1)
             packed = np.zeros((len(blocks), tile_bytes + blocks.shape[1]), dtype=np.uint8)
             header = struct.pack("<4I", k_dim // TILE_K, n_dim // (TILE_N * array_columns),
-                                 0, int(entry.get("pair_tokens", False)))
+                                 0, token_tiles - 1)
             packed[:, :len(header)] = np.frombuffer(header, dtype=np.uint8)
             packed[:, tile_bytes:] = blocks
             activation = packed.ravel()

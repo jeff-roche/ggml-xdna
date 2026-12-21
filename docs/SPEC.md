@@ -53,7 +53,7 @@ Native prefill defaults to BFP16 activation ABI v3 on the 4×8 array. It packs e
 
 `just build-kernels` installs the default catalog under `~/.cache/ggml-xdna/kernels/`. `just bench` sets `GGML_XDNA_KERNEL_DIR=auto` unless the caller supplies a value. Use the same value when invoking `llama.cpp` directly: the plug-in tries the default BFP16 catalog, then the verified `wp05d-runtime-bfp16` catalog under the same directory. Vulkan requires the variable to be present to enable native routing. An explicit catalog path selects another mode; unsetting the variable or setting it to an empty value disables native prefill.
 
-`just build-kernels --runtime-array 8 --pair-tokens` builds the optional BFP16 catalog that reuses weights across two 64-token tiles. Use `just --set kernel_out_dir PATH build-kernels --runtime-array 8 --pair-tokens` to install it separately and select it with `GGML_XDNA_KERNEL_DIR=PATH`.
+The default BFP16 4×8 catalog reuses each streamed weight tile across up to four 64-token tiles and handles shorter final groups in the same context. It includes the eligible Q4_K feed-forward shapes of Muse-Glimmer 30B. Use `just --set kernel_out_dir PATH build-kernels --runtime-array 8 --pair-tokens` and `GGML_XDNA_KERNEL_DIR=PATH` to select the earlier two-tile kernel explicitly.
 
 `GGML_XDNA_WATCHDOG=sampled` (default) checks a strided sample in every output row and 64-column tile, including the floating-point kernel's NaN sentinel lanes. Set `full` to check every value or `off` to disable the numerical watchdog. `GGML_XDNA_PROFILE_PREFILL=1` reports packing, shared cache flushes (including lazy weight flushes with older Vulkan builds), BO binding, scratch and instruction sync, DMA patching, watchdog, and trace time.
 

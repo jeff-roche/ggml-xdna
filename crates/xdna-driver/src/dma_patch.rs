@@ -153,6 +153,7 @@ impl RuntimeDma {
         let token_tiles = match (output_rows as usize, format) {
             (Q4_XDNA2_TILE_M, _) => 1,
             (128, ActivationFormat::Bfp16) => 2,
+            (256, ActivationFormat::Bfp16) => 4,
             _ => return Err(invalid()),
         };
         let reference = RuntimeGemmShape::for_format(
@@ -351,20 +352,28 @@ mod tests {
     }
 
     #[test]
-    fn paired_array_patches_a_single_tile_tail() {
+    fn quad_array_patches_all_partial_groups() {
         let columns = 8;
         let format = ActivationFormat::Bfp16;
         let shape = RuntimeGemmShape::for_format(5120, 1024, columns, format).unwrap();
-        let dma = RuntimeDma { columns, format, token_tiles: 2 };
+        let dma = RuntimeDma { columns, format, token_tiles: 4 };
         let group_bytes = (2 + 2 * columns as usize) * (ARRAY_TRANSFER_BYTES + ARRAY_WAIT_BYTES);
         let mut txn = vec![0; 16 + 2 * group_bytes];
-        dma.patch(&mut txn, &shape, 2, 0);
-        dma.patch(&mut txn, &shape, 1, group_bytes);
+        dma.patch(&mut txn, &shape, 4, 0);
         let activation = 16 + ARRAY_TRANSFER_BYTES;
         let output = 16 + (columns as usize + 2) * ARRAY_TRANSFER_BYTES;
-        assert_eq!(word(&txn, activation + ARRAY_LENGTH), (shape.activation_bytes / 2) as u32);
-        assert_eq!(word(&txn, group_bytes + activation + ARRAY_LENGTH), (shape.activation_bytes / 4) as u32);
-        assert_eq!(word(&txn, output + ARRAY_OUTPUT_D1), (128 << 20) | 1023);
-        assert_eq!(word(&txn, group_bytes + output + ARRAY_OUTPUT_D1), (64 << 20) | 1023);
+        for tail in 1..4 {
+            dma.patch(&mut txn, &shape, tail, group_bytes);
+            assert_eq!(word(&txn, activation + ARRAY_LENGTH), shape.activation_bytes as u32);
+            assert_eq!(word(&txn, output + ARRAY_OUTPUT_D1), (256 << 20) | 1023);
+            assert_eq!(
+                word(&txn, group_bytes + activation + ARRAY_LENGTH),
+                (shape.activation_bytes * tail / 4) as u32,
+            );
+            assert_eq!(
+                word(&txn, group_bytes + output + ARRAY_OUTPUT_D1),
+                ((tail as u32 * 64) << 20) | 1023,
+            );
+        }
     }
 }

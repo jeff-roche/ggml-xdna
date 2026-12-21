@@ -712,7 +712,9 @@ impl Runtime {
                         if rms.is_some() {
                             control.input_layout = Q4_XDNA2_GEMM_ROW_ACTIVATIONS;
                         }
-                        control.reserved[0] = u32::from((blocks - local).min(token_tiles) == 2);
+                        // The paired program treats a nonzero value as two tiles.
+                        // The four-strip program reads the count of extra tiles.
+                        control.reserved[0] = ((blocks - local).min(token_tiles) - 1) as u32;
                         active.scratch.as_bytes_mut()[local * scratch_extent + control_offset..]
                             .as_mut_ptr()
                             .cast::<Q4Xdna2GemmControl>()

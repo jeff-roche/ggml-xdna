@@ -797,3 +797,47 @@ extern "C" void q4_xdna2_gemm_pair_16x64(
     gemm_fp_tile<16, true>(a + offset, w, c, second_a + offset, second_c);
 }
 #endif
+
+#if defined(__AIE_ARCH__) && defined(Q4_XDNA2_QUAD_TOKENS)
+constexpr unsigned FpWeightTileBytes = 8 * FpStripBytes;
+static_assert(FpWeightTileBytes == Q4_XDNA2_ACTIVATION_BFP16_BYTES);
+
+extern "C" void q4_xdna2_gemm_prepare_bfp16(const q4_xdna2_tile_t * w, uint32_t * workspace) {
+    WeightMetadata meta;
+    decode_weights(w, meta);
+    workspace[FpWeightTileBytes / sizeof(uint32_t)] = meta.finite;
+    if (!meta.finite) {
+        return;
+    }
+    auto * bytes = reinterpret_cast<uint8_t *>(workspace);
+    for (unsigned nb = 0; nb < 8; nb += FpStripCount) {
+        auto * weights = reinterpret_cast<FpWeight *>(bytes + nb * FpStripBytes);
+        for (unsigned strip = 0; strip < FpStripCount; ++strip) {
+            dequantize_strip(w, meta, nb + strip, weights, strip);
+        }
+    }
+}
+
+extern "C" void q4_xdna2_gemm_stream_16x64(
+    const uint8_t * a, const uint32_t * workspace, float * c, int32_t row
+) {
+    if (!workspace[FpWeightTileBytes / sizeof(uint32_t)] ||
+        (__builtin_bit_cast(uint32_t, c[0]) & 0x7f800000) == 0x7f800000) {
+        c[0] = __builtin_nanf("");
+        return;
+    }
+    constexpr unsigned row_bytes = Q4_XDNA2_ACTIVATION_BFP16_BYTES / Q4_XDNA2_TILE_M;
+    const auto * bytes = reinterpret_cast<const uint8_t *>(workspace);
+    for (unsigned nb = 0; nb < 8; nb += FpStripCount) {
+        const auto * weights = reinterpret_cast<const FpWeight *>(bytes + nb * FpStripBytes);
+        fp_update_strip<16>(a + row * row_bytes, weights, c + nb * 64);
+    }
+}
+
+extern "C" void q4_xdna2_gemm_emit_16x64(const float * accum, float * out) {
+    for (unsigned i = 0; i < 16 * 64; i += 32) {
+        aie::store_v(out + i, aie::load_v<32>(accum + i));
+    }
+    finalize_output<16>(out);
+}
+#endif
