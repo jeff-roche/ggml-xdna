@@ -3,25 +3,27 @@ title: Dense crossover matrix
 description: Same-build Vulkan versus hybrid results for 15 dense models.
 ---
 
-AMD Ryzen AI 7 PRO 350 with Radeon 860M (RADV), using the same build at `-b 512 -ub 512`. Energy is estimated from AMDGPU hwmon PPT. Percent changes are relative to stock Vulkan from the same build. The full telemetry and the published matrix are in the [WP-13 report](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp13.md).
+AMD Ryzen AI 7 PRO 350 with Radeon 860M (RADV), using the same build for each pair at `-b 512 -ub 512`. Energy is estimated from AMDGPU hwmon PPT. Percent changes are relative to stock Vulkan. Select a model for the exact GGUF, workload results, dispatch and memory telemetry, and numerical checks.
 
 | Model | Evidence | `pp2048` throughput Δ | `pp2048` PPT J/token Δ | `tg128` throughput Δ | Peak PRIME + reserves (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Gemma 4 E2B | WP-10/11 | -13.58% | +4.91% | -7.31% | 1.358 |
-| Gemma 4 E4B | WP-13 | -5.88% | +2.95% | -7.53% | 1.589 |
-| Llama 3.1 8B | WP-13 | +3.97% | -8.95% | -8.74% | 3.713 |
-| Qwen3 8B | WP-13 | +2.90% | -7.08% | -9.26% | 3.731 |
-| MiMo V2.6 Distill Qwen 9B | WP-13 | +2.03% | -3.83% | -8.47% | 3.767 |
-| Gemma 4 12B | WP-11 | -0.34% | -24.77% | -6.82% | 4.417 |
-| DeepSeek R1 Distill Qwen 14B | WP-13 | +3.98% | -8.87% | -9.50% | 6.812 |
-| Phi-4 14B | WP-12 | +3.60% | -35.19% | -6.66% | 6.246 |
-| Qwen3 14B | WP-13 | +5.76% | -12.20% | -8.96% | 6.802 |
-| Devstral Small 2 24B | WP-11 | +8.48% | -32.92% | -6.96% | 10.888 |
-| Mistral Small 3.2 24B | WP-13 | +14.29% | -21.00% | -9.28% | 10.888 |
-| Qwen 27B | WP-10/11 | +0.03% | -0.25% | -2.00% | 3.095 |
-| Muse-Glimmer 30B | WP-10/11 | +14.95% | -20.30% | -5.82% | 12.573 |
-| Gemma 4 31B | WP-13 | -1.21% | -18.59% | -7.65% | 9.948 |
-| Qwen 32B | WP-10/11 | +11.63% | -16.54% | -7.80% | 15.540 |
+| [Gemma 4 E2B](../models/gemma-4-e2b-it/) | WP-10/11 | -13.58% | +4.91% | -7.31% | 1.358 |
+| [Gemma 4 E4B](../models/gemma-4-e4b-it/) | WP-13 | -5.88% | +2.95% | -7.53% | 1.589 |
+| [Llama 3.1 8B](../models/llama-3.1-8b-instruct/) | WP-13 | +3.97% | -8.95% | -8.74% | 3.713 |
+| [Qwen3 8B](../models/qwen3-8b/) | WP-13 | +2.90% | -7.08% | -9.26% | 3.731 |
+| [MiMo V2.6 Distill Qwen 9B](../models/mimo-v2.6-distill-qwen-9b/) | WP-13 | +2.03% | -3.83% | -8.47% | 3.767 |
+| [Gemma 4 12B](../models/gemma-4-12b-it/) | WP-11 | -0.34% | -24.77% | -6.82% | 4.417 |
+| [DeepSeek R1 Distill Qwen 14B](../models/deepseek-r1-distill-qwen-14b/) | WP-13 | +3.98% | -8.87% | -9.50% | 6.812 |
+| [Phi-4 14B](../models/phi-4-14b/) | WP-12 | +3.60% | -35.19% | -6.66% | 6.246 |
+| [Qwen3 14B](../models/qwen3-14b/) | WP-13 | +5.76% | -12.20% | -8.96% | 6.802 |
+| [Devstral Small 2 24B](../models/devstral-small-2-24b-instruct-2512/) | WP-11 | +8.48% | -32.92% | -6.96% | 10.888 |
+| [Mistral Small 3.2 24B](../models/mistral-small-3.2-24b-instruct-2506/) | WP-13 | +14.29% | -21.00% | -9.28% | 10.888 |
+| [Qwen3.8-27B](../models/qwen3.8-27b/) | WP-10/11 | +0.03% | -0.25% | -2.00% | 3.095 |
+| [Muse-Glimmer 30B](../models/muse-glimmer-1.5-30b/) | WP-10/11 | +14.95% | -20.30% | -5.82% | 12.573 |
+| [Gemma 4 31B](../models/gemma-4-31b-it/) | WP-13 | -1.21% | -18.59% | -7.65% | 9.948 |
+| [Qwen2.5-32B-Instruct](../models/qwen2.5-32b-instruct/) | WP-10/11 | +11.63% | -16.54% | -7.80% | 15.540 |
+
+The tested GGUFs for these two Qwen models were `Qwen3.8-27B-UD-Q4_K_M.gguf` and `Qwen2.5-32B-Instruct-Q4_K_M.gguf`.
 
 `pp2048` measures prompt processing; `tg128` measures generation. Each pair below is stock / hybrid, using the same runs as the percentage matrix.
 
@@ -38,9 +40,9 @@ AMD Ryzen AI 7 PRO 350 with Radeon 860M (RADV), using the same build at `-b 512 
 | Qwen3 14B | 131.468 / 139.047 | 0.2131 / 0.1871 | 4.637 / 4.222 |
 | Devstral Small 2 24B | 80.353 / 87.168 | 0.5088 / 0.3413 | 2.728 / 2.538 |
 | Mistral Small 3.2 24B | 75.996 / 86.857 | 0.3685 / 0.2911 | 2.838 / 2.575 |
-| Qwen 27B | 68.805 / 68.829 | 0.4070 / 0.4060 | 2.352 / 2.305 |
+| Qwen3.8-27B | 68.805 / 68.829 | 0.4070 / 0.4060 | 2.352 / 2.305 |
 | Muse-Glimmer 30B | 72.334 / 83.151 | 0.3872 / 0.3086 | 2.129 / 2.005 |
 | Gemma 4 31B | 59.544 / 58.821 | 0.6061 / 0.4934 | 2.016 / 1.862 |
-| Qwen 32B | 54.809 / 61.186 | 0.5140 / 0.4290 | 1.974 / 1.820 |
+| Qwen2.5-32B-Instruct | 54.809 / 61.186 | 0.5140 / 0.4290 | 1.974 / 1.820 |
 
 Fine-grained MoE experts remain on Vulkan. WP-12 did not meet the indexed decode latency gate and full expert placement exceeded the physical-memory target. WP-13 bypasses dense attention offload by default on MoE models.

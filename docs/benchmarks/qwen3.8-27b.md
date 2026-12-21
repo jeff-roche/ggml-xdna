@@ -1,0 +1,23 @@
+---
+title: Qwen3.8-27B
+---
+
+[Methodology and model index](https://github.com/jeff-roche/ggml-xdna/tree/main/docs/benchmarks) · [WP-10 measurements](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp10.md#g10c--full-model-verification)
+
+- GGUF: `Qwen3.8-27B-UD-Q4_K_M.gguf` (`UD-Q4_K_M`, 16,564,259,744 bytes). A digest for the banked input is unavailable.
+- Crossover evidence: WP-10/11, llama.cpp build `a80e7300c`. Local logs: `~/.cache/ggml-xdna/wp10-evidence/final-qwen27-*`.
+
+## Crossover baseline
+
+| Workload | Stock tok/s | Hybrid tok/s | Stock PPT J/token | Hybrid PPT J/token | Throughput Δ | PPT J/token Δ | Hybrid NPU commands |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pp512` | 66.218 | 62.273 | 0.4173 | 0.4370 | -5.96% | +4.72% | 68 |
+| `pp2048` | 68.805 | 68.829 | 0.4070 | 0.4060 | +0.03% | -0.25% | 272 |
+| `tg128` | 2.352 | 2.305 | 11.8241 | 12.0896 | -2.00% | +2.25% | 0 |
+
+| Mode | Peak PSS (KiB) | Min MemAvailable (KiB) | Peak swap growth (KiB) | PRIME + reserves (GiB) | Configs / reloads / fallbacks / timeouts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Stock | 15,244,032 | 26,535,408 | 87,768 | 0.000 | 0 / 0 / 0 / 0 |
+| Hybrid | 16,413,658 | 26,176,432 | 0 | 3.095 | 1 / 0 / 0 / 0 |
+
+Guards passed. Both `pp2048` results were effectively tied in the single timed pair. The result applies to this Unsloth Dynamic quantization, whose tensor mix differs from a standard `Q4_K_M` GGUF. The banked result does not report a three-step greedy-token comparison.

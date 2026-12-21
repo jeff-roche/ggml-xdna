@@ -2,7 +2,7 @@
 
 **Single-copy XDNA 2 prompt processing and RADV Vulkan decode for `llama.cpp` on Linux.** Eligible GGUF weights are repacked into shared `dma-buf` storage that both accelerators read. The bundled runtime uses the in-tree `amdxdna` driver and requires no AMD XRT.
 
-[Documentation](https://jeff-roche.github.io/ggml-xdna/) · [Releases](https://github.com/jeff-roche/ggml-xdna/releases) · [WP-13 measurement report](test-results/report-wp13.md)
+[Documentation](https://jeff-roche.github.io/ggml-xdna/) · [Releases](https://github.com/jeff-roche/ggml-xdna/releases) · [Model benchmark reports](docs/benchmarks/)
 
 ## Long-prompt benchmark highlights
 
@@ -14,7 +14,7 @@ Same-build stock Vulkan versus hybrid on AMD Ryzen AI 7 PRO 350 with Radeon 860M
 | Devstral Small 2 24B | WP-11 | +8.48% | -32.92% | -6.96% | 10.888 |
 | Mistral Small 3.2 24B | WP-13 | +14.29% | -21.00% | -9.28% | 10.888 |
 | Muse-Glimmer 30B | WP-10/11 | +14.95% | -20.30% | -5.82% | 12.573 |
-| Qwen 32B | WP-10/11 | +11.63% | -16.54% | -7.80% | 15.540 |
+| Qwen2.5-32B-Instruct | WP-10/11 | +11.63% | -16.54% | -7.80% | 15.540 |
 
 See the [15-model dense crossover](https://jeff-roche.github.io/ggml-xdna/benchmarks/dense-matrix/) for the full comparison. MoE models default to Vulkan; the WP-13 OLMoE fixture used **0.000 GiB** PRIME plus reserves and matched stock Vulkan logits.
 

@@ -24,16 +24,49 @@ function table(text, heading) {
   return lines.slice(start, end < 0 ? undefined : end).slice(2);
 }
 
-const report = readFileSync('../test-results/report-wp13.md', 'utf8');
+const reports = '../docs/benchmarks';
 const matrixPage = readFileSync('src/content/docs/benchmarks/dense-matrix.md', 'utf8');
-for (const heading of [percentHeading, absoluteHeading]) {
-  const expected = table(report, heading);
-  assert.equal(expected.length, 15);
-  assert.deepEqual(table(matrixPage, heading), expected);
+const cells = (row) => row.split('|').slice(1, -1).map((field) => field.trim());
+function reportRow(report, heading, label) {
+  const row = table(report, heading).map(cells).find(([first]) => first === label);
+  assert(row, `Model report is missing the ${label} row`);
+  return row;
 }
-const reportRows = table(report, percentHeading);
+
+const absoluteRows = table(matrixPage, absoluteHeading).map(cells);
+const percentRows = table(matrixPage, percentHeading).map(cells);
+const matrixRows = new Map();
+assert.equal(absoluteRows.length, percentRows.length, 'Dense matrix tables cover different models');
+const linkedReports = new Set();
+for (const [index, [link, evidence, ...metrics]] of percentRows.entries()) {
+  const match = link.match(/^\[([^\]]+)\]\(\.\.\/models\/([a-z0-9.-]+)\/\)$/);
+  assert(match, `Missing model report link: ${link}`);
+  const [, name, slug] = match;
+  assert(!linkedReports.has(slug), `Duplicate model report link: ${slug}`);
+  linkedReports.add(slug);
+  const report = readFileSync(join(reports, `${slug}.md`), 'utf8');
+  const baseline = report.split(/^## Crossover baseline$/m)[1]?.split(/^## /m)[0];
+  assert(baseline, `Missing crossover baseline for ${name}`);
+  const workload = '| Workload | Stock tok/s';
+  const pp = reportRow(baseline, workload, '`pp2048`');
+  const tg = reportRow(baseline, workload, '`tg128`');
+  const hybrid = reportRow(baseline, '| Mode | Peak PSS', 'Hybrid');
+  assert.deepEqual(metrics, [pp[5], pp[6], tg[5], hybrid[4]], `Percentage matrix differs for ${name}`);
+  assert.deepEqual(absoluteRows[index], [
+    name, `${pp[1]} / ${pp[2]}`, `${pp[3]} / ${pp[4]}`, `${tg[1]} / ${tg[2]}`,
+  ], `Absolute matrix differs for ${name}`);
+  matrixRows.set(name, [name, evidence, ...metrics]);
+}
+
 for (const row of table(readFileSync('../README.md', 'utf8'), percentHeading)) {
-  assert(reportRows.includes(row), `README row differs from WP-13: ${row}`);
+  const fields = cells(row);
+  assert.deepEqual(fields, matrixRows.get(fields[0]), `README row differs from the matrix: ${row}`);
+}
+
+for (const filename of readdirSync(reports)) {
+  if (filename === 'README.md' || filename.startsWith('_') || !filename.endsWith('.md')) continue;
+  const slug = filename.slice(0, -3);
+  assert(existsSync(join(dist, 'benchmarks', 'models', slug, 'index.html')), `Model report not built: ${filename}`);
 }
 
 let checked = 0;
@@ -58,4 +91,4 @@ for (const pathname of htmlFiles(dist)) {
   }
 }
 assert(existsSync(join(dist, 'pagefind', 'pagefind.js')), 'Pagefind index is missing');
-console.log(`Verified ${checked} local links, Pagefind, and WP-13 benchmark rows.`);
+console.log(`Verified ${checked} local links, Pagefind, and ${matrixRows.size} benchmark rows against model reports.`);

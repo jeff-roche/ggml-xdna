@@ -155,10 +155,12 @@ Percent changes are relative to stock Vulkan from the same build. The WP-11 Devs
 | Qwen3 14B | WP-13 | +5.76% | -12.20% | -8.96% | 6.802 |
 | Devstral Small 2 24B | WP-11 | +8.48% | -32.92% | -6.96% | 10.888 |
 | Mistral Small 3.2 24B | WP-13 | +14.29% | -21.00% | -9.28% | 10.888 |
-| Qwen 27B | WP-10/11 | +0.03% | -0.25% | -2.00% | 3.095 |
+| Qwen3.8-27B | WP-10/11 | +0.03% | -0.25% | -2.00% | 3.095 |
 | Muse-Glimmer 30B | WP-10/11 | +14.95% | -20.30% | -5.82% | 12.573 |
 | Gemma 4 31B | WP-13 | -1.21% | -18.59% | -7.65% | 9.948 |
-| Qwen 32B | WP-10/11 | +11.63% | -16.54% | -7.80% | 15.540 |
+| Qwen2.5-32B-Instruct | WP-10/11 | +11.63% | -16.54% | -7.80% | 15.540 |
+
+The tested GGUFs for these two Qwen models were `Qwen3.8-27B-UD-Q4_K_M.gguf` and `Qwen2.5-32B-Instruct-Q4_K_M.gguf`.
 
 Each pair below is stock / hybrid, using the same runs as the percentage matrix.
 
@@ -175,10 +177,10 @@ Each pair below is stock / hybrid, using the same runs as the percentage matrix.
 | Qwen3 14B | 131.468 / 139.047 | 0.2131 / 0.1871 | 4.637 / 4.222 |
 | Devstral Small 2 24B | 80.353 / 87.168 | 0.5088 / 0.3413 | 2.728 / 2.538 |
 | Mistral Small 3.2 24B | 75.996 / 86.857 | 0.3685 / 0.2911 | 2.838 / 2.575 |
-| Qwen 27B | 68.805 / 68.829 | 0.4070 / 0.4060 | 2.352 / 2.305 |
+| Qwen3.8-27B | 68.805 / 68.829 | 0.4070 / 0.4060 | 2.352 / 2.305 |
 | Muse-Glimmer 30B | 72.334 / 83.151 | 0.3872 / 0.3086 | 2.129 / 2.005 |
 | Gemma 4 31B | 59.544 / 58.821 | 0.6061 / 0.4934 | 2.016 / 1.862 |
-| Qwen 32B | 54.809 / 61.186 | 0.5140 / 0.4290 | 1.974 / 1.820 |
+| Qwen2.5-32B-Instruct | 54.809 / 61.186 | 0.5140 / 0.4290 | 1.974 / 1.820 |
 
 ## G13-Closeout
 
