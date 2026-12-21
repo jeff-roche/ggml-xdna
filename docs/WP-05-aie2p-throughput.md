@@ -96,3 +96,14 @@ Do **not** run full 20-minute `llama-perplexity` or `llama-bench` sweeps until G
 
 ## Reporting
 Append WP-05 results to `test-results/report-wp05.md` with exact commands, GOPS/TOPS numbers for G5A/G5B, `EXEC_CMD` counts per prefill batch, and before/after `pp512`/`pp2048`/`pp8192`/`tg128` + `PPT J/token` tables.
+
+## Build the array catalog
+
+```bash
+out="$HOME/.cache/ggml-xdna/kernels/wp05-runtime-8col"
+just --set kernel_out_dir "$out" build-kernels --runtime-array 8
+```
+
+Set `GGML_XDNA_KERNEL_DIR` to the resulting catalog directory. Use `--runtime-array 4` in a separate directory for models with 256-output projections: the eight-column program requires `N` to be divisible by 512, and the four-column program requires divisibility by 256. The arrays use one PDI per catalog and patch the same DMA template for every supported shape. The single-worker catalog still supplies the native RMSNorm and SwiGLU paths. The array path is opt-in while the throughput gates are open.
+
+`--single-tile` and `--array-columns 4|8` generate `benchmark.json` for the standalone G5A and G5B probes. Pass that file to `kernels/aie2p/verify_catalog.py`; the G5A result includes the cycle count for the compute tile, independently of HRX dispatch time. Profiled and fixed-size probe artifacts use different bindings from the plug-in catalog.
