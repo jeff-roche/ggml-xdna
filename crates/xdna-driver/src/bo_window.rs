@@ -314,18 +314,22 @@ mod tests {
                 let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
                 // Look for this backing file, not the address. Parallel
                 // threads can map something else at the just-freed address.
-                assert!(!maps.lines().any(|line| {
-                    let mut fields = line.split_whitespace().skip(4);
-                    fields.next() == Some(inode.as_str())
-                        && fields.next() == Some("/memfd:ggml-xdna-bo-test")
-                }), "SVA mapping must be gone before GEM_CLOSE");
+                assert!(
+                    !maps.lines().any(|line| {
+                        let mut fields = line.split_whitespace().skip(4);
+                        fields.next() == Some(inode.as_str())
+                            && fields.next() == Some("/memfd:ggml-xdna-bo-test")
+                    }),
+                    "SVA mapping must be gone before GEM_CLOSE"
+                );
             }
             self.closed.borrow_mut().push(handle);
             Ok(())
         }
 
         fn map_bo(&self, handle: u32, size: usize) -> Result<(BoInfo, MmapRegion)> {
-            let fd = unsafe { libc::memfd_create(c"ggml-xdna-bo-test".as_ptr(), libc::MFD_CLOEXEC) };
+            let fd =
+                unsafe { libc::memfd_create(c"ggml-xdna-bo-test".as_ptr(), libc::MFD_CLOEXEC) };
             assert!(fd >= 0, "{}", std::io::Error::last_os_error());
             let file = unsafe { File::from_raw_fd(fd) };
             file.set_len(size as u64).unwrap();

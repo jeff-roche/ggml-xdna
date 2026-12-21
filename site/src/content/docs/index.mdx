@@ -1,0 +1,41 @@
+---
+title: ggml-xdna
+description: Single-copy XDNA 2 prefill and RADV Vulkan decode for llama.cpp.
+template: splash
+hero:
+  tagline: Accelerate long prompts on AMD Ryzen AI with XDNA 2 and RADV Vulkan, using one resident copy of each weight. No AMD XRT required.
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+Several 14B–32B dense models processed long prompts faster and at lower package energy per token than same-build stock Vulkan. Gains depend on the model and workload; see the [complete comparison](./benchmarks/dense-matrix/).
+
+<CardGrid>
+  <Card title="Muse-Glimmer 30B" icon="rocket">
+    `pp2048`: **+14.95%** throughput and **-20.30%** PPT J/token.
+  </Card>
+  <Card title="Mistral Small 3.2 24B" icon="rocket">
+    `pp2048`: **+14.29%** throughput and **-21.00%** PPT J/token.
+  </Card>
+  <Card title="Qwen 32B" icon="rocket">
+    `pp2048`: **+11.63%** throughput and **-16.54%** PPT J/token.
+  </Card>
+  <Card title="Devstral Small 2 24B" icon="rocket">
+    `pp2048`: **+8.48%** throughput and **-32.92%** PPT J/token.
+  </Card>
+  <Card title="Phi-4 14B" icon="rocket">
+    `pp2048`: **+3.60%** throughput and **-35.19%** PPT J/token.
+  </Card>
+</CardGrid>
+
+## Install and run
+
+Choose a tag from [Releases](https://github.com/jeff-roche/ggml-xdna/releases). The example uses `v0.7.0`; replace it with the tag you downloaded.
+
+```sh
+tag=v0.7.0; bundle="ggml-xdna-$tag-linux-x86_64"; url="https://github.com/jeff-roche/ggml-xdna/releases/download/$tag"; curl -fLO "$url/$bundle.tar.gz" -fLO "$url/SHA256SUMS" && sha256sum -c SHA256SUMS
+tar -xzf "$bundle.tar.gz" && "./$bundle/install.sh"
+~/.local/bin/llama-cli -dev Vulkan0 -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0 -m model-Q4_K_M.gguf
+```
+
+Run [`xdna-ctl doctor`](./getting-started/installation/) to confirm the driver, GPU and kernel catalog. Start with the [quickstart](./getting-started/quickstart/) or connect apps through [llama-server](./guides/integrations/).

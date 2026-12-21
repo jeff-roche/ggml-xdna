@@ -1,0 +1,2 @@
+# Numbered format-patch files have significant whitespace on diff context lines.
+patches/llama.cpp/*.patch whitespace=-blank-at-eol,-blank-at-eof

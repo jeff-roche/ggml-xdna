@@ -12,9 +12,11 @@
 
 mod compute;
 mod fusion;
+mod moe;
 mod native_prefill;
 mod vk_interop;
 
+#[allow(clippy::ptr_offset_with_cast, clippy::upper_case_acronyms)]
 mod sys {
     include!(concat!(env!("OUT_DIR"), "/ggml_bindings.rs"));
 }
@@ -32,8 +34,7 @@ const VK_SHARED_BUFT_NAME: &str = "Vulkan_XDNA_Shared";
 
 // Unique 16-byte GUID for XDNA2 backend
 static XDNA_GUID: sys::ggml_guid = [
-    0x58, 0x44, 0x4E, 0x41, 0x32, 0x5F, 0x47, 0x47,
-    0x4D, 0x4C, 0x5F, 0x4E, 0x50, 0x55, 0x00, 0x01,
+    0x58, 0x44, 0x4E, 0x41, 0x32, 0x5F, 0x47, 0x47, 0x4D, 0x4C, 0x5F, 0x4E, 0x50, 0x55, 0x00, 0x01,
 ];
 
 struct XdnaGlobalState {
@@ -192,6 +193,9 @@ unsafe extern "C" fn xdna_backend_graph_compute(
     if n_nodes == 0 {
         return sys::ggml_status_GGML_STATUS_SUCCESS;
     }
+    if moe::bypass((*cgraph).nodes.cast(), n_nodes) {
+        return sys::ggml_status_GGML_STATUS_FAILED;
+    }
     let nodes = core::slice::from_raw_parts((*cgraph).nodes, n_nodes);
 
     for &node in nodes {
@@ -228,7 +232,9 @@ unsafe extern "C" fn xdna_dev_get_memory(
     }
 }
 
-unsafe extern "C" fn xdna_dev_get_type(_dev: sys::ggml_backend_dev_t) -> sys::ggml_backend_dev_type {
+unsafe extern "C" fn xdna_dev_get_type(
+    _dev: sys::ggml_backend_dev_t,
+) -> sys::ggml_backend_dev_type {
     sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_ACCEL
 }
 
@@ -303,7 +309,10 @@ unsafe extern "C" fn xdna_dev_supports_buft(
     _dev: sys::ggml_backend_dev_t,
     buft: sys::ggml_backend_buffer_type_t,
 ) -> bool {
-    matches!(buft_name_str(buft), Some(VK_SHARED_BUFT_NAME) | Some("XDNA2_Shared"))
+    matches!(
+        buft_name_str(buft),
+        Some(VK_SHARED_BUFT_NAME) | Some("XDNA2_Shared")
+    )
 }
 
 unsafe extern "C" fn xdna_dev_supports_op(
@@ -391,15 +400,23 @@ unsafe extern "C" fn xdna_reg_get_name(_reg: sys::ggml_backend_reg_t) -> *const 
     BACKEND_NAME.as_ptr() as *const c_char
 }
 
-unsafe extern "C" fn xdna_get_proc_address(_reg: sys::ggml_backend_reg_t, name: *const c_char) -> *mut c_void {
+unsafe extern "C" fn xdna_get_proc_address(
+    _reg: sys::ggml_backend_reg_t,
+    name: *const c_char,
+) -> *mut c_void {
     match CStr::from_ptr(name).to_bytes() {
+        b"ggml_xdna_bypass_moe" => moe::bypass as *mut c_void,
         b"ggml_xdna_prefill_supports" => native_prefill::supports as *mut c_void,
         b"ggml_xdna_prefill_supports_shape" => native_prefill::supports_shape as *mut c_void,
-        b"ggml_xdna_prefill_supports_weight_shape" => native_prefill::supports_weight_shape as *mut c_void,
+        b"ggml_xdna_prefill_supports_weight_shape" => {
+            native_prefill::supports_weight_shape as *mut c_void
+        }
         b"ggml_xdna_prefill_run" => native_prefill::run as *mut c_void,
         b"ggml_xdna_prefill_run_group" => native_prefill::run_group as *mut c_void,
         b"ggml_xdna_prefill_run_rms_group" => native_prefill::run_rms_group as *mut c_void,
-        b"ggml_xdna_prefill_supports_rms_width" => native_prefill::supports_rms_width as *mut c_void,
+        b"ggml_xdna_prefill_supports_rms_width" => {
+            native_prefill::supports_rms_width as *mut c_void
+        }
         b"ggml_xdna_prefill_run_swiglu" => native_prefill::run_swiglu as *mut c_void,
         b"ggml_xdna_prefill_supports_swiglu" => native_prefill::supports_swiglu as *mut c_void,
         b"ggml_xdna_allocate_shared" => native_prefill::allocate_shared as *mut c_void,

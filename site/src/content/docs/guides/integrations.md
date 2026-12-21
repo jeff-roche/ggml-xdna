@@ -1,0 +1,50 @@
+---
+title: App and editor integrations
+description: Use XDNA locally through the OpenAI-compatible llama-server.
+---
+
+| Client | How to use XDNA acceleration |
+| --- | --- |
+| Bundled `llama-cli`, `llama-server`, `llama-bench` | Native backend and patched Vulkan runtime |
+| Jan, Open WebUI, AnythingLLM | Add an OpenAI-compatible provider pointing to the bundled server |
+| Continue, Cline, Roo Code, Zed | Configure an OpenAI-compatible provider with the server URL and model alias |
+| Ollama, LM Studio | Their bundled runtimes do not load this backend as a drop-in plugin. Use the bundled server with a client that accepts a custom OpenAI-compatible endpoint. |
+
+## Run the local server
+
+```sh
+~/.local/bin/llama-server -dev Vulkan0 -ngl 99 -b 512 -ub 512 --jinja \
+  --alias local-model --host 127.0.0.1 --port 8080 -m /absolute/path/model-Q4_K_M.gguf
+curl http://127.0.0.1:8080/v1/models
+```
+
+`--jinja` uses the model's chat template. Tool calling also requires a compatible model/template. If you want the server to start with your user session, create `~/.config/systemd/user/llama-xdna.service`:
+
+```ini
+[Unit]
+Description=Local llama.cpp XDNA server
+
+[Service]
+ExecStart=%h/.local/bin/llama-server -dev Vulkan0 -ngl 99 -b 512 -ub 512 --jinja --alias local-model --host 127.0.0.1 --port 8080 -m %h/models/model-Q4_K_M.gguf
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+Run `systemctl --user daemon-reload` and `systemctl --user enable --now llama-xdna.service`. For on-demand model switching, use [llama-swap](https://github.com/mostlygeek/llama-swap) or the bundled `llama-server` router mode and configure the same executable for each model.
+
+## Jan
+
+1. In **Settings → Model Providers → Add Provider**, select **OpenAI-compatible**.
+2. Set **Base URL** to `http://127.0.0.1:8080/v1`. Use the bundled server's port rather than Jan's port `1337`.
+3. Enter a placeholder API key, such as `local`, if the form requires one. Enter `local-model` as the model ID.
+4. Enable **Tools** under **Capabilities** when your model and template support tool calls.
+
+## Open WebUI, AnythingLLM, and editor agents
+
+Add an OpenAI-compatible connection with base URL `http://127.0.0.1:8080/v1`, API key `local` (or the real key if you require one on the server), and model ID `local-model`. In Continue, Cline, Roo Code, or Zed, use the provider's OpenAI-compatible/custom endpoint option. For a client running in a container or on a different host, use an address reachable from that client instead of its own loopback address.
+
+## Why Ollama and LM Studio need a separate server
+
+The plugin depends on patches `0001`–`0008` in `ggml-vulkan`, including the single-copy `AMDXDNA_BO_SHARE` allocation and shared weight readers. Ollama and LM Studio ship their own runtimes and do not acquire those hooks by loading `libggml-xdna.so`. The bundled `llama-server` provides the patched runtime behind an OpenAI-compatible API.

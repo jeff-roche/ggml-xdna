@@ -4,6 +4,10 @@
 
 # CMake / llama.cpp local build
 /build/
+/dist/
+/site/.astro/
+/site/dist/
+/site/node_modules/
 
 # Compiled NPU / AIE2P binaries (distribute via Releases or ~/.cache/ggml-xdna/kernels/)
 *.xclbin
@@ -14,6 +18,7 @@ kernels/aie2p/**/*.o
 kernels/aie2p/**/*.mlir.out
 kernels/aie2p/build/
 kernels/aie2p/__pycache__/
+assets/kernels/**/*.o
 
 # Model weights & pre-repacked weight caches
 *.gguf

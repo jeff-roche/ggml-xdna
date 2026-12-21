@@ -79,7 +79,7 @@ fn address_patches(txn: &[u8], binding_count: usize) -> Option<Vec<AddressPatch>
                 let addend = u64::from(word(offset + 40)?) | (u64::from(word(offset + 44)?) << 32);
                 let target = blocks.iter().rev().find_map(|&(base, data, end)| {
                     let byte_offset = register.checked_sub(base)? as usize;
-                    (byte_offset % 4 == 0 && byte_offset + 8 <= end - data)
+                    (byte_offset.is_multiple_of(4) && byte_offset + 8 <= end - data)
                         .then_some(data + byte_offset)
                 })?;
                 patches.push(AddressPatch {
@@ -355,7 +355,11 @@ impl GemmKernel {
         pdi: &[u8],
         instructions: &[u8],
     ) -> Result<Self> {
-        if k == 0 || k % Q4_XDNA2_TILE_K != 0 || n == 0 || n % Q4_XDNA2_TILE_N != 0 {
+        if k == 0
+            || !k.is_multiple_of(Q4_XDNA2_TILE_K)
+            || n == 0
+            || !n.is_multiple_of(Q4_XDNA2_TILE_N)
+        {
             return Err(XdnaError::InvalidKernel("invalid fixed GEMM dimensions"));
         }
         Self::configure(
@@ -397,7 +401,12 @@ impl GemmKernel {
         instructions: &[u8],
     ) -> Result<Self> {
         Self::with_array_heap_for_format(
-            heap, partition_columns, array_columns, pdi, instructions, ActivationFormat::Q8_1,
+            heap,
+            partition_columns,
+            array_columns,
+            pdi,
+            instructions,
+            ActivationFormat::Q8_1,
         )
     }
 
@@ -436,7 +445,7 @@ impl GemmKernel {
         if columns == 0
             || pdi.is_empty()
             || instructions.is_empty()
-            || instructions.len() % 4 != 0
+            || !instructions.len().is_multiple_of(4)
             || pdi
                 .len()
                 .saturating_add(instructions.len())
@@ -612,7 +621,11 @@ impl GemmKernel {
             return Err(XdnaError::InvalidKernel("invalid runtime GEMM bindings"));
         }
         unsafe {
-            self.submit_with_overlap(&[a, w, c], Dispatch::Projection(Some((shape, blocks))), host_work)
+            self.submit_with_overlap(
+                &[a, w, c],
+                Dispatch::Projection(Some((shape, blocks))),
+                host_work,
+            )
         }
     }
 
@@ -689,12 +702,14 @@ impl GemmKernel {
         .ok_or(XdnaError::InvalidKernel("kernel entry is not configured"))?;
         let token_tiles = self.token_tiles_per_block();
         let (groups, strides) = match dispatch {
-            Dispatch::Projection(Some((shape, blocks))) => {
-                (
-                    blocks.div_ceil(token_tiles),
-                    [shape.activation_bo_bytes() * token_tiles, 0, shape.output_bytes * token_tiles],
-                )
-            }
+            Dispatch::Projection(Some((shape, blocks))) => (
+                blocks.div_ceil(token_tiles),
+                [
+                    shape.activation_bo_bytes() * token_tiles,
+                    0,
+                    shape.output_bytes * token_tiles,
+                ],
+            ),
             _ => (1, [0; 3]),
         };
         let record_bytes = instructions.bytes as usize - TXN_HEADER_BYTES;
@@ -719,7 +734,12 @@ impl GemmKernel {
                 );
             }
             if groups > 1 && blocks % token_tiles != 0 {
-                dma.patch(scratch, shape, blocks % token_tiles, (groups - 1) * record_bytes);
+                dma.patch(
+                    scratch,
+                    shape,
+                    blocks % token_tiles,
+                    (groups - 1) * record_bytes,
+                );
             }
         }
         // The KMQ firmware reads addresses from the shim DMA descriptors.
@@ -769,7 +789,9 @@ impl GemmKernel {
             (ERT_CU << 28) | (ERT_START_NPU << 23) | ((payload.len() as u32) << 12) | ERT_NEW;
         let packet = self.command_map.as_mut_slice();
         for (bytes, word) in packet
-            .chunks_exact_mut(4)
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
             .zip(std::iter::once(header).chain(payload))
         {
             bytes.copy_from_slice(&word.to_le_bytes());

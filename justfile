@@ -74,3 +74,15 @@ bench model=(cache_dir + "/models/gemma-4-E2B-it-Q4_K_M.gguf"): build-llama inst
 export-patches:
     rm -f patches/llama.cpp/*.patch
     git -C third_party/llama.cpp format-patch -o "$(pwd)/patches/llama.cpp" upstream/master..HEAD
+
+# Package a release build produced by bash scripts/build-release.sh.
+package-release version:
+    bash scripts/package-release.sh "{{version}}"
+
+# Ryzen AI hardware regression (read-only power policy).
+pre-release-check:
+    just build-rust
+    just build-llama
+    cmake --build {{llama_build_dir}} --target llama-perplexity
+    cp target/release/libggml_xdna.so {{llama_build_dir}}/bin/libggml-xdna.so
+    bash scripts/pre-release-check.sh

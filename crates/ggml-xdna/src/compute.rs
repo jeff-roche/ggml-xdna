@@ -3,8 +3,8 @@
 
 use half::{bf16, f16};
 use q4_xdna2_abi::{
-    tiles_k, tiles_n, ActivationFormat, Q4Xdna2ActivationTile, Q4Xdna2Tile,
-    Q4_XDNA2_GROUP_SIZE, Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_N,
+    tiles_k, tiles_n, ActivationFormat, Q4Xdna2ActivationTile, Q4Xdna2Tile, Q4_XDNA2_GROUP_SIZE,
+    Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_N,
 };
 use rayon::prelude::*;
 
@@ -17,7 +17,12 @@ pub fn pack_activations_q8_1(rows: &[f32], k: usize, tiles: &mut [Q4Xdna2Activat
         let k_offset = tk * Q4_XDNA2_TILE_K;
         for (row, values) in rows.chunks_exact(k).enumerate() {
             let tile_row = &values[k_offset..k_offset + Q4_XDNA2_TILE_K];
-            for (group, src) in tile_row.chunks_exact(Q4_XDNA2_GROUP_SIZE).enumerate() {
+            for (group, src) in tile_row
+                .as_chunks::<Q4_XDNA2_GROUP_SIZE>()
+                .0
+                .iter()
+                .enumerate()
+            {
                 let group_idx = row * (Q4_XDNA2_TILE_K / Q4_XDNA2_GROUP_SIZE) + group;
                 let begin = group_idx * Q4_XDNA2_GROUP_SIZE;
                 let dst = &mut tile.values[begin..begin + Q4_XDNA2_GROUP_SIZE];
@@ -37,7 +42,11 @@ pub fn pack_activations_q8_1(rows: &[f32], k: usize, tiles: &mut [Q4Xdna2Activat
 }
 
 fn pack_bfp16_block<T: Copy + Into<f32>>(src: &[T], dst: &mut [u8]) -> bool {
-    let max_bits = src.iter().map(|&x| x.into().to_bits() & 0x7fff_ffff).max().unwrap();
+    let max_bits = src
+        .iter()
+        .map(|&x| x.into().to_bits() & 0x7fff_ffff)
+        .max()
+        .unwrap();
     let exponent = (max_bits >> 23).max(1);
     if exponent == 255 {
         return false;
@@ -67,11 +76,15 @@ fn pack_bfp16_block<T: Copy + Into<f32>>(src: &[T], dst: &mut [u8]) -> bool {
 }
 
 fn pack_bf16_block<T: Copy + Into<f32>>(src: &[T], dst: &mut [u8]) -> bool {
-    dst.chunks_exact_mut(2).zip(src).all(|(dst, &value)| {
-        let rounded = bf16::from_f32(value.into());
-        dst.copy_from_slice(&rounded.to_bits().to_le_bytes());
-        rounded.is_finite()
-    })
+    dst.as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(src)
+        .all(|(dst, &value)| {
+            let rounded = bf16::from_f32(value.into());
+            dst.copy_from_slice(&rounded.to_bits().to_le_bytes());
+            rounded.is_finite()
+        })
 }
 
 /// Pack up to four 64-token tiles interleaved by K in 8x8 microtile order.
@@ -85,7 +98,10 @@ pub fn pack_activations_fp<T: Copy + Into<f32> + Sync>(
     let token_tiles = rows.len() / (TILE_M * k);
     debug_assert!((1..=4).contains(&token_tiles));
     debug_assert_eq!(rows.len(), token_tiles * TILE_M * k);
-    debug_assert_eq!(dst.len(), token_tiles * (k / Q4_XDNA2_TILE_K) * format.tile_bytes());
+    debug_assert_eq!(
+        dst.len(),
+        token_tiles * (k / Q4_XDNA2_TILE_K) * format.tile_bytes()
+    );
     match format {
         ActivationFormat::Bfp16 => pack_fp_tiles(rows, k, dst, token_tiles, 9, pack_bfp16_block),
         ActivationFormat::Bf16 => pack_fp_tiles(rows, k, dst, token_tiles, 16, pack_bf16_block),
@@ -227,7 +243,7 @@ pub fn mul_mat_q4_xdna2_i8(
                     let sum_g0 = a_sums[tk * 2] as f32;
                     let sum_g1 = a_sums[tk * 2 + 1] as f32;
 
-                    for local_n in 0..n_valid {
+                    for (local_n, value) in acc[..n_valid].iter_mut().enumerate() {
                         let mb_n = local_n >> 3;
                         let in_n = local_n & 7;
 
@@ -255,7 +271,7 @@ pub fn mul_mat_q4_xdna2_i8(
 
                         let ([ws0, ws1], [wm0, wm1]) = tile.row_group_params(local_n);
 
-                        acc[local_n] += (dot0 as f32) * (a_sc * ws0)
+                        *value += (dot0 as f32) * (a_sc * ws0)
                             + sum_g0 * (a_sc * wm0)
                             + (dot1 as f32) * (a_sc * ws1)
                             + sum_g1 * (a_sc * wm1);
@@ -291,7 +307,11 @@ impl Watchdog {
             Self::Sampled => (0..m).all(|row| {
                 // Each array worker processes 16 rows and writes its NaN
                 // sentinel to the first lane of the first row.
-                let lane = if row % 16 == 0 { 0 } else { row % Q4_XDNA2_TILE_N };
+                let lane = if row % 16 == 0 {
+                    0
+                } else {
+                    row % Q4_XDNA2_TILE_N
+                };
                 dst[row * stride..row * stride + n]
                     .chunks(Q4_XDNA2_TILE_N)
                     .all(|tile| tile[lane.min(tile.len() - 1)].is_finite())
@@ -346,7 +366,16 @@ mod tests {
     fn fp_activation_tiles_preserve_microtile_order_and_rounding() {
         let k = 128;
         let mut rows = vec![0.0; TILE_M * k];
-        rows[..8].copy_from_slice(&[1.0, 1.0 / 128.0, 3.0 / 128.0, -3.0 / 128.0, 0.0, 0.0, 0.0, 0.0]);
+        rows[..8].copy_from_slice(&[
+            1.0,
+            1.0 / 128.0,
+            3.0 / 128.0,
+            -3.0 / 128.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ]);
         rows[8] = -2.0;
         rows[k + 64] = 4.0;
         let bfp = ActivationFormat::Bfp16;
@@ -354,7 +383,10 @@ mod tests {
         assert!(pack_activations_fp(&rows, k, &mut packed, bfp));
         assert_eq!(packed[..9], [127, 64, 0, 2, 254, 0, 0, 0, 0]);
         assert_eq!(packed[72..74], [128, 192]);
-        assert_eq!(packed[bfp.tile_bytes() + 9..bfp.tile_bytes() + 11], [129, 64]);
+        assert_eq!(
+            packed[bfp.tile_bytes() + 9..bfp.tile_bytes() + 11],
+            [129, 64]
+        );
         let rows_f16: Vec<_> = rows.iter().copied().map(f16::from_f32).collect();
         let mut packed_f16 = vec![0; packed.len()];
         assert!(pack_activations_fp(&rows_f16, k, &mut packed_f16, bfp));
@@ -364,13 +396,21 @@ mod tests {
         assert!(pack_activations_fp(&rows, k, &mut packed, bf16));
         assert_eq!(packed[..2], 0x3f80u16.to_le_bytes());
         assert_eq!(packed[128..130], 0xc000u16.to_le_bytes());
-        assert_eq!(packed[bf16.tile_bytes() + 16..bf16.tile_bytes() + 18], 0x4080u16.to_le_bytes());
+        assert_eq!(
+            packed[bf16.tile_bytes() + 16..bf16.tile_bytes() + 18],
+            0x4080u16.to_le_bytes()
+        );
         packed_f16.resize(packed.len(), 0);
         assert!(pack_activations_fp(&rows_f16, k, &mut packed_f16, bf16));
         assert_eq!(packed_f16, packed);
         rows[k + 64] = f32::NAN;
         assert!(!pack_activations_fp(&rows, k, &mut packed, bf16));
-        assert!(!pack_activations_fp(&rows, k, &mut packed[..2 * bfp.tile_bytes()], bfp));
+        assert!(!pack_activations_fp(
+            &rows,
+            k,
+            &mut packed[..2 * bfp.tile_bytes()],
+            bfp
+        ));
     }
 
     #[test]
@@ -383,7 +423,11 @@ mod tests {
         let rows: Vec<f32> = (0..m * k)
             .map(|i| (((i * 2_654_435_761usize) >> 16) & 0xffff) as f32 / 16_384.0 - 2.0)
             .collect();
-        for format in [ActivationFormat::Q8_1, ActivationFormat::Bfp16, ActivationFormat::Bf16] {
+        for format in [
+            ActivationFormat::Q8_1,
+            ActivationFormat::Bfp16,
+            ActivationFormat::Bf16,
+        ] {
             let mut q8_tiles: Vec<_> = (0..m / TILE_M * k / Q4_XDNA2_TILE_K)
                 .map(|_| Q4Xdna2ActivationTile {
                     values: [0; Q4_XDNA2_ACTIVATION_TILE_VALUES],
@@ -399,9 +443,18 @@ mod tests {
                 for (i, block) in rows.chunks_exact(TILE_M * k).enumerate() {
                     if format == ActivationFormat::Q8_1 {
                         let count = k / Q4_XDNA2_TILE_K;
-                        pack_activations_q8_1(black_box(block), k, &mut q8_tiles[i * count..][..count]);
+                        pack_activations_q8_1(
+                            black_box(block),
+                            k,
+                            &mut q8_tiles[i * count..][..count],
+                        );
                     } else {
-                        assert!(pack_activations_fp(black_box(block), k, &mut fp_tiles[i * bytes..][..bytes], format));
+                        assert!(pack_activations_fp(
+                            black_box(block),
+                            k,
+                            &mut fp_tiles[i * bytes..][..bytes],
+                            format
+                        ));
                     }
                 }
                 if rep != 0 {
@@ -410,7 +463,10 @@ mod tests {
                 black_box((&q8_tiles, &fp_tiles));
             }
             samples.sort_unstable();
-            println!("{format:?}: {:.3} ms", samples[samples.len() / 2].as_secs_f64() * 1000.0);
+            println!(
+                "{format:?}: {:.3} ms",
+                samples[samples.len() / 2].as_secs_f64() * 1000.0
+            );
         }
     }
 
@@ -439,9 +495,9 @@ mod tests {
 
         // Deterministic pseudo-normal activations
         let mut a_fp32 = vec![0.0f32; m * k];
-        for i in 0..a_fp32.len() {
+        for (i, value) in a_fp32.iter_mut().enumerate() {
             let x = (((i * 2654435761) >> 16) & 0xFFFF) as f32 / 32768.0 - 1.0;
-            a_fp32[i] = x;
+            *value = x;
         }
 
         let act = quantize_activations_i8(&a_fp32, m, k, k);
@@ -468,7 +524,10 @@ mod tests {
             }
         }
         let cos_sim = dot / (na.sqrt() * nb.sqrt());
-        assert!(cos_sim >= 0.999, "1k-token prefill cosine_sim={cos_sim} < 0.999");
+        assert!(
+            cos_sim >= 0.999,
+            "1k-token prefill cosine_sim={cos_sim} < 0.999"
+        );
 
         // Verify NaN watchdog catches injected NaN
         dst[17] = f32::NAN;

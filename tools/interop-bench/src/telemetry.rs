@@ -125,40 +125,44 @@ pub fn run_telemetry_sweep(
         ("512,2048,8192", "512", 4)
     };
     let microbatch = match std::env::var("GGML_XDNA_BENCH_UBATCH") {
-        Ok(value) if value.parse::<u32>().is_ok_and(|size| (1..=512).contains(&size)) => value,
+        Ok(value)
+            if value
+                .parse::<u32>()
+                .is_ok_and(|size| (1..=512).contains(&size)) =>
+        {
+            value
+        }
         Ok(_) => return Err("GGML_XDNA_BENCH_UBATCH must be between 1 and 512".into()),
         Err(std::env::VarError::NotPresent) => default_microbatch.into(),
         Err(err) => return Err(format!("GGML_XDNA_BENCH_UBATCH: {err}")),
     };
     let mut command = Command::new(llama_bench);
-    command
-        .env("GGML_BACKEND_PATH", plugin_so)
-        .args([
-            "-m",
-            model_path,
-            "-dev",
-            "Vulkan0",
-            "-ngl",
-            "999",
-            "-lm",
-            "mmap",
-            "-p",
-            prompts,
-            "-n",
-            "128",
-            "-b",
-            "512",
-            "-ub",
-            &microbatch,
-            "-r",
-            "1",
-            "--no-warmup",
-            "--progress",
-            "-o",
-            "jsonl",
-            "-oe",
-            "jsonl",
-        ]);
+    command.env("GGML_BACKEND_PATH", plugin_so).args([
+        "-m",
+        model_path,
+        "-dev",
+        "Vulkan0",
+        "-ngl",
+        "999",
+        "-lm",
+        "mmap",
+        "-p",
+        prompts,
+        "-n",
+        "128",
+        "-b",
+        "512",
+        "-ub",
+        &microbatch,
+        "-r",
+        "1",
+        "--no-warmup",
+        "--progress",
+        "-o",
+        "jsonl",
+        "-oe",
+        "jsonl",
+    ]);
     if large_model {
         command.arg("-v");
     }

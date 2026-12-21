@@ -711,6 +711,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "xdna-ctl"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "serde_json",
+ "xdna-driver",
+]
+
+[[package]]
 name = "xdna-driver"
 version = "0.1.0"
 dependencies = [

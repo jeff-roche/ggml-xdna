@@ -10,9 +10,17 @@ fn main() {
     println!("cargo:rerun-if-changed=shaders/fill_pattern.comp");
 
     let status = Command::new("glslc")
-        .args(["-O", shader_src.to_str().unwrap(), "-o", shader_spv.to_str().unwrap()])
+        .args([
+            "-O",
+            shader_src.to_str().unwrap(),
+            "-o",
+            shader_spv.to_str().unwrap(),
+        ])
         .status()
         .expect("failed to execute glslc (install shaderc / glslc)");
 
-    assert!(status.success(), "glslc failed to compile fill_pattern.comp");
+    assert!(
+        status.success(),
+        "glslc failed to compile fill_pattern.comp"
+    );
 }

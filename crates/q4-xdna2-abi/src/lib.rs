@@ -213,7 +213,8 @@ impl Q4Xdna2Tile {
         self.scales[idx + 1] = dmin;
         for group in 0..2 {
             debug_assert!(sc[group] < 64 && m[group] < 64);
-            self.mins[idx + group] = u16::from(sc[group]) | (u16::from(m[group]) << Q4_XDNA2_MIN_MULTIPLIER_SHIFT);
+            self.mins[idx + group] =
+                u16::from(sc[group]) | (u16::from(m[group]) << Q4_XDNA2_MIN_MULTIPLIER_SHIFT);
         }
         self.mins[idx] |= Q4_XDNA2_Q4_K_TAG;
     }
@@ -391,10 +392,10 @@ mod tests {
     fn test_q4_0_roundtrip_exact() {
         let d_bits = f16::from_f32(0.125).to_bits();
         let mut qs = [0u8; 16];
-        for i in 0..16 {
+        for (i, byte) in qs.iter_mut().enumerate() {
             let lo = (i as u8) & 0x0F;
             let hi = ((15 - i) as u8) & 0x0F;
-            qs[i] = lo | (hi << 4);
+            *byte = lo | (hi << 4);
         }
 
         let expected = reference_dequant_q4_0(d_bits, &qs);
@@ -402,18 +403,17 @@ mod tests {
         let mut tile = Q4Xdna2Tile::zeroed();
         let row = 7;
         tile.set_q4_0_scale(row, 0, d_bits);
-        for i in 0..16 {
-            tile.set_q(row, i, qs[i] & 0x0F);
-            tile.set_q(row, i + 16, (qs[i] >> 4) & 0x0F);
+        for (i, byte) in qs.into_iter().enumerate() {
+            tile.set_q(row, i, byte & 0x0F);
+            tile.set_q(row, i + 16, byte >> 4);
         }
 
-        for k in 0..32 {
+        for (k, expected) in expected.into_iter().enumerate() {
             let got = tile.dequantize_elem(row, k);
-            let diff = (got - expected[k]).abs();
+            let diff = (got - expected).abs();
             assert!(
                 diff <= 1e-6,
-                "Q4_0 mismatch at k={k}: got={got}, expected={}, diff={diff}",
-                expected[k]
+                "Q4_0 mismatch at k={k}: got={got}, expected={expected}, diff={diff}"
             );
         }
     }

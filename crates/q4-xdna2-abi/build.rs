@@ -12,8 +12,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/lib.rs");
     println!("cargo:rerun-if-changed=cbindgen.toml");
 
-    let config = cbindgen::Config::from_file(&config_file)
-        .expect("failed to load cbindgen.toml");
+    let config = cbindgen::Config::from_file(&config_file).expect("failed to load cbindgen.toml");
 
     let mut header = Vec::new();
     cbindgen::Builder::new()
@@ -73,7 +72,6 @@ _Static_assert(offsetof(q4_xdna2_tile_t, mins) == 2304, "mins offset mismatch");
         Err(_) => true,
     };
     if needs_write {
-        std::fs::write(&out_file, final_header)
-            .expect("failed to write include/q4_xdna2_layout.h");
+        std::fs::write(&out_file, final_header).expect("failed to write include/q4_xdna2_layout.h");
     }
 }

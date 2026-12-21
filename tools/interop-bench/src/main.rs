@@ -8,8 +8,7 @@ use std::time::Instant;
 use ash::khr;
 use ash::vk;
 use xdna_driver::{
-    BoWindowManager, DrmSyncobj, PowerMode, SlabKey, XdnaDevice,
-    DEFAULT_MAX_BO_BYTES,
+    BoWindowManager, DrmSyncobj, PowerMode, SlabKey, XdnaDevice, DEFAULT_MAX_BO_BYTES,
 };
 
 const FILL_SHADER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fill_pattern.spv"));
@@ -106,7 +105,8 @@ impl VkContext {
             .map_err(|e| format!("vkCreateCommandPool: {e}"))?;
 
         let mem_props = unsafe { instance.get_physical_device_memory_properties(physical_device) };
-        let desired = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let desired =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let host_visible_mem_type = (0..mem_props.memory_type_count)
             .find(|&i| {
                 mem_props.memory_types[i as usize]
@@ -147,7 +147,8 @@ impl VkContext {
             self.instance
                 .get_physical_device_memory_properties(self.physical_device)
         };
-        let desired = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let desired =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let mem_type_idx = (0..mem_props.memory_type_count)
             .find(|&i| {
                 (mem_reqs.memory_type_bits & (1 << i)) != 0
@@ -199,7 +200,9 @@ impl VkContext {
     /// Writes `data[i] = i ^ seed` for `i in 0..count` via Vulkan compute shader.
     fn run_fill_shader(&self, buffer: vk::Buffer, count: u32, seed: u32) -> Result<(), String> {
         let spv_words: Vec<u32> = FILL_SHADER_SPV
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
 
@@ -274,8 +277,8 @@ impl VkContext {
         let cmd = unsafe { self.device.allocate_command_buffers(&cb_alloc) }
             .map_err(|e| format!("vkAllocateCommandBuffers: {e}"))?[0];
 
-        let begin =
-            vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         unsafe {
             self.device
                 .begin_command_buffer(cmd, &begin)
@@ -328,8 +331,11 @@ impl VkContext {
         }
 
         let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
-        let fence = unsafe { self.device.create_fence(&vk::FenceCreateInfo::default(), None) }
-            .map_err(|e| format!("vkCreateFence: {e}"))?;
+        let fence = unsafe {
+            self.device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }
+        .map_err(|e| format!("vkCreateFence: {e}"))?;
         unsafe {
             self.device
                 .queue_submit(self.queue, &[submit], fence)
@@ -363,8 +369,11 @@ impl VkContext {
         }
         .map_err(|e| format!("vkCreateSemaphore(import): {e}"))?;
 
-        let fence = unsafe { self.device.create_fence(&vk::FenceCreateInfo::default(), None) }
-            .map_err(|e| format!("vkCreateFence: {e}"))?;
+        let fence = unsafe {
+            self.device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        }
+        .map_err(|e| format!("vkCreateFence: {e}"))?;
 
         let xdna_wait_obj = DrmSyncobj::create(xdna.as_raw_fd(), false)
             .map_err(|e| format!("DrmSyncobj::create(wait): {e}"))?;
@@ -497,13 +506,18 @@ fn verify_zero_copy(vk_ctx: &VkContext, xdna: &XdnaDevice, slab_size: u64) -> Re
 }
 
 fn verify_slab_pattern(xdna: &XdnaDevice, handle: u32, seed: u32) -> Result<(), String> {
-    let map_offset = xdna.get_bo_info(handle)
-        .map_err(|e| format!("get_bo_info: {e}"))?.map_offset;
+    let map_offset = xdna
+        .get_bo_info(handle)
+        .map_err(|e| format!("get_bo_info: {e}"))?
+        .map_offset;
     let check_bytes = (CHECK_U32_COUNT as usize) * 4;
     if map_offset == 0 || map_offset == u64::MAX {
-        return Err(format!("amdxdna BO {handle} has no usable mmap offset (dma-buf import not verified)"));
+        return Err(format!(
+            "amdxdna BO {handle} has no usable mmap offset (dma-buf import not verified)"
+        ));
     }
-    let region = xdna.mmap_bo(map_offset, check_bytes)
+    let region = xdna
+        .mmap_bo(map_offset, check_bytes)
         .map_err(|e| format!("xdna.mmap_bo: {e}"))?;
 
     let words = unsafe {
@@ -588,10 +602,14 @@ fn bench_prime_roundtrip(
 
     if exceeds_window {
         let slabs_in_window = DEFAULT_MAX_BO_BYTES / slab_size;
-        assert_eq!(window_evictions, (num_slabs as u64 - slabs_in_window) * rounds as u64);
+        assert_eq!(
+            window_evictions,
+            (num_slabs as u64 - slabs_in_window) * rounds as u64
+        );
 
         for (i, (s, &k)) in slabs.iter().zip(keys.iter()).enumerate() {
-            let bo = mgr.acquire(k, s.dmabuf_fd.as_raw_fd(), s.size)
+            let bo = mgr
+                .acquire(k, s.dmabuf_fd.as_raw_fd(), s.size)
                 .map_err(|e| format!("reimport slab {i}: {e}"))?;
             verify_slab_pattern(xdna, bo.handle, PATTERN_SEED ^ i as u32)
                 .map_err(|e| format!("verify reimported slab {i}: {e}"))?;
@@ -619,7 +637,8 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        if let Err(err) = XdnaDevice::open_default().and_then(|device| device.set_power_mode(mode)) {
+        if let Err(err) = XdnaDevice::open_default().and_then(|device| device.set_power_mode(mode))
+        {
             eprintln!("Failed to set NPU power mode: {err}");
             std::process::exit(1);
         }
@@ -636,10 +655,9 @@ fn main() {
             }
         };
         let home = std::env::var("HOME").unwrap_or_default();
-        let model = args
-            .get(2)
-            .cloned()
-            .unwrap_or_else(|| format!("{home}/.cache/ggml-xdna/models/gemma-4-E2B-it-Q4_K_M.gguf"));
+        let model = args.get(2).cloned().unwrap_or_else(|| {
+            format!("{home}/.cache/ggml-xdna/models/gemma-4-E2B-it-Q4_K_M.gguf")
+        });
         telemetry::run_telemetry_sweep(
             "./build/llama.cpp/bin/llama-bench",
             "./build/llama.cpp/bin/libggml-xdna.so",

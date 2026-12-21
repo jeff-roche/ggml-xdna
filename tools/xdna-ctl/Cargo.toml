@@ -1,0 +1,10 @@
+[package]
+name = "xdna-ctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ash.workspace = true
+xdna-driver = { path = "../../crates/xdna-driver" }
+serde_json = "1"

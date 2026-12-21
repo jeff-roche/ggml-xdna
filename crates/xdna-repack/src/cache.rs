@@ -102,9 +102,8 @@ pub fn try_load_cached(
     }
 
     let n_bytes = (hdr.tile_count as usize) * Q4_XDNA2_TILE_BYTES;
-    let dst_bytes = unsafe {
-        core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n_bytes)
-    };
+    let dst_bytes =
+        unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, n_bytes) };
     file.read_exact(dst_bytes).is_ok()
 }
 
@@ -131,9 +130,8 @@ pub fn save_cached(
         tile_count: tiles.len() as u64,
         fingerprint,
     };
-    let hdr_bytes = unsafe {
-        core::slice::from_raw_parts(&hdr as *const Q4xHeader as *const u8, HEADER_BYTES)
-    };
+    let hdr_bytes =
+        unsafe { core::slice::from_raw_parts(&hdr as *const Q4xHeader as *const u8, HEADER_BYTES) };
     let tile_bytes = unsafe {
         core::slice::from_raw_parts(
             tiles.as_ptr() as *const u8,

@@ -107,7 +107,12 @@ impl Drop for MmapRegion {
     }
 }
 
-pub(crate) fn do_ioctl<T>(fd: RawFd, request: libc::c_ulong, arg: &mut T, name: &'static str) -> Result<()> {
+pub(crate) fn do_ioctl<T>(
+    fd: RawFd,
+    request: libc::c_ulong,
+    arg: &mut T,
+    name: &'static str,
+) -> Result<()> {
     let ret = unsafe { libc::ioctl(fd, request, arg as *mut T) };
     if ret < 0 {
         return Err(XdnaError::Ioctl {
@@ -134,6 +139,25 @@ impl XdnaDevice {
                 source,
             })?;
         Ok(Self { file })
+    }
+
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let file = File::open(path).map_err(|source| XdnaError::Open {
+            path: path.display().to_string(),
+            source,
+        })?;
+        Ok(Self { file })
+    }
+
+    pub fn power_mode(&self) -> Result<u8> {
+        let mode: sys::amdxdna_drm_get_power_mode =
+            self.get_info_raw(sys::DRM_AMDXDNA_GET_POWER_MODE)?;
+        Ok(mode.power_mode)
+    }
+
+    pub fn query_clocks(&self) -> Result<sys::amdxdna_drm_query_clock_metadata> {
+        self.get_info_raw(sys::DRM_AMDXDNA_QUERY_CLOCK_METADATA)
     }
 
     pub fn as_raw_fd(&self) -> RawFd {
@@ -331,33 +355,55 @@ impl XdnaDevice {
         debug_assert!(size.is_power_of_two());
         let reservation = unsafe {
             libc::mmap(
-                std::ptr::null_mut(), size * 2, libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0,
+                std::ptr::null_mut(),
+                size * 2,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
             )
         };
         if reservation == libc::MAP_FAILED {
-            return Err(XdnaError::Mmap { size, offset: map_offset, source: std::io::Error::last_os_error() });
+            return Err(XdnaError::Mmap {
+                size,
+                offset: map_offset,
+                source: std::io::Error::last_os_error(),
+            });
         }
         let start = reservation as usize;
         let aligned = start.next_multiple_of(size);
         let mapped = unsafe {
             libc::mmap(
-                aligned as *mut libc::c_void, size, libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_FIXED, self.as_raw_fd(), map_offset as libc::off_t,
+                aligned as *mut libc::c_void,
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                self.as_raw_fd(),
+                map_offset as libc::off_t,
             )
         };
         if mapped == libc::MAP_FAILED {
             let source = std::io::Error::last_os_error();
             unsafe { libc::munmap(reservation, size * 2) };
-            return Err(XdnaError::Mmap { size, offset: map_offset, source });
+            return Err(XdnaError::Mmap {
+                size,
+                offset: map_offset,
+                source,
+            });
         }
         unsafe {
             if aligned > start {
                 libc::munmap(reservation, aligned - start);
             }
-            libc::munmap((aligned + size) as *mut libc::c_void, start + size - aligned);
+            libc::munmap(
+                (aligned + size) as *mut libc::c_void,
+                start + size - aligned,
+            );
         }
-        Ok(MmapRegion { ptr: NonNull::new(mapped.cast()).unwrap(), len: size })
+        Ok(MmapRegion {
+            ptr: NonNull::new(mapped.cast()).unwrap(),
+            len: size,
+        })
     }
 
     /// Creates a hardware context on the NPU.
@@ -446,5 +492,10 @@ pub fn mmap_fd(fd: RawFd, offset: u64, size: usize) -> Result<MmapRegion> {
 /// Calls `DMA_BUF_IOCTL_SYNC` on a `dma-buf` file descriptor.
 pub fn dmabuf_sync(dmabuf_fd: RawFd, flags: u64) -> Result<()> {
     let mut arg = sys::dma_buf_sync { flags };
-    do_ioctl(dmabuf_fd, sys::DMA_BUF_IOCTL_SYNC, &mut arg, "DMA_BUF_IOCTL_SYNC")
+    do_ioctl(
+        dmabuf_fd,
+        sys::DMA_BUF_IOCTL_SYNC,
+        &mut arg,
+        "DMA_BUF_IOCTL_SYNC",
+    )
 }

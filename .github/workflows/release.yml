@@ -1,0 +1,58 @@
+name: Release
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        type: boolean
+        description: Build and verify without publishing
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential ca-certificates cmake curl git ninja-build libclang-dev pkg-config \
+            libvulkan-dev glslc libssl-dev zlib1g-dev patchelf
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Verify WP-08 and compile on glibc 2.39
+        run: |
+          bash scripts/fetch-kernels.sh "$RUNNER_TEMP/wp08-m256-runtime"
+          bash scripts/build-release.sh
+      - name: Package and smoke-test install
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          XDNA_KERNEL_SOURCE: ${{ runner.temp }}/wp08-m256-runtime
+        run: |
+          version=$GITHUB_REF_NAME
+          if [[ $GITHUB_REF_TYPE != tag ]]; then
+            [[ $DRY_RUN == true ]] || { echo 'Select a version tag to publish.' >&2; exit 1; }
+            version=v0.0.0-dry-run
+          fi
+          bash scripts/package-release.sh "$version"
+          (cd dist && sha256sum --check SHA256SUMS)
+          bash scripts/smoke-install.sh "dist/ggml-xdna-$version-linux-x86_64.tar.gz"
+      - uses: softprops/action-gh-release@v3
+        if: github.ref_type == 'tag' && (github.event_name == 'push' || !inputs.dry_run)
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/ggml-xdna-*.tar.gz
+            dist/SHA256SUMS

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+script_dir=$(cd "$(dirname "$0")" && pwd)
+if [[ -f "$script_dir/installed-files.sha256" ]]; then
+    prefix=$(cd "$script_dir/../.." && pwd)
+else
+    prefix=${PREFIX:-"$HOME/.local"}
+fi
+manifest="$prefix/share/ggml-xdna/installed-files.sha256"
+test -f "$manifest" || { echo "No installation manifest in $prefix" >&2; exit 1; }
+cd "$prefix"
+lock=share/ggml-xdna/.install-lock
+mkdir -- "$lock" || { echo "Another installation operation is active in $prefix" >&2; exit 1; }
+trap 'rmdir -- "$lock"' EXIT
+
+files=()
+while read -r digest file; do
+    [[ -e $file || -L $file ]] || continue
+    printf '%s  %s\n' "$digest" "$file" | sha256sum --check --status - || {
+        echo "Installed file was modified: $prefix/$file. No files were removed." >&2
+        exit 1
+    }
+    files+=("$file")
+done < "$manifest"
+rm -f -- "${files[@]}" "$manifest" share/ggml-xdna/uninstall.sh
+rmdir -- "$lock"
+trap - EXIT
+rmdir -- share/ggml-xdna/kernels/wp08-m256-runtime share/ggml-xdna/kernels share/ggml-xdna 2>/dev/null || true
+echo "Removed ggml-xdna from $prefix."

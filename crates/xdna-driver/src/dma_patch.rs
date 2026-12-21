@@ -5,8 +5,8 @@
 //! output strides. Lengths and strides in descriptors are shim-DMA words.
 
 use q4_xdna2_abi::{
-    ActivationFormat, Q4Xdna2GemmControl, Q4_XDNA2_ACTIVATION_TILE_BYTES, Q4_XDNA2_TILE_BYTES, Q4_XDNA2_TILE_K,
-    Q4_XDNA2_TILE_M, Q4_XDNA2_TILE_N,
+    ActivationFormat, Q4Xdna2GemmControl, Q4_XDNA2_ACTIVATION_TILE_BYTES, Q4_XDNA2_TILE_BYTES,
+    Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_M, Q4_XDNA2_TILE_N,
 };
 
 use crate::{Result, XdnaError};
@@ -55,7 +55,11 @@ impl RuntimeGemmShape {
     }
 
     pub fn for_format(k: usize, n: usize, columns: u32, format: ActivationFormat) -> Option<Self> {
-        if k == 0 || k % Q4_XDNA2_TILE_K != 0 || n == 0 || n % Q4_XDNA2_TILE_N != 0 {
+        if k == 0
+            || !k.is_multiple_of(Q4_XDNA2_TILE_K)
+            || n == 0
+            || !n.is_multiple_of(Q4_XDNA2_TILE_N)
+        {
             return None;
         }
         let k_tiles = u32::try_from(k / Q4_XDNA2_TILE_K).ok()?;
@@ -186,7 +190,12 @@ impl RuntimeDma {
                 }
                 i => {
                     let col = i - columns - 2;
-                    (2, col, reference.output_bytes / columns * token_tiles, col * stripe * 4)
+                    (
+                        2,
+                        col,
+                        reference.output_bytes / columns * token_tiles,
+                        col * stripe * 4,
+                    )
                 }
             };
             if word(txn, at) != 1
@@ -294,7 +303,11 @@ impl RuntimeDma {
                     (shape.output_bytes / columns / 4 * token_tiles) as u32,
                 );
                 let rows = (Q4_XDNA2_TILE_M * token_tiles) as u32;
-                replace(output + ARRAY_OUTPUT_D1, D1_WRAP | DMA_STEP, (rows << 20) | (n - 1));
+                replace(
+                    output + ARRAY_OUTPUT_D1,
+                    D1_WRAP | DMA_STEP,
+                    (rows << 20) | (n - 1),
+                );
             }
             return;
         }
@@ -346,7 +359,11 @@ mod tests {
         let legacy = RuntimeGemmShape::for_columns(2048, 2048, 8).unwrap();
         for format in [ActivationFormat::Bfp16, ActivationFormat::Bf16] {
             let shape = RuntimeGemmShape::for_format(2048, 2048, 8, format).unwrap();
-            let dma = RuntimeDma { columns: 8, format, token_tiles: 1 };
+            let dma = RuntimeDma {
+                columns: 8,
+                format,
+                token_tiles: 1,
+            };
             assert_eq!(shape.activation_bytes, 32 * format.tile_bytes());
             assert_eq!(shape.activation_bo_bytes(), 33 * format.tile_bytes());
             assert_eq!(shape.control().n_tiles, legacy.control().n_tiles);
@@ -362,7 +379,11 @@ mod tests {
         let columns = 8;
         let format = ActivationFormat::Bfp16;
         let shape = RuntimeGemmShape::for_format(5120, 1024, columns, format).unwrap();
-        let dma = RuntimeDma { columns, format, token_tiles: 4 };
+        let dma = RuntimeDma {
+            columns,
+            format,
+            token_tiles: 4,
+        };
         let group_bytes = (2 + 2 * columns as usize) * (ARRAY_TRANSFER_BYTES + ARRAY_WAIT_BYTES);
         let mut txn = vec![0; 16 + 2 * group_bytes];
         dma.patch(&mut txn, &shape, 4, 0);
@@ -370,7 +391,10 @@ mod tests {
         let output = 16 + (columns as usize + 2) * ARRAY_TRANSFER_BYTES;
         for tail in 1..4 {
             dma.patch(&mut txn, &shape, tail, group_bytes);
-            assert_eq!(word(&txn, activation + ARRAY_LENGTH), shape.activation_bytes as u32);
+            assert_eq!(
+                word(&txn, activation + ARRAY_LENGTH),
+                shape.activation_bytes as u32
+            );
             assert_eq!(word(&txn, output + ARRAY_OUTPUT_D1), (256 << 20) | 1023);
             assert_eq!(
                 word(&txn, group_bytes + activation + ARRAY_LENGTH),

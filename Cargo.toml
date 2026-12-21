@@ -6,6 +6,7 @@ members = [
     "crates/xdna-repack",
     "crates/ggml-xdna",
     "tools/interop-bench",
+    "tools/xdna-ctl",
 ]
 
 [workspace.package]

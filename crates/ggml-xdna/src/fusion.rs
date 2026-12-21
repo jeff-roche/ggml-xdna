@@ -81,6 +81,7 @@ pub enum FusedSubgraph {
 /// in M-tile chunks (`TILE_M = 64`) so intermediate `[64, intermediate_dim]`
 /// activations stay resident in L2 cache / MemTile SRAM instead of writing
 /// `[M, intermediate_dim]` back to LPDDR5X.
+#[allow(clippy::too_many_arguments)]
 pub fn fused_swiglu_q4_xdna2(
     x: &[f32],
     w_gate: &[Q4Xdna2Tile],

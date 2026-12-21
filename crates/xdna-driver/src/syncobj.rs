@@ -13,7 +13,7 @@ pub fn monotonic_now_ns() -> i64 {
     unsafe {
         libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
     }
-    (ts.tv_sec as i64) * 1_000_000_000 + (ts.tv_nsec as i64)
+    ts.tv_sec * 1_000_000_000 + ts.tv_nsec
 }
 
 /// Safe wrapper over Linux DRM syncobj ioctls (`drm_syncobj`).
@@ -37,7 +37,12 @@ impl DrmSyncobj {
                 0
             },
         };
-        do_ioctl(drm_fd, sys::DRM_IOCTL_SYNCOBJ_CREATE, &mut req, "DRM_IOCTL_SYNCOBJ_CREATE")?;
+        do_ioctl(
+            drm_fd,
+            sys::DRM_IOCTL_SYNCOBJ_CREATE,
+            &mut req,
+            "DRM_IOCTL_SYNCOBJ_CREATE",
+        )?;
         Ok(Self {
             drm_fd,
             handle: req.handle,
@@ -124,7 +129,12 @@ impl DrmSyncobj {
             count_handles: 1,
             pad: 0,
         };
-        do_ioctl(self.drm_fd, sys::DRM_IOCTL_SYNCOBJ_SIGNAL, &mut req, "DRM_IOCTL_SYNCOBJ_SIGNAL")
+        do_ioctl(
+            self.drm_fd,
+            sys::DRM_IOCTL_SYNCOBJ_SIGNAL,
+            &mut req,
+            "DRM_IOCTL_SYNCOBJ_SIGNAL",
+        )
     }
 
     /// Resets this binary syncobj to unsignaled state.
@@ -135,7 +145,12 @@ impl DrmSyncobj {
             count_handles: 1,
             pad: 0,
         };
-        do_ioctl(self.drm_fd, sys::DRM_IOCTL_SYNCOBJ_RESET, &mut req, "DRM_IOCTL_SYNCOBJ_RESET")
+        do_ioctl(
+            self.drm_fd,
+            sys::DRM_IOCTL_SYNCOBJ_RESET,
+            &mut req,
+            "DRM_IOCTL_SYNCOBJ_RESET",
+        )
     }
 
     /// Waits for this binary syncobj to signal with a relative timeout in nanoseconds.
@@ -152,7 +167,12 @@ impl DrmSyncobj {
             pad: 0,
             deadline_nsec: 0,
         };
-        do_ioctl(self.drm_fd, sys::DRM_IOCTL_SYNCOBJ_WAIT, &mut req, "DRM_IOCTL_SYNCOBJ_WAIT")
+        do_ioctl(
+            self.drm_fd,
+            sys::DRM_IOCTL_SYNCOBJ_WAIT,
+            &mut req,
+            "DRM_IOCTL_SYNCOBJ_WAIT",
+        )
     }
 
     /// Signals a timeline point on this syncobj.

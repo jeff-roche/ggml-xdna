@@ -51,7 +51,9 @@ fn refresh_file_backed_vmas(vmas: &mut Vec<(usize, usize)>) {
         let Some(perms) = parts.next() else { continue };
         let _offset = parts.next();
         let _dev = parts.next();
-        let Some(inode_str) = parts.next() else { continue };
+        let Some(inode_str) = parts.next() else {
+            continue;
+        };
         let inode: u64 = inode_str.parse().unwrap_or(0);
         // Only drop pages from read-only file-backed mappings (e.g. mmap'd GGUF files).
         // Never call MADV_DONTNEED on anonymous heap memory (which zeroes the caller's buffer).
@@ -59,7 +61,9 @@ fn refresh_file_backed_vmas(vmas: &mut Vec<(usize, usize)>) {
             continue;
         }
         if let Some((s, e)) = range.split_once('-') {
-            if let (Ok(start), Ok(end)) = (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16)) {
+            if let (Ok(start), Ok(end)) =
+                (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16))
+            {
                 vmas.push((start, end));
             }
         }
@@ -123,22 +127,18 @@ pub fn get_scale_min_k4(j: usize, q: &[u8; 12]) -> (u8, u8) {
 // GGUF puts the two halves of a row in the low and high nibbles, respectively.
 // The shared tile stores adjacent weights together.
 fn repack_nibble_pairs(tile: &mut Q4Xdna2Tile, row: usize, k_base: usize, qs: &[u8]) {
-    for (pair, bytes) in qs.chunks_exact(2).enumerate() {
+    for (pair, bytes) in qs.as_chunks::<2>().0.iter().enumerate() {
         let col = k_base + pair * 2;
         tile.qweights[qweight_byte_offset(row, col)] = (bytes[0] & 0x0F) | (bytes[1] << 4);
-        tile.qweights[qweight_byte_offset(row, col + qs.len())] = (bytes[0] >> 4) | (bytes[1] & 0xF0);
+        tile.qweights[qweight_byte_offset(row, col + qs.len())] =
+            (bytes[0] >> 4) | (bytes[1] & 0xF0);
     }
 }
 
 /// Repacks a GGUF `Q4_0` weight matrix `[n, k]` into `Q4Xdna2Tile` super-tiles in parallel.
 ///
 /// Trailing rows/columns when `n % 64 != 0` or `k % 64 != 0` are zero-padded.
-pub fn repack_q4_0_to_xdna2(
-    src: &[u8],
-    dst: &mut [Q4Xdna2Tile],
-    n: usize,
-    k: usize,
-) -> Result<()> {
+pub fn repack_q4_0_to_xdna2(src: &[u8], dst: &mut [Q4Xdna2Tile], n: usize, k: usize) -> Result<()> {
     repack_q4_0(src, dst, n, k, None)
 }
 
@@ -149,7 +149,7 @@ fn repack_q4_0(
     k: usize,
     flush: Option<cache_flush::CacheFlush>,
 ) -> Result<()> {
-    if k % Q4_0_BLOCK_SIZE != 0 {
+    if !k.is_multiple_of(Q4_0_BLOCK_SIZE) {
         return Err(RepackError::InvalidK {
             fmt: "Q4_0",
             k,
@@ -218,12 +218,7 @@ fn repack_q4_0(
 /// Repacks a GGUF `Q4_K` weight matrix `[n, k]` into `Q4Xdna2Tile` super-tiles in parallel.
 ///
 /// Trailing rows when `n % 64 != 0` are zero-padded.
-pub fn repack_q4_k_to_xdna2(
-    src: &[u8],
-    dst: &mut [Q4Xdna2Tile],
-    n: usize,
-    k: usize,
-) -> Result<()> {
+pub fn repack_q4_k_to_xdna2(src: &[u8], dst: &mut [Q4Xdna2Tile], n: usize, k: usize) -> Result<()> {
     repack_q4_k(src, dst, n, k, None)
 }
 
@@ -234,7 +229,7 @@ fn repack_q4_k(
     k: usize,
     flush: Option<cache_flush::CacheFlush>,
 ) -> Result<()> {
-    if k % Q4_K_BLOCK_SIZE != 0 {
+    if !k.is_multiple_of(Q4_K_BLOCK_SIZE) {
         return Err(RepackError::InvalidK {
             fmt: "Q4_K",
             k,
@@ -314,8 +309,13 @@ fn pack_scale_min_k4(sc: &[u8; 8], m: &[u8; 8]) -> [u8; 12] {
 }
 
 /// Unpacks `Q4Xdna2Tile` super-tiles back into GGUF `Q4_0` format (bit-exact).
-pub fn unpack_xdna2_to_q4_0(tiles: &[Q4Xdna2Tile], dst: &mut [u8], n: usize, k: usize) -> Result<()> {
-    if k % Q4_0_BLOCK_SIZE != 0 {
+pub fn unpack_xdna2_to_q4_0(
+    tiles: &[Q4Xdna2Tile],
+    dst: &mut [u8],
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    if !k.is_multiple_of(Q4_0_BLOCK_SIZE) {
         return Err(RepackError::InvalidK {
             fmt: "Q4_0",
             k,
@@ -357,8 +357,13 @@ pub fn unpack_xdna2_to_q4_0(tiles: &[Q4Xdna2Tile], dst: &mut [u8], n: usize, k: 
 }
 
 /// Unpacks `Q4Xdna2Tile` super-tiles back into GGUF `Q4_K` format (bit-exact).
-pub fn unpack_xdna2_to_q4_k(tiles: &[Q4Xdna2Tile], dst: &mut [u8], n: usize, k: usize) -> Result<()> {
-    if k % Q4_K_BLOCK_SIZE != 0 {
+pub fn unpack_xdna2_to_q4_k(
+    tiles: &[Q4Xdna2Tile],
+    dst: &mut [u8],
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    if !k.is_multiple_of(Q4_K_BLOCK_SIZE) {
         return Err(RepackError::InvalidK {
             fmt: "Q4_K",
             k,
@@ -391,7 +396,8 @@ pub fn unpack_xdna2_to_q4_k(tiles: &[Q4Xdna2Tile], dst: &mut [u8], n: usize, k: 
                 for (chunk, tile) in block_tiles.iter().enumerate() {
                     for group in 0..2 {
                         let group_idx = chunk * 2 + group;
-                        (sc_vals[group_idx], mn_vals[group_idx]) = tile.q4_k_multipliers(local_n, group);
+                        (sc_vals[group_idx], mn_vals[group_idx]) =
+                            tile.q4_k_multipliers(local_n, group);
                     }
                     for i in 0..32 {
                         let lo = tile.get_q(local_n, i);
@@ -407,6 +413,10 @@ pub fn unpack_xdna2_to_q4_k(tiles: &[Q4Xdna2Tile], dst: &mut [u8], n: usize, k: 
 }
 
 /// C ABI entry point to unpack `Q4_XDNA2` tiles back into GGUF `Q4_0` (for `get_tensor()`).
+///
+/// # Safety
+/// Non-null pointers must reference valid, non-overlapping buffers of `src_tiles`
+/// aligned tiles and `dst_len` writable bytes for the duration of this call.
 #[no_mangle]
 pub unsafe extern "C" fn xdna_unpack_xdna2_to_q4_0(
     src: *const Q4Xdna2Tile,
@@ -425,6 +435,10 @@ pub unsafe extern "C" fn xdna_unpack_xdna2_to_q4_0(
 }
 
 /// C ABI entry point to unpack `Q4_XDNA2` tiles back into GGUF `Q4_K` (for `get_tensor()`).
+///
+/// # Safety
+/// Non-null pointers must reference valid, non-overlapping buffers of `src_tiles`
+/// aligned tiles and `dst_len` writable bytes for the duration of this call.
 #[no_mangle]
 pub unsafe extern "C" fn xdna_unpack_xdna2_to_q4_k(
     src: *const Q4Xdna2Tile,
@@ -446,15 +460,17 @@ pub unsafe extern "C" fn xdna_unpack_xdna2_to_q4_k(
 pub fn dequantize_q4_xdna2(tiles: &[Q4Xdna2Tile], n: usize, k: usize) -> Vec<f32> {
     let kt = tiles_k(k);
     let mut out = vec![0.0f32; n * k];
-    out.par_chunks_mut(k).enumerate().for_each(|(row, out_row)| {
-        let tn = row / Q4_XDNA2_TILE_N;
-        let local_n = row % Q4_XDNA2_TILE_N;
-        for col in 0..k {
-            let tk = col / Q4_XDNA2_TILE_K;
-            let local_k = col % Q4_XDNA2_TILE_K;
-            out_row[col] = tiles[tn * kt + tk].dequantize_elem(local_n, local_k);
-        }
-    });
+    out.par_chunks_mut(k)
+        .enumerate()
+        .for_each(|(row, out_row)| {
+            let tn = row / Q4_XDNA2_TILE_N;
+            let local_n = row % Q4_XDNA2_TILE_N;
+            for (col, out) in out_row.iter_mut().enumerate() {
+                let tk = col / Q4_XDNA2_TILE_K;
+                let local_k = col % Q4_XDNA2_TILE_K;
+                *out = tiles[tn * kt + tk].dequantize_elem(local_n, local_k);
+            }
+        });
     out
 }
 
@@ -473,7 +489,17 @@ pub unsafe extern "C" fn xdna_repack_q4_0_to_xdna2(
     k: usize,
     release_src_pages: bool,
 ) -> bool {
-    repack_ffi(src, src_len, dst, dst_tiles, n, k, false, release_src_pages, None)
+    repack_ffi(
+        src,
+        src_len,
+        dst,
+        dst_tiles,
+        n,
+        k,
+        false,
+        release_src_pages,
+        None,
+    )
 }
 
 /// C ABI entry point to repack `Q4_K` tensors directly
@@ -491,7 +517,17 @@ pub unsafe extern "C" fn xdna_repack_q4_k_to_xdna2(
     k: usize,
     release_src_pages: bool,
 ) -> bool {
-    repack_ffi(src, src_len, dst, dst_tiles, n, k, true, release_src_pages, None)
+    repack_ffi(
+        src,
+        src_len,
+        dst,
+        dst_tiles,
+        n,
+        k,
+        true,
+        release_src_pages,
+        None,
+    )
 }
 
 /// Repacks shared Vulkan weights and reports whether the repacked bytes have
@@ -538,7 +574,9 @@ unsafe fn repack_ffi(
 
     let format = u32::from(is_q4_k);
     let repack = if is_q4_k { repack_q4_k } else { repack_q4_0 };
-    let dir = cache::cache_enabled().then(cache::default_cache_dir).flatten();
+    let dir = cache::cache_enabled()
+        .then(cache::default_cache_dir)
+        .flatten();
     let ok = if let Some(dir) = dir {
         let fp = cache::tensor_fingerprint(format, n, k, src_slice);
         if cache::try_load_cached(&dir, format, n, k, fp, dst_slice) {
@@ -656,7 +694,7 @@ mod tests {
                 blk[0..2].copy_from_slice(&d.to_le_bytes());
                 blk[2..4].copy_from_slice(&dmin.to_le_bytes());
                 for s in 0..12 {
-                    blk[4 + s] = (((r * 13 + b * 17 + s * 29) % 251) as u8) & 0xFF;
+                    blk[4 + s] = ((r * 13 + b * 17 + s * 29) % 251) as u8;
                 }
                 for i in 0..128 {
                     let lo = ((r + b * 3 + i) % 16) as u8;
@@ -755,7 +793,10 @@ mod tests {
                 .enumerate()
             {
                 unpack_xdna2_to_q4_k(packed, &mut decoded, n, k).unwrap();
-                assert!(decoded.as_slice() == original, "K={k} N={n} expert {expert}");
+                assert!(
+                    decoded.as_slice() == original,
+                    "K={k} N={n} expert {expert}"
+                );
             }
         }
     }

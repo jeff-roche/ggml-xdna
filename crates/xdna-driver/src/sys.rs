@@ -159,7 +159,7 @@ pub struct dma_buf_sync {
     pub flags: u64,
 }
 pub const DMA_BUF_SYNC_READ: u64 = 1 << 0;
-pub const DMA_BUF_SYNC_WRITE: u64 = 2 << 0;
+pub const DMA_BUF_SYNC_WRITE: u64 = 2;
 pub const DMA_BUF_SYNC_RW: u64 = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE;
 pub const DMA_BUF_SYNC_START: u64 = 0 << 2;
 pub const DMA_BUF_SYNC_END: u64 = 1 << 2;
@@ -388,6 +388,13 @@ pub struct amdxdna_drm_set_state {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct amdxdna_drm_set_power_mode {
+    pub power_mode: u8,
+    pub pad: [u8; 7],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct amdxdna_drm_get_power_mode {
     pub power_mode: u8,
     pub pad: [u8; 7],
 }
