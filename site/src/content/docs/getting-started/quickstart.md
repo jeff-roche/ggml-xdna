@@ -3,7 +3,7 @@ title: Quickstart
 description: Run a model, serve it over HTTP, and measure prompt processing.
 ---
 
-Run these commands with the bundled executables on `PATH`, or prefix each executable with `~/.local/bin/`. Replace `model-Q4_K_M.gguf` with your local GGUF.
+Run these commands with the bundled executables on `PATH`, or prefix each executable with `/usr/local/bin/` for a system-wide install or `~/.local/bin/` for a user-only install. Replace `model-Q4_K_M.gguf` with your local GGUF.
 
 ```sh
 llama-cli -dev Vulkan0 -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0 -m model-Q4_K_M.gguf

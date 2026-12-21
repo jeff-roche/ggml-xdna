@@ -2,8 +2,15 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-prefix=${PREFIX:-"$HOME/.local"}
+prefix=${PREFIX:-/usr/local}
 [[ $prefix = /* ]] || { echo "PREFIX must be absolute" >&2; exit 2; }
+sha256sum --check --status SHA256SUMS
+
+if [[ $prefix == /usr/local && ! -w $prefix && $EUID != 0 ]]; then
+    echo 'For a system-wide install, run sudo -- ./install.sh from the extracted release.' >&2
+    echo 'For a user-only install, run PREFIX="$HOME/.local" ./install.sh.' >&2
+    exit 1
+fi
 manifest="$prefix/share/ggml-xdna/installed-files.sha256"
 lock="$prefix/share/ggml-xdna/.install-lock"
 mkdir -p -- "$(dirname "$manifest")"
@@ -19,7 +26,6 @@ if [[ -e $manifest || -L $manifest || -e "$prefix/share/ggml-xdna/uninstall.sh" 
     exit 1
 fi
 
-sha256sum --check --status SHA256SUMS
 while read -r _ file; do
     if [[ -e "$prefix/$file" || -L "$prefix/$file" ]]; then
         echo "Refusing to overwrite $prefix/$file" >&2

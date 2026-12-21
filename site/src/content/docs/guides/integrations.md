@@ -13,7 +13,7 @@ description: Use XDNA locally through the OpenAI-compatible llama-server.
 ## Run the local server
 
 ```sh
-~/.local/bin/llama-server -dev Vulkan0 -ngl 99 -b 512 -ub 512 --jinja \
+/usr/local/bin/llama-server -dev Vulkan0 -ngl 99 -b 512 -ub 512 --jinja \
   --alias local-model --host 127.0.0.1 --port 8080 -m /absolute/path/model-Q4_K_M.gguf
 curl http://127.0.0.1:8080/v1/models
 ```
@@ -25,14 +25,14 @@ curl http://127.0.0.1:8080/v1/models
 Description=Local llama.cpp XDNA server
 
 [Service]
-ExecStart=%h/.local/bin/llama-server -dev Vulkan0 -ngl 99 -b 512 -ub 512 --jinja --alias local-model --host 127.0.0.1 --port 8080 -m %h/models/model-Q4_K_M.gguf
+ExecStart=/usr/local/bin/llama-server -dev Vulkan0 -ngl 99 -b 512 -ub 512 --jinja --alias local-model --host 127.0.0.1 --port 8080 -m %h/models/model-Q4_K_M.gguf
 Restart=on-failure
 
 [Install]
 WantedBy=default.target
 ```
 
-Run `systemctl --user daemon-reload` and `systemctl --user enable --now llama-xdna.service`. For on-demand model switching, use [llama-swap](https://github.com/mostlygeek/llama-swap) or the bundled `llama-server` router mode and configure the same executable for each model.
+For a user-only install, use `%h/.local/bin/llama-server` in `ExecStart`. Run `systemctl --user daemon-reload` and `systemctl --user enable --now llama-xdna.service`. For on-demand model switching, use [llama-swap](https://github.com/mostlygeek/llama-swap) or the bundled `llama-server` router mode and configure the same executable for each model.
 
 ## Jan
 

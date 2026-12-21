@@ -4,11 +4,15 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 if [[ -f "$script_dir/installed-files.sha256" ]]; then
     prefix=$(cd "$script_dir/../.." && pwd)
 else
-    prefix=${PREFIX:-"$HOME/.local"}
+    prefix=${PREFIX:-/usr/local}
 fi
 manifest="$prefix/share/ggml-xdna/installed-files.sha256"
 test -f "$manifest" || { echo "No installation manifest in $prefix" >&2; exit 1; }
 cd "$prefix"
+if [[ ! -w share/ggml-xdna ]]; then
+    echo "Write access to $prefix/share/ggml-xdna is required. Use sudo for a system-wide installation." >&2
+    exit 1
+fi
 lock=share/ggml-xdna/.install-lock
 mkdir -- "$lock" || { echo "Another installation operation is active in $prefix" >&2; exit 1; }
 trap 'rmdir -- "$lock"' EXIT

@@ -24,9 +24,9 @@ Download the Linux x86-64 archive and `SHA256SUMS` from the same [release](https
 
 ```sh
 sha256sum -c SHA256SUMS
-tar -xf ggml-xdna-v0.7.0-linux-x86_64.tar.gz && ./ggml-xdna-v0.7.0-linux-x86_64/install.sh
-~/.local/bin/xdna-ctl doctor
-~/.local/bin/llama-cli -dev Vulkan0 -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0 -m model-Q4_K_M.gguf
+tar -xf ggml-xdna-v0.7.0-linux-x86_64.tar.gz && sudo env PREFIX=/usr/local ./ggml-xdna-v0.7.0-linux-x86_64/install.sh
+/usr/local/bin/xdna-ctl doctor
+/usr/local/bin/llama-cli -dev Vulkan0 -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0 -m model-Q4_K_M.gguf
 ```
 
 The release includes its verified kernel catalog and discovers it automatically. Use a standard `Q4_K_M` GGUF first. See the [quickstart](https://jeff-roche.github.io/ggml-xdna/getting-started/quickstart/) for `llama-bench` and native dispatch logs.

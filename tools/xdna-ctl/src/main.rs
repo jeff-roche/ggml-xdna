@@ -209,11 +209,26 @@ fn doctor() -> bool {
     passed
 }
 
+fn power_mode_sudo_command(exe: &str, mode: PowerMode) -> String {
+    let mode = match mode {
+        PowerMode::Default => "default",
+        PowerMode::Performance => "performance",
+        PowerMode::Turbo => "turbo",
+    };
+    let exe = exe.replace('\'', "'\\''");
+    format!("sudo -- '{exe}' set-power-mode {mode}")
+}
+
 fn set_power_mode(mode: PowerMode) -> Result<(), XdnaError> {
     let result = XdnaDevice::open_default().and_then(|device| device.set_power_mode(mode));
     if let Err(XdnaError::Open { source, .. } | XdnaError::Ioctl { source, .. }) = &result {
         if source.kind() == std::io::ErrorKind::PermissionDenied {
-            eprintln!("Changing the NPU power mode requires root; run with sudo.");
+            eprintln!("Changing the NPU power mode requires root. Use the full executable path with sudo:");
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(exe) = exe.to_str() {
+                    eprintln!("  {}", power_mode_sudo_command(exe, mode));
+                }
+            }
         }
     }
     result?;
@@ -281,6 +296,18 @@ mod tests {
         assert_eq!(
             doctor_line(false, "Vulkan", "no device"),
             "[FAIL] Vulkan: no device"
+        );
+    }
+
+    #[test]
+    fn power_mode_hint_quotes_the_installed_executable() {
+        assert_eq!(
+            power_mode_sudo_command("/home/user/.local/bin/xdna-ctl", PowerMode::Turbo),
+            "sudo -- '/home/user/.local/bin/xdna-ctl' set-power-mode turbo"
+        );
+        assert_eq!(
+            power_mode_sudo_command("/opt/user's tools/xdna-ctl", PowerMode::Default),
+            "sudo -- '/opt/user'\\''s tools/xdna-ctl' set-power-mode default"
         );
     }
 }
