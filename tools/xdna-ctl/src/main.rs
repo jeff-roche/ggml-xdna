@@ -1,3 +1,5 @@
+mod models;
+
 use std::ffi::{CStr, OsStr, OsString};
 use std::fs;
 use std::io::Write;
@@ -8,18 +10,28 @@ use xdna_driver::{
     catalog, sys::amdxdna_drm_query_clock, PowerMode, XdnaDevice, XdnaError, DEFAULT_DEVICE_PATH,
 };
 
-const USAGE: &str = "Usage: xdna-ctl <status|doctor|set-power-mode <default|performance|turbo>>";
+const USAGE: &str = "\
+Usage: xdna-ctl <command>
+
+  status                                       Show NPU status
+  doctor                                       Check the installation
+  set-power-mode <default|performance|turbo>   Change the NPU power mode
+  model --help                                 List, inspect, or launch local GGUF models
+  completions bash                             Print the Bash completion script";
 const BANKED: &str = include_str!("../../../assets/kernels/xdna2-m256-4x8-bfp16/SHA256SUMS");
+const BASH_COMPLETIONS: &str = include_str!("../completions/xdna-ctl.bash");
 
 #[derive(Debug, PartialEq, Eq)]
-enum Action {
+enum Action<'a> {
     Status,
     Doctor,
     SetPowerMode(PowerMode),
+    Model(models::Action<'a>),
+    BashCompletions,
     Help,
 }
 
-fn parse(args: &[OsString]) -> Result<Action, &'static str> {
+fn parse(args: &[OsString]) -> Result<Action<'_>, &'static str> {
     match args {
         [arg] if arg == "status" => Ok(Action::Status),
         [arg] if arg == "doctor" => Ok(Action::Doctor),
@@ -30,6 +42,8 @@ fn parse(args: &[OsString]) -> Result<Action, &'static str> {
             Some("turbo") => Ok(Action::SetPowerMode(PowerMode::Turbo)),
             _ => Err("Unknown power mode."),
         },
+        [arg, rest @ ..] if arg == "model" => models::parse(rest).map(Action::Model),
+        [arg, shell] if arg == "completions" && shell == "bash" => Ok(Action::BashCompletions),
         _ => Err("Invalid arguments."),
     }
 }
@@ -248,6 +262,11 @@ fn main() -> ExitCode {
             }
         }
         Ok(Action::SetPowerMode(mode)) => set_power_mode(mode).map_err(Into::into),
+        Ok(Action::Model(action)) => models::execute(action).map_err(Into::into),
+        Ok(Action::BashCompletions) => std::io::stdout()
+            .lock()
+            .write_all(BASH_COMPLETIONS.as_bytes())
+            .map_err(Into::into),
         Ok(Action::Help) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -278,6 +297,11 @@ mod tests {
         );
         assert!(parse(&["set-power-mode".into(), "low".into()]).is_err());
         assert!(parse(&["doctor".into(), "extra".into()]).is_err());
+        assert_eq!(
+            parse(&["completions".into(), "bash".into()]),
+            Ok(Action::BashCompletions)
+        );
+        assert!(parse(&["completions".into(), "zsh".into()]).is_err());
     }
 
     #[test]

@@ -3,6 +3,29 @@ title: Quickstart
 description: Run a model, serve it over HTTP, and measure prompt processing.
 ---
 
+## Manage local GGUFs with `xdna-ctl`
+
+Put your GGUFs in `~/.cache/ggml-xdna/models`, or point `GGML_XDNA_MODELS_DIR` at your existing model directory. `xdna-ctl` lists the files in that directory and its subdirectories without importing or copying them.
+
+```sh
+xdna-ctl model list
+xdna-ctl model show Qwen_Qwen3-14B-Q4_K_M.gguf
+xdna-ctl model run Qwen_Qwen3-14B-Q4_K_M.gguf -- -p "Summarize this document."
+xdna-ctl model serve Qwen_Qwen3-14B-Q4_K_M.gguf -- --alias local-model
+```
+
+Use a path shown by `model list`, an absolute path, or a path beginning with `./` or `../`. For split GGUFs, pass the first shard. `run` and `serve` use the bundled llama.cpp tools with Vulkan and the recommended prefill batch settings. The server binds to `127.0.0.1` unless you override it. Additional flags are passed through to the underlying executable.
+
+For Bash autocomplete, add this line to `~/.bashrc`:
+
+```bash
+source <(xdna-ctl completions bash)
+```
+
+Completion suggests subcommands, power modes, and GGUF paths from your inventory.
+
+## Run llama.cpp directly
+
 Run these commands with the bundled executables on `PATH`, or prefix each executable with `/usr/local/bin/` for a system-wide install or `~/.local/bin/` for a user-only install. Replace `model-Q4_K_M.gguf` with your local GGUF.
 
 ```sh

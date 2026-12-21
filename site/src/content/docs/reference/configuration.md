@@ -15,5 +15,6 @@ description: Environment variables for placement, dispatch, diagnostics, and saf
 | `GGML_XDNA_TRACE` | Set `1` for native dispatch and PRIME high-water logging. |
 | `GGML_XDNA_PROFILE_PREFILL` | Set `1` to trace activation packing, buffer binding, sync, and watchdog time. |
 | `GGML_XDNA_DISABLE_SHARED` | Set `1` for ordinary Vulkan with shared placement disabled. |
+| `GGML_XDNA_MODELS_DIR` | Root of the `xdna-ctl model` inventory. Defaults to `~/.cache/ggml-xdna/models`. |
 
 If an explicit catalog supplies its own shape policy, that policy takes precedence. The weight-size threshold and the token threshold control different decisions.
