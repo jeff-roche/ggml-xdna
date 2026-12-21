@@ -14,7 +14,7 @@ tar -xf ggml-xdna-v0.7.0-linux-x86_64.tar.gz
 ~/.local/bin/xdna-ctl doctor
 ```
 
-Use the archive name for your tag. The installer checks the internal payload before copying into `~/.local`. Set `PREFIX` to install elsewhere. The release tools find the included `share/ggml-xdna/kernels/wp08-m256-runtime` relative to their executable.
+Use the archive name for your tag. The installer checks the internal payload before copying into `~/.local`. Set `PREFIX` to install elsewhere. The release tools find the included `share/ggml-xdna/kernels/xdna2-m256-4x8-bfp16` relative to their executable.
 
 If `doctor` reports permission errors, check `ls -l /dev/accel/accel0` and `id`. On systems using a group-owned acceleration node, your session needs membership in the device's group, typically `render`. If your administrator adds you to that group, sign out and back in. [Troubleshooting](../../reference/troubleshooting/) covers device and driver checks.
 

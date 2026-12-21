@@ -6,8 +6,13 @@ bin=build/llama.cpp/bin
 model="${GEMMA_MODEL:-"$HOME/.cache/ggml-xdna/models/gemma-4-E2B-it-Q4_K_M.gguf"}"
 corpus=${WIKITEXT2_FILE:?Set WIKITEXT2_FILE to the WikiText-2 wiki.test.raw file}
 [[ -f $corpus && -f $model ]]
-sums="$PWD/assets/kernels/wp08-m256-runtime/SHA256SUMS"
-kernel_source=${XDNA_KERNEL_SOURCE:-"$HOME/.cache/ggml-xdna/kernels/wp08-m256-runtime"}
+catalog=xdna2-m256-4x8-bfp16
+sums="$PWD/assets/kernels/$catalog/SHA256SUMS"
+default_source="$HOME/.cache/ggml-xdna/kernels/$catalog"
+if [[ ! -d $default_source ]]; then
+    default_source="$HOME/.cache/ggml-xdna/kernels/wp08-m256-runtime"
+fi
+kernel_source=${XDNA_KERNEL_SOURCE:-"$default_source"}
 test_rust=
 logs=$(mktemp -d)
 trap 'if [[ -n $test_rust ]]; then wait "$test_rust" || true; fi; echo "Logs: $logs"' EXIT

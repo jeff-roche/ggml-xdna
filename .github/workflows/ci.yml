@@ -49,4 +49,4 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - run: bash scripts/fetch-kernels.sh "$RUNNER_TEMP/wp08-m256-runtime"
+      - run: bash scripts/fetch-kernels.sh "$RUNNER_TEMP/xdna2-m256-4x8-bfp16"

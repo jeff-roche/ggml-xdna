@@ -9,7 +9,7 @@ use xdna_driver::{
 };
 
 const USAGE: &str = "Usage: xdna-ctl <status|doctor|set-power-mode <default|performance|turbo>>";
-const BANKED: &str = include_str!("../../../assets/kernels/wp08-m256-runtime/SHA256SUMS");
+const BANKED: &str = include_str!("../../../assets/kernels/xdna2-m256-4x8-bfp16/SHA256SUMS");
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
@@ -82,7 +82,10 @@ fn resolve() -> Option<PathBuf> {
 }
 
 fn check_catalog(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let checks = if path.file_name() == Some(OsStr::new(catalog::WP08_CATALOG)) {
+    let checks = if [catalog::RELEASE_CATALOG, catalog::LEGACY_RELEASE_CATALOG]
+        .into_iter()
+        .any(|name| path.file_name() == Some(OsStr::new(name)))
+    {
         BANKED
     } else {
         // The developer cache can have a newer parametric manifest for the same artifact.
@@ -99,7 +102,7 @@ fn check_catalog(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         .expect("piped sha256sum input")
         .write_all(checks.as_bytes())?;
     if !child.wait()?.success() {
-        return Err("WP-08 catalog checksum mismatch".into());
+        return Err("Release catalog checksum mismatch".into());
     }
     Ok(())
 }
@@ -183,7 +186,7 @@ fn doctor() -> bool {
         (|| {
             let path = resolve().ok_or("no kernel catalog found")?;
             check_catalog(&path)?;
-            Ok(format!("{} (WP-08 SHA-256 verified)", path.display()))
+            Ok(format!("{} (SHA-256 verified)", path.display()))
         })(),
     );
     check("Vulkan", radv_device());

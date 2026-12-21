@@ -2,7 +2,8 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-pub const WP08_CATALOG: &str = "wp08-m256-runtime";
+pub const RELEASE_CATALOG: &str = "xdna2-m256-4x8-bfp16";
+pub const LEGACY_RELEASE_CATALOG: &str = "wp08-m256-runtime";
 
 pub fn candidates(selection: &OsStr) -> Vec<PathBuf> {
     let executable = std::env::current_exe().ok();
@@ -46,13 +47,18 @@ fn search(
     let mut candidates = Vec::new();
     for base in roots.into_iter().flatten() {
         let root = base.join("ggml-xdna/kernels");
-        candidates.extend([root.join(WP08_CATALOG), root]);
+        candidates.extend([
+            root.join(RELEASE_CATALOG),
+            root.join(LEGACY_RELEASE_CATALOG),
+            root,
+        ]);
     }
     if let Some(home) = home {
         let cache = home.join(".cache/ggml-xdna/kernels");
         candidates.extend([
             cache.clone(),
-            cache.join(WP08_CATALOG),
+            cache.join(RELEASE_CATALOG),
+            cache.join(LEGACY_RELEASE_CATALOG),
             cache.join("wp05d-runtime-bfp16"),
         ]);
     }
@@ -74,11 +80,14 @@ mod tests {
             Path::new("/system"),
         );
         let matching = [
+            "/opt/release/bin/../share/ggml-xdna/kernels/xdna2-m256-4x8-bfp16",
             "/opt/release/bin/../share/ggml-xdna/kernels/wp08-m256-runtime",
-            "/xdg/data/ggml-xdna/kernels/wp08-m256-runtime",
-            "/system/usr/local/share/ggml-xdna/kernels/wp08-m256-runtime",
-            "/system/usr/share/ggml-xdna/kernels/wp08-m256-runtime",
+            "/xdg/data/ggml-xdna/kernels/xdna2-m256-4x8-bfp16",
+            "/system/usr/local/share/ggml-xdna/kernels/xdna2-m256-4x8-bfp16",
+            "/system/usr/share/ggml-xdna/kernels/xdna2-m256-4x8-bfp16",
             "/home/user/.cache/ggml-xdna/kernels",
+            "/home/user/.cache/ggml-xdna/kernels/xdna2-m256-4x8-bfp16",
+            "/home/user/.cache/ggml-xdna/kernels/wp08-m256-runtime",
             "/home/user/.cache/ggml-xdna/kernels/wp05d-runtime-bfp16",
         ];
         for remaining in 0..matching.len() {
@@ -99,7 +108,7 @@ mod tests {
         assert_eq!(
             no_xdg[0],
             home.join(".local/share/ggml-xdna/kernels")
-                .join(WP08_CATALOG)
+                .join(RELEASE_CATALOG)
         );
     }
 

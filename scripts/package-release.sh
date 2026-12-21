@@ -10,13 +10,18 @@ fi
 
 name="ggml-xdna-$version-linux-x86_64"
 build=${LLAMA_BUILD_DIR:-build/release-llama}
-source=${XDNA_KERNEL_SOURCE:-"$HOME/.cache/ggml-xdna/kernels/wp08-m256-runtime"}
-sums="$PWD/assets/kernels/wp08-m256-runtime/SHA256SUMS"
+catalog=xdna2-m256-4x8-bfp16
+default_source="$HOME/.cache/ggml-xdna/kernels/$catalog"
+if [[ ! -d $default_source ]]; then
+    default_source="$HOME/.cache/ggml-xdna/kernels/wp08-m256-runtime"
+fi
+source=${XDNA_KERNEL_SOURCE:-"$default_source"}
+sums="$PWD/assets/kernels/$catalog/SHA256SUMS"
 dist=${DIST_DIR:-dist}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 stage="$work/$name"
-kernels="$stage/share/ggml-xdna/kernels/wp08-m256-runtime"
+kernels="$stage/share/ggml-xdna/kernels/$catalog"
 mkdir -p "$dist" "$stage/bin" "$stage/lib" "$kernels"
 
 (cd "$source" && sha256sum --check "$sums")

@@ -25,5 +25,5 @@ done < "$manifest"
 rm -f -- "${files[@]}" "$manifest" share/ggml-xdna/uninstall.sh
 rmdir -- "$lock"
 trap - EXIT
-rmdir -- share/ggml-xdna/kernels/wp08-m256-runtime share/ggml-xdna/kernels share/ggml-xdna 2>/dev/null || true
+rmdir -- share/ggml-xdna/kernels/xdna2-m256-4x8-bfp16 share/ggml-xdna/kernels share/ggml-xdna 2>/dev/null || true
 echo "Removed ggml-xdna from $prefix."
