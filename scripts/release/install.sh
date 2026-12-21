@@ -5,6 +5,9 @@ cd "$(dirname "$0")"
 prefix=${PREFIX:-/usr/local}
 [[ $prefix = /* ]] || { echo "PREFIX must be absolute" >&2; exit 2; }
 sha256sum --check --status SHA256SUMS
+for catalog in wp08-m256-runtime bfp16-4x8; do
+    (cd "share/ggml-xdna/kernels/$catalog" && sha256sum --check SHA256SUMS)
+done
 
 if [[ $prefix == /usr/local && ! -w $prefix && $EUID != 0 ]]; then
     echo 'For a system-wide install, run sudo -- ./install.sh from the extracted release.' >&2

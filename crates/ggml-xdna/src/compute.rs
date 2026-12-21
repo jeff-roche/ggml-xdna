@@ -3,8 +3,8 @@
 
 use half::{bf16, f16};
 use q4_xdna2_abi::{
-    tiles_k, tiles_n, ActivationFormat, Q4Xdna2ActivationTile, Q4Xdna2Tile, Q4_XDNA2_GROUP_SIZE,
-    Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_N,
+    tiles_k, tiles_n, ActivationFormat, Q4Xdna2ActivationTile, Q4Xdna2Bfp16Block, Q4Xdna2Tile,
+    Q4_XDNA2_GROUP_SIZE, Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_N,
 };
 use rayon::prelude::*;
 
@@ -42,35 +42,12 @@ pub fn pack_activations_q8_1(rows: &[f32], k: usize, tiles: &mut [Q4Xdna2Activat
 }
 
 fn pack_bfp16_block<T: Copy + Into<f32>>(src: &[T], dst: &mut [u8]) -> bool {
-    let max_bits = src
-        .iter()
-        .map(|&x| x.into().to_bits() & 0x7fff_ffff)
-        .max()
-        .unwrap();
-    let exponent = (max_bits >> 23).max(1);
-    if exponent == 255 {
+    let Some(block) = Q4Xdna2Bfp16Block::pack(src.try_into().unwrap()) else {
         return false;
-    }
-    dst[0] = exponent as u8;
-    for (dst, &value) in dst[1..].iter_mut().zip(src) {
-        let bits = value.into().to_bits();
-        let exp = (bits >> 23) & 255;
-        let significand = (bits & 0x7f_ffff) | (u32::from(exp != 0) << 23);
-        // A signed BFP16 mantissa has six fractional bits. Account for
-        // the other 17 bits plus the gap to the block's shared exponent.
-        let shift = 17 + exponent - exp.max(1);
-        let rounded = if shift <= 24 {
-            let truncated = significand >> shift;
-            (significand + ((1 << (shift - 1)) - 1) + (truncated & 1)) >> shift
-        } else {
-            0
-        };
-        let signed = if bits >> 31 == 0 {
-            rounded.min(127) as i8
-        } else {
-            -(rounded as i16) as i8
-        };
-        *dst = signed as u8;
+    };
+    dst[0] = block.exponent;
+    for (dst, value) in dst[1..].iter_mut().zip(block.mantissas) {
+        *dst = value as u8;
     }
     true
 }

@@ -81,8 +81,4 @@ package-release version:
 
 # Ryzen AI hardware regression (read-only power policy).
 pre-release-check:
-    just build-rust
-    just build-llama
-    cmake --build {{llama_build_dir}} --target llama-perplexity
-    cp target/release/libggml_xdna.so {{llama_build_dir}}/bin/libggml-xdna.so
     bash scripts/pre-release-check.sh

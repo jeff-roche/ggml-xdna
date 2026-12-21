@@ -2,18 +2,23 @@
 title: ggml-xdna
 description: Single-copy XDNA 2 prefill and RADV Vulkan decode for llama.cpp.
 hero:
-  tagline: Start with a dense Q4_K_M GGUF for long prompts on AMD Ryzen AI. XDNA 2 and RADV Vulkan share one resident copy of the weights. No AMD XRT required.
+  tagline: Automatic XDNA 2 prefill for dense Q4_K, Q4_0, and Q8_0 GGUFs on AMD Ryzen AI. RADV Vulkan reads the same resident weights for decode. No AMD XRT required.
 ---
 
-import { Card, CardGrid } from '@astrojs/starlight/components';
+import { Badge, Card, CardGrid } from '@astrojs/starlight/components';
+
+<Badge text="v0.8.0" variant="tip" /> Native offload automatically selects a catalog when the model loads. MoE models default to Vulkan.
 
 ## Recommended models
 
-**Choose a dense model in standard `Q4_K_M` GGUF.** That's the quantization used for the picks below. `UD-Q4_K_M`, `UD-Q4_K_XL`, and `IQ4_*` can use different tensor formats, so these results don't carry over directly.
+**Start with standard `Q4_K_M` or `Q8_0`.** The picks below use standard `Q4_K_M` unless otherwise marked. Mixed `UD-*` and `IQ4_*` files can contain different tensor formats and should be benchmarked separately.
 
 **Use hybrid for long prompts**, such as document Q&A and large code context. The gains below are for processing a 2,048-token prompt (`pp2048`) versus stock Vulkan from the same build. These picks generated tokens more slowly in the decode benchmark, so use stock Vulkan if you mostly send short prompts or care more about generation speed. MoE models use stock Vulkan by default.
 
 <CardGrid>
+  <Card title="Qwen3 14B Q8_0 — standalone BFP16" icon="rocket">
+    `pp2048`: **+15.92%** throughput and **14.65% less** PPT J/token. Decode retained **92.11%** of stock throughput in WP-17.
+  </Card>
   <Card title="Qwen3 14B — start here" icon="rocket">
     A smaller starting point than the 24B–32B picks. `pp2048`: **+5.76%** throughput and **-12.20%** PPT J/token.
   </Card>
@@ -38,12 +43,12 @@ See the [model selection guide](./guides/model-selection/) for quantization and 
 
 ## Install and run
 
-Choose a tag from [Releases](https://github.com/jeff-roche/ggml-xdna/releases). The example uses `v0.7.0`; replace it with the tag you downloaded.
+Download the verified Linux bundle from [Releases](https://github.com/jeff-roche/ggml-xdna/releases).
 
 ```sh
-tag=v0.7.0; bundle="ggml-xdna-$tag-linux-x86_64"; url="https://github.com/jeff-roche/ggml-xdna/releases/download/$tag"; curl -fLO "$url/$bundle.tar.gz" -fLO "$url/SHA256SUMS" && sha256sum -c SHA256SUMS
+tag=v0.8.0; bundle="ggml-xdna-$tag-linux-x86_64"; url="https://github.com/jeff-roche/ggml-xdna/releases/download/$tag"; curl -fLO "$url/$bundle.tar.gz" -fLO "$url/SHA256SUMS" && sha256sum -c SHA256SUMS
 tar -xzf "$bundle.tar.gz" && sudo env PREFIX=/usr/local "./$bundle/install.sh"
 /usr/local/bin/llama-cli -dev Vulkan0 -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0 -m model-Q4_K_M.gguf
 ```
 
-Run [`xdna-ctl doctor`](./getting-started/installation/) to confirm the driver, GPU and kernel catalog. Start with the [quickstart](./getting-started/quickstart/) or connect apps through [llama-server](./guides/integrations/).
+Run [`xdna-ctl doctor`](./getting-started/installation/) to confirm the driver, GPU, and both kernel catalogs. Start with the [quickstart](./getting-started/quickstart/) or connect apps through [llama-server](./guides/integrations/).

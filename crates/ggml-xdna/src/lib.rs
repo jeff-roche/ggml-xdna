@@ -406,8 +406,18 @@ unsafe extern "C" fn xdna_get_proc_address(
 ) -> *mut c_void {
     match CStr::from_ptr(name).to_bytes() {
         b"ggml_xdna_bypass_moe" => moe::bypass as *mut c_void,
+        b"ggml_xdna_begin_catalog" => native_prefill::begin_catalog as *mut c_void,
+        b"ggml_xdna_retain_catalog" => native_prefill::retain_catalog as *mut c_void,
+        b"ggml_xdna_release_catalog" => native_prefill::release_catalog as *mut c_void,
+        b"ggml_xdna_default_q8_placement" => native_prefill::default_q8_placement as *mut c_void,
+        b"ggml_xdna_prefill_supports_q2_weight_shape" => {
+            native_prefill::supports_q2_weight_shape as *mut c_void
+        }
         b"ggml_xdna_prefill_supports" => native_prefill::supports as *mut c_void,
         b"ggml_xdna_prefill_supports_shape" => native_prefill::supports_shape as *mut c_void,
+        b"ggml_xdna_prefill_supports_bfp16_weight_shape" => {
+            native_prefill::supports_bfp16_weight_shape as *mut c_void
+        }
         b"ggml_xdna_prefill_supports_weight_shape" => {
             native_prefill::supports_weight_shape as *mut c_void
         }

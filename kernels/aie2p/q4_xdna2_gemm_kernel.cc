@@ -840,4 +840,94 @@ extern "C" void q4_xdna2_gemm_emit_16x64(const float * accum, float * out) {
     }
     finalize_output<16>(out);
 }
+
+#ifdef BFP16_XDNA2_NATIVE_WEIGHTS
+extern "C" void bfp16_xdna2_gemm_stream_16x64(
+    const uint8_t * a, const uint8_t * w, float * c, int32_t row
+) {
+    constexpr unsigned block_bytes = aie::block_vector<bfp16ebs8, 64>::memory_bytes();
+    constexpr unsigned strip_bytes = 2 * 8 * block_bytes;
+    constexpr unsigned row_bytes = Q4_XDNA2_ACTIVATION_BFP16_BYTES / Q4_XDNA2_TILE_M;
+    static_assert(4 * strip_bytes == BFP16_XDNA2_TILE_BYTES);
+    for (unsigned nb = 0; nb < 8; nb += 2) {
+        const auto * weights = reinterpret_cast<const FpWeight *>(w + nb / 2 * strip_bytes);
+        fp_update_strip<16>(a + row * row_bytes, weights, c + nb * 64);
+    }
+}
+#endif
+
+#ifdef Q2_XDNA2_NATIVE_WEIGHTS
+static auto expand_q2(aie::vector<uint32, 8> q) {
+    q = aie::bit_and(uint32{0x00ff00ff}, aie::bit_or(q, aie::upshift(q, 8)));
+    q = aie::bit_and(uint32{0x0f0f0f0f}, aie::bit_or(q, aie::upshift(q, 4)));
+    q = aie::bit_and(uint32{0x33333333}, aie::bit_or(q, aie::upshift(q, 2)));
+    return q.cast_to<uint4>().unpack().cast_to<int8>();
+}
+
+extern "C" void q2_xdna2_gemm_prepare_bfp16(const q2_xdna2_tile_t * w, uint32_t * workspace) {
+    workspace[FpWeightTileBytes / sizeof(uint32_t)] = 1;
+    auto * bytes = reinterpret_cast<uint8_t *>(workspace);
+    for (unsigned strip = 0; strip < 4; ++strip) {
+        auto * dst = reinterpret_cast<FpWeight *>(bytes + strip * 2 * FpStripBytes);
+        const auto factors = aie::load_v<32>(reinterpret_cast<const uint16 *>(w->factors + strip * 16));
+        const HalfFactor d(aie::filter_even(factors)), dm(aie::filter_odd(factors));
+        if ((d.invalid.to_uint32() | dm.invalid.to_uint32()) != 0) {
+            workspace[FpWeightTileBytes / sizeof(uint32_t)] = 0;
+            return;
+        }
+        for (unsigned group = 0; group < 4; ++group) {
+            const unsigned start = group * 64 + strip * 16;
+            const auto coeff = aie::load_v<16>(w->coefficients + start).unpack();
+            const auto scales = d.scaled(aie::bit_and(uint16{15}, coeff));
+            const auto mins = aie::neg(dm.scaled(aie::downshift(aie::bit_and(uint16{0xf0}, coeff), 4)));
+            for (unsigned half = 0; half < 2; ++half) {
+                const auto [scale0, scale1] = repeat_row_factors(scales.extract<8>(half));
+                const auto [min0, min1] = repeat_row_factors(mins.extract<8>(half));
+                const FloatParts s0(scale0), s1(scale1);
+                const auto offset0 = dequantization_offset(min0, s0);
+                const auto offset1 = dequantization_offset(min1, s1);
+                const auto word = aie::load_v<8>(w->quants + start + half * 8).cast_to<uint16>();
+                aie::block_vector_output_buffer_stream<FpWeight, 64> packed(dst);
+                packed.seek(group * 4 + half);
+                for (const auto & plane : {aie::filter_even(word), aie::filter_odd(word)}) {
+                    const auto q = expand_q2(plane.unpack());
+                    const auto w0 = dequantize_quad(q.extract<32>(0), s0, offset0);
+                    const auto w1 = dequantize_quad(q.extract<32>(1), s1, offset1);
+                    packed.push_seek(aie::concat(w0, w1).to_vector<FpWeight>(), 1);
+                }
+            }
+        }
+    }
+}
+#endif
+
+#ifdef XDNA2_UNIFIED_WEIGHTS
+constexpr unsigned WeightChunkBytes = 512;
+constexpr unsigned Q4WeightWords = Q4_XDNA2_TILE_BYTES / sizeof(uint32_t);
+static_assert(aie::block_vector<bfp16ebs8, 64>::memory_bytes() * 64 == FpWeightTileBytes);
+static_assert(Q4_XDNA2_TILE_BYTES == 5 * WeightChunkBytes);
+static_assert(FpWeightTileBytes == 9 * WeightChunkBytes);
+
+extern "C" void xdna2_copy_weight_chunk(const uint8_t * src, uint32_t * workspace, int32_t chunk) {
+    auto * dst = reinterpret_cast<uint8_t *>(workspace) + chunk * WeightChunkBytes;
+    for (unsigned i = 0; i < WeightChunkBytes; i += 64) {
+        aie::store_v(dst + i, aie::load_v<64>(src + i));
+    }
+}
+
+extern "C" void xdna2_prepare_unified(uint32_t * workspace, uint32_t mode) {
+    auto * packed = workspace + Q4WeightWords;
+    if (mode == XDNA2_WEIGHT_MODE_BFP16) {
+        packed[FpWeightTileBytes / sizeof(uint32_t)] = 1;
+        return;
+    }
+    q4_xdna2_gemm_prepare_bfp16(reinterpret_cast<const q4_xdna2_tile_t *>(workspace), packed);
+}
+
+extern "C" void xdna2_gemm_unified_16x64(
+    const uint8_t * a, const uint32_t * workspace, float * c, int32_t row
+) {
+    q4_xdna2_gemm_stream_16x64(a, workspace + Q4WeightWords, c, row);
+}
+#endif
 #endif

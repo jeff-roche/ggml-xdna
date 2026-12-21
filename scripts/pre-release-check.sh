@@ -1,43 +1,66 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+repo=$PWD
+# shellcheck source=scripts/release/hardware-checks.sh
+source scripts/release/hardware-checks.sh
 
-bin=build/llama.cpp/bin
-model="${GEMMA_MODEL:-"$HOME/.cache/ggml-xdna/models/gemma-4-E2B-it-Q4_K_M.gguf"}"
-corpus=${WIKITEXT2_FILE:?Set WIKITEXT2_FILE to the WikiText-2 wiki.test.raw file}
-[[ -f $corpus && -f $model ]]
-catalog=xdna2-m256-4x8-bfp16
-sums="$PWD/assets/kernels/$catalog/SHA256SUMS"
-default_source="$HOME/.cache/ggml-xdna/kernels/$catalog"
-if [[ ! -d $default_source ]]; then
-    default_source="$HOME/.cache/ggml-xdna/kernels/wp08-m256-runtime"
-fi
-kernel_source=${XDNA_KERNEL_SOURCE:-"$default_source"}
-test_rust=
-logs=$(mktemp -d)
-trap 'if [[ -n $test_rust ]]; then wait "$test_rust" || true; fi; echo "Logs: $logs"' EXIT
+model=${GEMMA_MODEL:-"$HOME/.cache/ggml-xdna/models/gemma-4-E2B-it-Q4_K_M.gguf"}
+corpus=${WIKITEXT2_FILE:-"$HOME/.cache/ggml-xdna/wp06-evidence/dependencies/wiki.test.raw"}
+[[ -f $corpus && -f $model ]] || { echo 'Set GEMMA_MODEL and WIKITEXT2_FILE to the validated local fixtures.' >&2; exit 2; }
+build=$(realpath -m "${LLAMA_BUILD_DIR:-build/pre-release-llama}")
+bin="$build/bin"
+logs=$(mktemp -d "${TMPDIR:-/tmp}/ggml-xdna-pre-release.XXXXXX")
+trap 'echo "Logs: $logs"' EXIT
+
+bash scripts/check-patches.sh
 just test-rust > "$logs/rust.log" 2>&1 &
-test_rust=$!
+rust=$!
+cargo fmt --all --check > "$logs/fmt.log" 2>&1 &
+fmt=$!
+cargo clippy --workspace --all-targets --locked -- -D warnings > "$logs/clippy.log" 2>&1 &
+clippy=$!
+failed=0
+for job in "$rust" "$fmt" "$clippy"; do wait "$job" || failed=1; done
+(( failed == 0 )) || { cat "$logs/"{rust,fmt,clippy}.log >&2; exit 1; }
+grep -F 'test result:' "$logs/rust.log"
+echo "Formatting and workspace clippy passed."
 
+LLAMA_BUILD_DIR="$build" bash scripts/build-release.sh > "$logs/build.log" 2>&1
+install -m 755 target/release/libggml_xdna.so "$bin/libggml-xdna.so"
+install -m 755 target/release/xdna-ctl "$bin/xdna-ctl"
+for catalog in wp08-m256-runtime bfp16-4x8; do
+    dest="$build/share/ggml-xdna/kernels/$catalog"
+    bash scripts/fetch-kernels.sh "$dest" "$catalog"
+    (cd "$dest" && sha256sum --check "$repo/assets/kernels/$catalog/SHA256SUMS")
+done
+
+env -u GGML_XDNA_KERNEL_DIR "$bin/xdna-ctl" status | tee "$logs/status-before.log"
+grep -qx 'Power mode: TURBO (4)' "$logs/status-before.log"
+grep -qx 'Auto-PDI readiness: ready for Q4_K/Q4_0 and Q8_0' "$logs/status-before.log"
 for spec in 'MUL_MAT 3013' 'MUL_MAT_ID 1728'; do
     read -r op expected <<< "$spec"
     GGML_XDNA_DISABLE_SHARED=1 "$bin/test-backend-ops" -b Vulkan0 -o "$op" > "$logs/$op.log" 2>&1
-    grep -a "$expected/$expected tests passed" "$logs/$op.log"
+    grep -aF "$expected/$expected tests passed" "$logs/$op.log"
 done
-since="@$(date +%s)"
-if ! GGML_XDNA_KERNEL_DIR=auto GGML_XDNA_MAX_BO_GB=18 GGML_XDNA_TRACE=1 \
-    timeout -k 5s 300s "$bin/llama-perplexity" -dev Vulkan0 -ngl 999 -lm mmap \
-        -m "$model" -f "$corpus" -c 512 -b 512 -ub 512 --chunks 20 --no-warmup \
-        > "$logs/ppl.log" 2>&1 ||
-    grep -aiE 'wait_error=|timeout|watchdog triggered|\[ggml-xdna\].*(using Vulkan|fallback)' "$logs/ppl.log"; then
-    journalctl -k --since "$since" --no-pager > "$logs/kernel.log" 2>&1 || true
-    exit 1
-fi
-grep -aF '[20]185.8600,' "$logs/ppl.log"
-grep -aqF '[ggml-xdna] NPU prefill' "$logs/ppl.log"
-(cd "$kernel_source" && sha256sum --check "$sums")
+
+compile_dispatch_trace "$logs/trace.so"
+native=(env -i PATH="$PATH" HOME="$HOME" GGML_XDNA_TRACE=1 LD_PRELOAD="$logs/trace.so")
+guard_release_run "$logs/ppl" "${native[@]}" "$bin/llama-perplexity" -dev Vulkan0 -ngl 999 -lm mmap \
+    -m "$model" -f "$corpus" -t 8 -c 512 -b 512 -ub 512 --chunks 20 --no-warmup
+grep -aoF '[20]185.8600,' "$logs/ppl/stdout.log"
+check_native_dispatch "$logs/ppl/stderr.log" wp08-m256-runtime
+
+# llama-bench runs a warmup before the two measured prompt repetitions.
+guard_release_run "$logs/handoff" "${native[@]}" "$bin/llama-bench" -dev Vulkan0 -ngl 999 -lm mmap \
+    -m "$model" -t 8 -b 512 -ub 512 -p 1024 -n 0 -r 2
+check_native_dispatch "$logs/handoff/stderr.log" wp08-m256-runtime
+awk -F 'xdna-ioctl: handoff_ns=' 'NF == 2 { ns=$2 }
+    END { if (!ns || ns >= 5000000) exit 1; printf "Final warm NPU-to-Vulkan handoff: %.6f ms\n", ns/1000000 }' \
+    "$logs/handoff/stderr.log"
+
 git diff --check
 git -C third_party/llama.cpp diff --check
-wait "$test_rust"
-test_rust=
-grep -F 'test result:' "$logs/rust.log"
+env -u GGML_XDNA_KERNEL_DIR "$bin/xdna-ctl" status | tee "$logs/status-after.log"
+grep -qx 'Power mode: TURBO (4)' "$logs/status-after.log"
+echo "Pre-release checks passed."

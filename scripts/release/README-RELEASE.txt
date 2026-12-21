@@ -1,4 +1,4 @@
-ggml-xdna for Linux x86_64
+ggml-xdna @VERSION@ for Linux x86_64
 
 Install to /usr/local from this verified, extracted release: sudo -- ./install.sh
 For a user-only install, run PREFIX="$HOME/.local" ./install.sh instead.
@@ -14,8 +14,11 @@ Update just xdna-ctl system-wide: sudo -- /usr/local/bin/xdna-ctl update
 For a user-only install, run xdna-ctl update without sudo.
 Install a new release archive to upgrade llama.cpp, libraries, or kernels.
 
-The bundled tools use the verified xdna2-m256-4x8-bfp16 catalog by default. An explicit
-GGML_XDNA_KERNEL_DIR overrides discovery; an empty value disables NPU dispatch.
+The loader selects wp08-m256-runtime for eligible Q4_K/Q4_0 dense weights and
+bfp16-4x8 for dominant Q8_0 dense models. MoE models default to Vulkan.
+xdna-ctl doctor verifies both bundled catalogs. No environment settings are needed.
+An explicit GGML_XDNA_KERNEL_DIR selects another catalog; an empty value disables
+NPU dispatch. Q2 and unified experimental catalogs are built separately from source.
 The host must provide glibc 2.39 or newer, the Vulkan loader, Mesa RADV,
 libstdc++, libgomp, OpenSSL 3 and zlib.
 Inference uses the in-tree amdxdna driver and does not require AMD XRT.

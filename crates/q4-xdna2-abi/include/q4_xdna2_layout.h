@@ -52,6 +52,19 @@
 
 #define Q4_XDNA2_ACTIVATION_BF16_BYTES 8192
 
+#define BFP16_XDNA2_TILE_BYTES 4608
+
+#define Q2_XDNA2_TILE_BYTES 1536
+
+/**
+ * Weight modes carried in the second reserved word of the GEMM control header.
+ */
+#define XDNA2_WEIGHT_MODE_Q4 0
+
+#define XDNA2_WEIGHT_MODE_BFP16 1
+
+#define XDNA2_WEIGHT_MODE_Q2 2
+
 /**
  * Version of the runtime-shaped GEMM instruction template and control block.
  */
@@ -146,6 +159,13 @@
  */
 #define XDNA_VK_FLAG_NPU_MAPPABLE (1 << 1)
 
+/**
+ * Flag bit 2: tensor weights are repacked into `BFP16_XDNA2` super-tiles.
+ */
+#define XDNA_VK_FLAG_BFP16_XDNA2 (1 << 2)
+
+#define XDNA_VK_FLAG_Q2_XDNA2 (1 << 3)
+
 #define Q4_XDNA2_ACTIVATION_ROW_BYTES 80
 
 /**
@@ -205,6 +225,26 @@ typedef struct q4_xdna2_bfp16_block_t {
 typedef struct q4_xdna2_bfp16_activation_tile_t {
     struct q4_xdna2_bfp16_block_t blocks[512];
 } q4_xdna2_bfp16_activation_tile_t;
+
+/**
+ * One tile in the native four-strip weight order:
+ * [16-row strip][8-column K block][8-row half-strip][row within half-strip].
+ * Super-tiles use the same N-major, K-minor order as Q4_XDNA2.
+ */
+typedef struct Q4_XDNA2_ALIGNED(256) bfp16_xdna2_tile_t {
+    struct q4_xdna2_bfp16_block_t blocks[512];
+} bfp16_xdna2_tile_t;
+
+/**
+ * A 64x64 affine tile, ordered by N tile then K tile. Each 16-column
+ * group stores one little-endian quant word and one coefficient byte per row.
+ * The low and high halves of each factor word are the original f16 d and dmin.
+ */
+typedef struct Q4_XDNA2_ALIGNED(256) q2_xdna2_tile_t {
+    uint32_t quants[256];
+    uint8_t coefficients[256];
+    uint32_t factors[64];
+} q2_xdna2_tile_t;
 
 typedef struct q4_xdna2_bf16_activation_tile_t {
     uint16_t values[Q4_XDNA2_ACTIVATION_TILE_VALUES];

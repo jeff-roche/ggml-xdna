@@ -8,6 +8,7 @@ use q4_xdna2_abi::{
     Q4_XDNA2_SWIGLU_WIDTH, Q4_XDNA2_TILE_BYTES, Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_M, Q4_XDNA2_TILE_N,
 };
 
+pub use crate::dma_patch::ArrayWeights;
 use crate::dma_patch::{RuntimeDma, RuntimeGemmShape};
 use crate::{sys, BoInfo, DrmSyncobj, MmapRegion, Result, XdnaDevice, XdnaError};
 
@@ -21,7 +22,16 @@ pub fn array_transaction_limits(
     columns: u32,
     format: ActivationFormat,
 ) -> Result<(usize, usize)> {
-    let dma = RuntimeDma::array(instructions, columns, format)?;
+    array_transaction_limits_for_weights(instructions, columns, format, ArrayWeights::Q4)
+}
+
+pub fn array_transaction_limits_for_weights(
+    instructions: &[u8],
+    columns: u32,
+    format: ActivationFormat,
+    weights: ArrayWeights,
+) -> Result<(usize, usize)> {
+    let dma = RuntimeDma::array_for_weights(instructions, columns, format, weights)?;
     let tiles = dma.token_tiles_per_block();
     let ops = u32::from_le_bytes(instructions[8..12].try_into().unwrap()) as usize;
     Ok((tiles, ops * MAX_RUNTIME_GEMM_BLOCKS.div_ceil(tiles)))
@@ -433,6 +443,34 @@ impl GemmKernel {
         )
     }
 
+    /// Load a unified 4x8 four-strip PDI and its Q4-geometry DMA template.
+    /// The PDI interprets the second reserved control word as a weight mode.
+    pub fn with_unified_array_heap(
+        heap: Arc<GemmHeap>,
+        pdi: &[u8],
+        instructions: &[u8],
+    ) -> Result<Self> {
+        Self::with_specialized_array_heap(heap, pdi, instructions, ArrayWeights::Unified)
+    }
+
+    pub fn with_specialized_array_heap(
+        heap: Arc<GemmHeap>,
+        pdi: &[u8],
+        instructions: &[u8],
+        weights: ArrayWeights,
+    ) -> Result<Self> {
+        let dma = RuntimeDma::array_for_weights(instructions, 8, ActivationFormat::Bfp16, weights)?;
+        Self::configure(
+            heap,
+            Geometry::Runtime(dma),
+            8,
+            pdi,
+            instructions,
+            None,
+            None,
+        )
+    }
+
     fn configure(
         heap: Arc<GemmHeap>,
         geometry: Geometry,
@@ -575,8 +613,8 @@ impl GemmKernel {
     /// Dispatch consecutive 64-token blocks with one KMQ command.
     ///
     /// # Safety
-    /// Each group of `token_tiles_per_block()` activation tiles begins with a shape
-    /// header. A partial group contains only its remaining tiles. `blocks` counts 64-token tiles.
+    /// Each group begins with a shape header and starts on a
+    /// [`RuntimeGemmShape::activation_group_stride`] boundary. `blocks` counts 64-token tiles.
     /// All bindings must remain valid and synchronized as for `dispatch`.
     pub unsafe fn dispatch_runtime_batch(
         &mut self,
@@ -705,7 +743,7 @@ impl GemmKernel {
             Dispatch::Projection(Some((shape, blocks))) => (
                 blocks.div_ceil(token_tiles),
                 [
-                    shape.activation_bo_bytes() * token_tiles,
+                    shape.activation_group_stride(token_tiles),
                     0,
                     shape.output_bytes * token_tiles,
                 ],

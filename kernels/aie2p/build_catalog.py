@@ -58,7 +58,7 @@ def read_layout_constants(abi_include: pathlib.Path) -> dict[str, int]:
     for line in (abi_include / "q4_xdna2_layout.h").read_text().splitlines():
         parts = line.split()
         if (len(parts) == 3 and parts[0] == "#define"
-                and parts[1].startswith("Q4_XDNA2_") and parts[2][0].isdigit()):
+                and parts[1].startswith(("Q4_XDNA2_", "Q2_XDNA2_")) and parts[2][0].isdigit()):
             constants[parts[1]] = int(parts[2].rstrip("uUlL"), 0)
     return constants
 
@@ -158,24 +158,28 @@ def verify_kernel_accuracy(so_path: pathlib.Path, layout: dict[str, int]):
 
 def compile_artifact(stage, stem, k_dim, n_dim, activation_bytes, kernel_obj, peano_root, control_bytes=0,
                      rms_obj=None, rms_width=0, row_bytes=0, swiglu_width=0, swiglu_hidden=0, timing_words=0,
-                     m_dim=TILE_M, array_columns=0, profile_phases=False, compute_mode="int8", token_tiles=1):
+                     m_dim=TILE_M, array_columns=0, profile_phases=False, compute_mode="int8", token_tiles=1,
+                     weight_mode="q4", q2_tile_bytes=None):
     mlir = stage / f"{stem}.mlir"
     xclbin = stage / f"{stem}.xclbin"
     insts_name = f"{stem}.{{0}}.insts.bin" if rms_obj else f"{stem}.insts.bin"
     if array_columns:
         from q4_xdna2_array import build_array_mlir
         mlir.write_text(build_array_mlir(m_dim, k_dim, n_dim, array_columns, activation_bytes,
-                                        kernel_obj.name, token_tiles))
+                                         kernel_obj.name, token_tiles, weight_mode, q2_tile_bytes))
     else:
         mlir.write_text(build_q4_xdna2_gemm_mlir(
             k_dim, activation_bytes, kernel_obj.name, n_dim, control_bytes,
             rms_obj.name if rms_obj else None, rms_width, row_bytes, swiglu_width, swiglu_hidden,
             timing_words, profile_phases, compute_mode,
         ))
+    compile_dir = stage / stem
+    audit = weight_mode in ("q2", "bfp16")
     subprocess.run([
         "aiecc", f"--peano={peano_root}", "--get-xclbin", "--get-npu-insts",
+        *(["--dump-intermediates"] if audit else []),
         f"--xclbin-name={xclbin.name}", f"--npu-insts-name={insts_name}",
-        f"--output-dir={stage}", f"--tmpdir={stage / stem}", mlir.name,
+        f"--output-dir={stage}", f"--tmpdir={compile_dir}", mlir.name,
     ], cwd=stage, check=True)
     with xclbin.open("rb") as image:
         if image.read(8) != b"xclbin2\0":
@@ -203,6 +207,19 @@ def compile_artifact(stage, stem, k_dim, n_dim, activation_bytes, kernel_obj, pe
         raise RuntimeError(f"Empty PDI: {pdi}")
     print(f"[IRON] Built {stem} ({xclbin.stat().st_size} byte xclbin, {insts_size} byte instructions)", flush=True)
     files = [mlir, xclbin, insts, pdi]
+    if audit:
+        addresses = stage / "input_with_addresses.mlir"
+        addresses.write_bytes((compile_dir / addresses.name).read_bytes())
+        elfs = sorted(compile_dir.glob("elfs_main_core_*/*.elf"))
+        if len(elfs) != 32:
+            raise RuntimeError(f"Expected 32 worker ELFs, found {len(elfs)}")
+        elf_sizes = stage / "elf-size.log"
+        disassembly = stage / "elf-disassembly.log"
+        with elf_sizes.open("w") as log:
+            subprocess.run(["llvm-size", *elfs], stdout=log, check=True)
+        with disassembly.open("w") as log:
+            subprocess.run(["llvm-objdump", "-dr", elfs[0]], stdout=log, check=True)
+        files.extend([addresses, elf_sizes, disassembly])
     entry = {
         "columns": int(partition["partition"]["column_width"]), "mlir": mlir.name,
         "xclbin": xclbin.name, "insts": insts.name, "pdi": pdi.name,
@@ -220,6 +237,10 @@ def compile_artifact(stage, stem, k_dim, n_dim, activation_bytes, kernel_obj, pe
         entry["pair_tokens"] = True
     elif token_tiles == 4:
         entry["token_tiles"] = token_tiles
+    if weight_mode != "q4":
+        entry["weight_mode"] = weight_mode
+        if weight_mode == "q2":
+            entry["weight_tile_bytes"] = q2_tile_bytes
     if rms_insts:
         files.append(rms_insts)
         entry["rmsnorm"] = {"width": rms_width, "insts": rms_insts.name}
@@ -233,7 +254,7 @@ def compile_artifact(stage, stem, k_dim, n_dim, activation_bytes, kernel_obj, pe
 def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed: bool = False,
                   include_rms: bool = False, include_swiglu: bool = False, single_tile: bool = False,
                   array_columns: int = 0, profile_phases: bool = False, epilogue: str = "compensated",
-                  compute_mode: str = "int8", token_tiles: int = 1):
+                  compute_mode: str = "int8", token_tiles: int = 1, weight_mode: str = "q4"):
     layout = read_layout_constants(abi_include)
     kernel_cc = pathlib.Path(__file__).resolve().parent / "q4_xdna2_gemm_kernel.cc"
     clang = find_peano_clang()
@@ -263,6 +284,13 @@ def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed
             compile_flags.append("-DQ4_XDNA2_PAIR_TOKENS")
         if token_tiles == 4:
             compile_flags.append("-DQ4_XDNA2_QUAD_TOKENS")
+        mode_define = {
+            "unified": "XDNA2_UNIFIED_WEIGHTS",
+            "q2": "Q2_XDNA2_NATIVE_WEIGHTS",
+            "bfp16": "BFP16_XDNA2_NATIVE_WEIGHTS",
+        }.get(weight_mode)
+        if mode_define:
+            compile_flags.append(f"-D{mode_define}")
         subprocess.run([*compile_flags, "-c", str(kernel_cc), "-o", str(kernel_obj)], check=True)
         print(f"[Peano] Compiled AIE2P kernel object: {kernel_obj.name}", flush=True)
 
@@ -288,6 +316,8 @@ def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed
             shapes = [(k, n) for k, n in ARRAY_SHAPES if n % (array_columns * TILE_N) == 0]
             if token_tiles == 4:
                 shapes.extend([(6656, 19968), (19968, 6656)])
+                if array_columns == 4:
+                    shapes.extend([(2048, 768), (768, 2048)])
         rms_obj = None
         if include_rms:
             rms_obj = stage / "q4_xdna2_rmsnorm.o"
@@ -304,7 +334,8 @@ def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed
                 layout["Q4_XDNA2_SWIGLU_WIDTH"] if include_swiglu else 0,
                 layout["Q4_XDNA2_SWIGLU_HIDDEN"] if include_swiglu else 0,
                 m_dim=token_tiles * TILE_M,
-                array_columns=array_columns, token_tiles=token_tiles,
+                array_columns=array_columns, token_tiles=token_tiles, weight_mode=weight_mode,
+                q2_tile_bytes=layout.get("Q2_XDNA2_TILE_BYTES"),
             )
             entry.update(version=layout["Q4_XDNA2_GEMM_RUNTIME_VERSION"], k=reference_k, n=reference_n)
             if rms_obj:
@@ -357,6 +388,9 @@ def main():
     reuse.add_argument("--quad-tokens", action="store_true", help="Reuse weights across four BFP16 token tiles")
     parser.add_argument("--rmsnorm", action="store_true", help="Include the fused RMSNorm input path")
     parser.add_argument("--swiglu", action="store_true", help="Include the MemTile SwiGLU path and RMSNorm")
+    parser.add_argument("--unified-weights", action="store_true", help="Build the experimental Q4/BFP16 runtime catalog")
+    parser.add_argument("--weight-mode", choices=["q4", "q2", "bfp16"], default="q4",
+                        help="Build a specialized Q4, Q2, or BFP16 weight catalog")
     args = parser.parse_args()
     fixed = args.legacy_fixed or args.single_tile or bool(args.array_columns)
     if (fixed or args.runtime_array) and (args.rmsnorm or args.swiglu):
@@ -380,12 +414,19 @@ def main():
         token_tiles = 1
     if token_tiles > 1 and (not array_columns or args.compute_mode != "bfp16"):
         parser.error("--pair-tokens and --quad-tokens require a BFP16 array")
+    if args.unified_weights and args.weight_mode != "q4":
+        parser.error("--unified-weights cannot be combined with a specialized weight mode")
+    weight_mode = "unified" if args.unified_weights else args.weight_mode
+    if weight_mode != "q4" and (fixed or (array_columns, token_tiles) != (8, 4)):
+        parser.error("Specialized weight modes require the runtime 4x8 four-strip BFP16 array")
 
     out_dir = args.out_dir.resolve()
+    if weight_mode != "q4":
+        out_dir = out_dir / f"{weight_mode}-4x8"
     out_dir.mkdir(parents=True, exist_ok=True)
     build_catalog(out_dir, args.abi_include.resolve(), fixed, args.rmsnorm or args.swiglu, args.swiglu,
                   args.single_tile, array_columns, args.profile_phases,
-                   args.epilogue, args.compute_mode, token_tiles)
+                  args.epilogue, args.compute_mode, token_tiles, weight_mode)
 
 
 if __name__ == "__main__":

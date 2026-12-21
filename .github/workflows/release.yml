@@ -25,33 +25,37 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential ca-certificates cmake curl git ninja-build libclang-dev pkg-config \
-            libvulkan-dev glslc libssl-dev zlib1g-dev patchelf
+            libvulkan-dev glslc libssl-dev zlib1g-dev patchelf clang lld python3-venv
           curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - name: Verify the release catalog and compile on glibc 2.39
+          fetch-depth: 0
+      - name: Verify both release catalogs and compile on glibc 2.39
         run: |
-          bash scripts/fetch-kernels.sh "$RUNNER_TEMP/xdna2-m256-4x8-bfp16"
+          for catalog in wp08-m256-runtime bfp16-4x8; do
+            bash scripts/fetch-kernels.sh "$RUNNER_TEMP/kernels/$catalog" "$catalog"
+            (cd "$RUNNER_TEMP/kernels/$catalog" && sha256sum --check "$GITHUB_WORKSPACE/assets/kernels/$catalog/SHA256SUMS")
+          done
           bash scripts/build-release.sh
       - name: Package and smoke-test install
         env:
           DRY_RUN: ${{ inputs.dry_run }}
-          XDNA_KERNEL_SOURCE: ${{ runner.temp }}/xdna2-m256-4x8-bfp16
         run: |
           version=$GITHUB_REF_NAME
           if [[ $GITHUB_REF_TYPE != tag ]]; then
             [[ $DRY_RUN == true ]] || { echo 'Select a version tag to publish.' >&2; exit 1; }
             version=v0.0.0-dry-run
           fi
-          bash scripts/package-release.sh "$version"
+          XDNA_KERNEL_ROOT="$RUNNER_TEMP/kernels" bash scripts/package-release.sh "$version"
           (cd dist && sha256sum --check SHA256SUMS)
           bash scripts/smoke-install.sh "dist/ggml-xdna-$version-linux-x86_64.tar.gz"
       - uses: softprops/action-gh-release@v3
         if: github.ref_type == 'tag' && (github.event_name == 'push' || !inputs.dry_run)
         with:
           generate_release_notes: true
+          body_path: ${{ github.ref_name == 'v0.8.0' && 'docs/RELEASE-NOTES-v0.8.0.md' || '' }}
           fail_on_unmatched_files: true
           files: |
             dist/ggml-xdna-*.tar.gz

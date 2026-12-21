@@ -1,5 +1,3 @@
-use q4_xdna2_abi::Q4Xdna2Tile;
-
 #[derive(Clone, Copy)]
 pub(crate) struct CacheFlush {
     line_bytes: usize,
@@ -28,7 +26,7 @@ impl CacheFlush {
     }
 
     #[inline]
-    pub(crate) fn tile(self, tile: &Q4Xdna2Tile) {
+    pub(crate) fn tile<T>(self, tile: &T) {
         #[cfg(target_arch = "x86_64")]
         unsafe {
             let base = std::ptr::from_ref(tile).cast::<u8>();

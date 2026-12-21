@@ -19,6 +19,9 @@ kernels/aie2p/**/*.mlir.out
 kernels/aie2p/build/
 kernels/aie2p/__pycache__/
 assets/kernels/**/*.o
+# Release manifests are tracked; catalog payloads are staged locally or built in CI.
+/assets/kernels/bfp16-4x8/catalog.json
+/assets/kernels/wp08-m256-runtime/catalog.json
 
 # Model weights & pre-repacked weight caches
 *.gguf

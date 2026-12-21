@@ -26,13 +26,16 @@ Completion suggests subcommands, power modes, and GGUF paths from your inventory
 
 ## Run llama.cpp directly
 
-Run these commands with the bundled executables on `PATH`, or prefix each executable with `/usr/local/bin/` for a system-wide install or `~/.local/bin/` for a user-only install. Replace `model-Q4_K_M.gguf` with your local GGUF.
+After [installing the v0.8.0 bundle](../installation/), run `xdna-ctl doctor` and check both catalog lines. Use the bundled executables on `PATH`, or prefix each with `/usr/local/bin/` or `~/.local/bin/`. Substitute your local GGUF paths.
 
 ```sh
 llama-cli -dev Vulkan0 -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0 -m model-Q4_K_M.gguf
+llama-cli -dev Vulkan0 -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0 -m Qwen_Qwen3-14B-Q8_0.gguf
 llama-server -dev Vulkan0 -ngl 99 -b 512 -ub 512 --jinja --alias local-model --host 127.0.0.1 --port 8080 -m model-Q4_K_M.gguf
 llama-bench -dev Vulkan0 -ngl 99 -b 512 -ub 512 -m model-Q4_K_M.gguf -p 512,2048 -n 128
 ```
+
+The first model selects `wp08-m256-runtime`; the Q8_0 model selects `bfp16-4x8`. Both use Vulkan for decode.
 
 `-b` sets the logical batch; `-ub` sets the physical microbatch presented to the backend. The `M=256` runtime reuses each weight tile over four 64-token strips. `-ub 512` keeps the microbatch large enough to use that reuse and matches the [published methodology](../../benchmarks/dense-matrix/).
 

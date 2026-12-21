@@ -1,8 +1,10 @@
 //! Streaming, parallelized GGUF (`Q4_0` / `Q4_K`) -> `Q4_XDNA2` weight repacker
 //! with zero RAM duplication (`madvise(..., MADV_DONTNEED)`) and optional `.q4x` disk cache.
 
+pub mod bfp16;
 pub mod cache;
 mod cache_flush;
+pub mod q2;
 
 use q4_xdna2_abi::{
     group_index, qweight_byte_offset, tile_count, tiles_k, tiles_n, Q4Xdna2Tile, Q4_XDNA2_TILE_K,
@@ -757,6 +759,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_q4_0_repack_with_k_not_aligned_to_q4_k_blocks() {
+        let (n, k) = (512, 192);
+        let src = make_synthetic_q4_0(n, k);
+        let mut tiles = vec![Q4Xdna2Tile::zeroed(); tile_count(n, k)];
+
+        // Keep anonymous test data resident for the byte-for-byte comparison.
+        assert!(unsafe {
+            xdna_repack_q4_0_to_xdna2(
+                src.as_ptr(),
+                src.len(),
+                tiles.as_mut_ptr(),
+                tiles.len(),
+                n,
+                k,
+                false,
+            )
+        });
+
+        let mut round_trip = vec![0; src.len()];
+        unpack_xdna2_to_q4_0(&tiles, &mut round_trip, n, k).unwrap();
+        assert_eq!(round_trip, src);
+        let row_bytes = k / Q4_0_BLOCK_SIZE * Q4_0_BLOCK_BYTES;
+        assert_eq!(
+            max_repack_error(&tiles, &src, row_bytes, k, ref_dequant_q4_0),
+            0.0
+        );
     }
 
     #[test]

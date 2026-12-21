@@ -33,10 +33,101 @@ pub struct Q4Xdna2Bfp16Block {
     pub mantissas: [i8; 8],
 }
 
+impl Q4Xdna2Bfp16Block {
+    /// Quantize a group of eight finite values to the native shared exponent.
+    #[inline]
+    pub fn pack<T: Copy + Into<f32>>(values: &[T; 8]) -> Option<Self> {
+        let max_bits = values
+            .iter()
+            .map(|&value| value.into().to_bits() & 0x7fff_ffff)
+            .max()
+            .unwrap();
+        let exponent = (max_bits >> 23).max(1);
+        if exponent == 255 {
+            return None;
+        }
+        let mantissas = values.map(|value| {
+            let bits = value.into().to_bits();
+            let exp = (bits >> 23) & 255;
+            let significand = (bits & 0x7f_ffff) | (u32::from(exp != 0) << 23);
+            // The signed mantissa has six fractional bits. Round to nearest even.
+            let shift = 17 + exponent - exp.max(1);
+            let rounded = if shift <= 24 {
+                let truncated = significand >> shift;
+                (significand + ((1 << (shift - 1)) - 1) + (truncated & 1)) >> shift
+            } else {
+                0
+            };
+            if bits >> 31 == 0 {
+                rounded.min(127) as i8
+            } else {
+                -(rounded as i16) as i8
+            }
+        });
+        Some(Self {
+            exponent: exponent as u8,
+            mantissas,
+        })
+    }
+}
+
 /// Both v3 layouts use [token block][K block][token lane][K lane].
 #[repr(C)]
 pub struct Q4Xdna2Bfp16ActivationTile {
     pub blocks: [Q4Xdna2Bfp16Block; 512],
+}
+
+/// One tile in the native four-strip weight order:
+/// [16-row strip][8-column K block][8-row half-strip][row within half-strip].
+/// Super-tiles use the same N-major, K-minor order as Q4_XDNA2.
+#[repr(C, align(256))]
+pub struct Bfp16Xdna2Tile {
+    pub blocks: [Q4Xdna2Bfp16Block; 512],
+}
+
+pub const BFP16_XDNA2_TILE_BYTES: usize = 4608;
+
+pub const Q2_XDNA2_TILE_BYTES: usize = 1536;
+
+/// A 64x64 affine tile, ordered by N tile then K tile. Each 16-column
+/// group stores one little-endian quant word and one coefficient byte per row.
+/// The low and high halves of each factor word are the original f16 d and dmin.
+#[repr(C, align(256))]
+pub struct Q2Xdna2Tile {
+    pub quants: [u32; 256],
+    pub coefficients: [u8; 256],
+    pub factors: [u32; 64],
+}
+
+impl Q2Xdna2Tile {
+    pub const fn group_index(row: usize, group: usize) -> usize {
+        group * Q4_XDNA2_TILE_N + row
+    }
+
+    pub fn dequantize(&self, row: usize, column: usize) -> f32 {
+        let group = Self::group_index(row, column / 16);
+        let q = (u32::from_le(self.quants[group]) >> (2 * (column % 16))) & 3;
+        let coefficient = self.coefficients[group];
+        let factors = u32::from_le(self.factors[row]);
+        let scale = f16::from_bits(factors as u16).to_f32() * f32::from(coefficient & 15);
+        let min = f16::from_bits((factors >> 16) as u16).to_f32() * f32::from(coefficient >> 4);
+        scale * q as f32 - min
+    }
+}
+
+const _: () = assert!(size_of::<Q2Xdna2Tile>() == Q2_XDNA2_TILE_BYTES);
+const _: () = assert!(offset_of!(Q2Xdna2Tile, coefficients) == 1024);
+const _: () = assert!(offset_of!(Q2Xdna2Tile, factors) == 1280);
+
+/// Weight modes carried in the second reserved word of the GEMM control header.
+pub const XDNA2_WEIGHT_MODE_Q4: u32 = 0;
+pub const XDNA2_WEIGHT_MODE_BFP16: u32 = 1;
+pub const XDNA2_WEIGHT_MODE_Q2: u32 = 2;
+
+impl Bfp16Xdna2Tile {
+    pub const fn block_index(row: usize, k_block: usize) -> usize {
+        (row / 16 * 8 + k_block) * 16 + row % 16
+    }
 }
 
 #[repr(C)]
@@ -45,6 +136,7 @@ pub struct Q4Xdna2Bf16ActivationTile {
 }
 
 const _: () = assert!(size_of::<Q4Xdna2Bfp16ActivationTile>() == Q4_XDNA2_ACTIVATION_BFP16_BYTES);
+const _: () = assert!(size_of::<Bfp16Xdna2Tile>() == BFP16_XDNA2_TILE_BYTES);
 const _: () = assert!(size_of::<Q4Xdna2Bf16ActivationTile>() == Q4_XDNA2_ACTIVATION_BF16_BYTES);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -104,6 +196,9 @@ pub const XDNA_VK_ABI_VERSION: u32 = 2;
 pub const XDNA_VK_FLAG_Q4_XDNA2: u32 = 1 << 0;
 /// Storage backed by amdxdna shmem pages, usable by the NPU's SVA mappings.
 pub const XDNA_VK_FLAG_NPU_MAPPABLE: u32 = 1 << 1;
+/// Flag bit 2: tensor weights are repacked into `BFP16_XDNA2` super-tiles.
+pub const XDNA_VK_FLAG_BFP16_XDNA2: u32 = 1 << 2;
+pub const XDNA_VK_FLAG_Q2_XDNA2: u32 = 1 << 3;
 
 /// DMA payload for one 64-token by 64-activation block. Metadata is stored as
 /// binary16-rounded Q8_1 scales and scaled sums, widened to FP32 for AIE.

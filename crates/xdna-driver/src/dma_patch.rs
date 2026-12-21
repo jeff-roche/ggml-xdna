@@ -5,8 +5,9 @@
 //! output strides. Lengths and strides in descriptors are shim-DMA words.
 
 use q4_xdna2_abi::{
-    ActivationFormat, Q4Xdna2GemmControl, Q4_XDNA2_ACTIVATION_TILE_BYTES, Q4_XDNA2_TILE_BYTES,
-    Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_M, Q4_XDNA2_TILE_N,
+    ActivationFormat, Q4Xdna2GemmControl, BFP16_XDNA2_TILE_BYTES, Q2_XDNA2_TILE_BYTES,
+    Q4_XDNA2_ACTIVATION_TILE_BYTES, Q4_XDNA2_TILE_BYTES, Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_M,
+    Q4_XDNA2_TILE_N, XDNA2_WEIGHT_MODE_BFP16, XDNA2_WEIGHT_MODE_Q2, XDNA2_WEIGHT_MODE_Q4,
 };
 
 use crate::{Result, XdnaError};
@@ -31,6 +32,36 @@ const ARRAY_LENGTH: usize = 16;
 const ARRAY_QUEUE: usize = 140;
 const ARRAY_OUTPUT_D1: usize = 32;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArrayWeights {
+    Q4,
+    Bfp16,
+    Q2,
+    Unified,
+}
+
+impl ArrayWeights {
+    fn reference_mode(self) -> u32 {
+        match self {
+            Self::Q4 | Self::Unified => XDNA2_WEIGHT_MODE_Q4,
+            Self::Bfp16 => XDNA2_WEIGHT_MODE_BFP16,
+            Self::Q2 => XDNA2_WEIGHT_MODE_Q2,
+        }
+    }
+
+    fn tile_bytes(self) -> usize {
+        weight_tile_bytes(self.reference_mode())
+    }
+}
+
+fn weight_tile_bytes(mode: u32) -> usize {
+    match mode {
+        XDNA2_WEIGHT_MODE_Q2 => Q2_XDNA2_TILE_BYTES,
+        XDNA2_WEIGHT_MODE_BFP16 => BFP16_XDNA2_TILE_BYTES,
+        _ => Q4_XDNA2_TILE_BYTES,
+    }
+}
+
 fn word(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
@@ -40,6 +71,7 @@ pub struct RuntimeGemmShape {
     n_tiles: u32,
     columns: u32,
     format: ActivationFormat,
+    weight_mode: u32,
     pub(crate) activation_bytes: usize,
     pub(crate) weight_bytes: usize,
     pub(crate) output_bytes: usize,
@@ -55,6 +87,27 @@ impl RuntimeGemmShape {
     }
 
     pub fn for_format(k: usize, n: usize, columns: u32, format: ActivationFormat) -> Option<Self> {
+        Self::for_weight_mode(k, n, columns, format, XDNA2_WEIGHT_MODE_Q4)
+    }
+
+    pub fn for_bfp16_weights(k: usize, n: usize) -> Option<Self> {
+        Self::for_weight_mode(k, n, 8, ActivationFormat::Bfp16, XDNA2_WEIGHT_MODE_BFP16)
+    }
+
+    pub fn for_q2_weights(k: usize, n: usize) -> Option<Self> {
+        if !k.is_multiple_of(256) {
+            return None;
+        }
+        Self::for_weight_mode(k, n, 8, ActivationFormat::Bfp16, XDNA2_WEIGHT_MODE_Q2)
+    }
+
+    fn for_weight_mode(
+        k: usize,
+        n: usize,
+        columns: u32,
+        format: ActivationFormat,
+        weight_mode: u32,
+    ) -> Option<Self> {
         if k == 0
             || !k.is_multiple_of(Q4_XDNA2_TILE_K)
             || n == 0
@@ -76,7 +129,7 @@ impl RuntimeGemmShape {
         activation_bytes.checked_add(format.tile_bytes())?;
         let weight_bytes = (k_tiles as usize)
             .checked_mul(n_tiles as usize)?
-            .checked_mul(Q4_XDNA2_TILE_BYTES)?;
+            .checked_mul(weight_tile_bytes(weight_mode))?;
         let output_bytes = n.checked_mul(Q4_XDNA2_TILE_M * 4)?;
         u32::try_from(activation_bytes.max(weight_bytes).max(output_bytes) / 4).ok()?;
         Some(Self {
@@ -84,6 +137,7 @@ impl RuntimeGemmShape {
             n_tiles,
             columns,
             format,
+            weight_mode,
             activation_bytes,
             weight_bytes,
             output_bytes,
@@ -94,16 +148,24 @@ impl RuntimeGemmShape {
         self.activation_bytes + self.format.tile_bytes()
     }
 
+    /// Byte stride between group headers. A group occupies one slot per
+    /// 64-token tile even though it transfers only one control header.
+    pub fn activation_group_stride(&self, token_tiles: usize) -> usize {
+        self.activation_bo_bytes() * token_tiles
+    }
+
     pub fn weight_bytes(&self) -> usize {
         self.weight_bytes
     }
 
     pub fn control(&self) -> Q4Xdna2GemmControl {
+        let mut reserved = [0; 13];
+        reserved[1] = self.weight_mode;
         Q4Xdna2GemmControl {
             k_tiles: self.k_tiles,
             n_tiles: self.n_tiles / self.columns,
             input_layout: 0,
-            reserved: [0; 13],
+            reserved,
         }
     }
 }
@@ -112,6 +174,7 @@ pub(crate) struct RuntimeDma {
     columns: u32,
     format: ActivationFormat,
     token_tiles: usize,
+    weights: ArrayWeights,
 }
 
 impl RuntimeDma {
@@ -141,10 +204,20 @@ impl RuntimeDma {
             columns: 1,
             format: ActivationFormat::Q8_1,
             token_tiles: 1,
+            weights: ArrayWeights::Q4,
         })
     }
 
     pub(crate) fn array(txn: &[u8], columns: u32, format: ActivationFormat) -> Result<Self> {
+        Self::array_for_weights(txn, columns, format, ArrayWeights::Q4)
+    }
+
+    pub(crate) fn array_for_weights(
+        txn: &[u8],
+        columns: u32,
+        format: ActivationFormat,
+        weights: ArrayWeights,
+    ) -> Result<Self> {
         let invalid = || XdnaError::InvalidKernel("unrecognized array GEMM DMA template");
         if !matches!(columns, 4 | 8) {
             return Err(invalid());
@@ -164,11 +237,15 @@ impl RuntimeDma {
             (256, ActivationFormat::Bfp16) => 4,
             _ => return Err(invalid()),
         };
-        let reference = RuntimeGemmShape::for_format(
+        if weights != ArrayWeights::Q4 && (columns != 8 || token_tiles != 4) {
+            return Err(invalid());
+        }
+        let reference = RuntimeGemmShape::for_weight_mode(
             ARRAY_REFERENCE_K,
             ARRAY_REFERENCE_N,
             columns as u32,
             format,
+            weights.reference_mode(),
         )
         .unwrap();
         let stripe = ARRAY_REFERENCE_N / columns;
@@ -232,6 +309,7 @@ impl RuntimeDma {
             columns: columns as u32,
             format,
             token_tiles,
+            weights,
         })
     }
 
@@ -251,7 +329,7 @@ impl RuntimeDma {
             (_, 1) => {
                 let reference_stripe = (ARRAY_REFERENCE_N / Q4_XDNA2_TILE_N / columns)
                     * (ARRAY_REFERENCE_K / Q4_XDNA2_TILE_K)
-                    * Q4_XDNA2_TILE_BYTES;
+                    * self.weights.tile_bytes();
                 reference_offset / reference_stripe as u64 * (shape.weight_bytes / columns) as u64
             }
             (_, 2) => {
@@ -326,6 +404,9 @@ impl RuntimeDma {
     pub(crate) fn supports(&self, shape: &RuntimeGemmShape) -> bool {
         self.columns == shape.columns
             && self.format == shape.format
+            && (shape.weight_mode == self.weights.reference_mode()
+                || (self.weights == ArrayWeights::Unified
+                    && shape.weight_mode == XDNA2_WEIGHT_MODE_BFP16))
             && u32::try_from(shape.activation_bytes / 4 * self.token_tiles).is_ok()
             && u32::try_from(shape.output_bytes / self.columns as usize / 4 * self.token_tiles)
                 .is_ok()
@@ -337,6 +418,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quad_group_stride_matches_padded_control_slots() {
+        let shape = RuntimeGemmShape::for_bfp16_weights(1536, 1024).unwrap();
+        let payload_bytes = 1536 * 256 * 9 / 8;
+        assert_eq!(
+            payload_bytes + ActivationFormat::Bfp16.tile_bytes(),
+            446_976
+        );
+        assert_eq!(shape.activation_group_stride(4), 460_800);
+        assert_eq!(shape.weight_bytes(), 1536 * 1024 * 9 / 8);
+        assert_eq!(shape.control().reserved[1], XDNA2_WEIGHT_MODE_BFP16);
+    }
+
+    #[test]
+    fn unified_dma_patches_native_lengths_without_changing_template_stripe_indices() {
+        let native = RuntimeGemmShape::for_bfp16_weights(5120, 17408).unwrap();
+        let mut dma = RuntimeDma {
+            columns: 8,
+            format: ActivationFormat::Bfp16,
+            token_tiles: 4,
+            weights: ArrayWeights::Q4,
+        };
+        assert!(!dma.supports(&native));
+        dma.weights = ArrayWeights::Unified;
+        assert!(dma.supports(&native));
+        let reference_stripe = 32 * 4 * Q4_XDNA2_TILE_BYTES;
+        assert_eq!(
+            dma.binding_offset(&native, 1, (7 * reference_stripe) as u64),
+            7 * (native.weight_bytes() / 8) as u64
+        );
+        let mut txn = vec![0; 16 + 18 * (ARRAY_TRANSFER_BYTES + ARRAY_WAIT_BYTES)];
+        dma.patch(&mut txn, &native, 4, 0);
+        for i in 0..8 {
+            let at = 16 + (i + 2) * ARRAY_TRANSFER_BYTES + ARRAY_LENGTH;
+            assert_eq!(word(&txn, at), (native.weight_bytes() / 8 / 4) as u32);
+        }
+    }
+
+    #[test]
+    fn specialized_templates_preserve_stripe_indices_and_reject_other_formats() {
+        let q2 = RuntimeGemmShape::for_q2_weights(5120, 17408).unwrap();
+        let bfp16 = RuntimeGemmShape::for_bfp16_weights(5120, 17408).unwrap();
+        let mut dma = RuntimeDma {
+            columns: 8,
+            format: ActivationFormat::Bfp16,
+            token_tiles: 4,
+            weights: ArrayWeights::Q2,
+        };
+        for (weights, accepted, rejected) in [
+            (ArrayWeights::Q2, &q2, &bfp16),
+            (ArrayWeights::Bfp16, &bfp16, &q2),
+        ] {
+            dma.weights = weights;
+            assert!(dma.supports(accepted));
+            assert!(!dma.supports(rejected));
+            let reference_stripe = 32 * 4 * weights.tile_bytes();
+            assert_eq!(
+                dma.binding_offset(accepted, 1, (7 * reference_stripe) as u64),
+                7 * (accepted.weight_bytes() / 8) as u64
+            );
+        }
+        assert!(RuntimeGemmShape::for_q2_weights(64, 512).is_none());
+    }
+
+    #[test]
     fn array_controls_use_per_column_tile_counts() {
         let shape = RuntimeGemmShape::for_columns(5120, 27648, 8).unwrap();
         let control = shape.control();
@@ -346,6 +491,7 @@ mod tests {
             columns: 8,
             format: ActivationFormat::Q8_1,
             token_tiles: 1,
+            weights: ArrayWeights::Q4,
         };
         assert_eq!(dma.binding_offset(&shape, 1, 327_680), 54 * 80 * 2560);
         assert_eq!(dma.binding_offset(&shape, 2, 1024), 54 * 64 * 4);
@@ -363,6 +509,7 @@ mod tests {
                 columns: 8,
                 format,
                 token_tiles: 1,
+                weights: ArrayWeights::Q4,
             };
             assert_eq!(shape.activation_bytes, 32 * format.tile_bytes());
             assert_eq!(shape.activation_bo_bytes(), 33 * format.tile_bytes());
@@ -383,6 +530,7 @@ mod tests {
             columns,
             format,
             token_tiles: 4,
+            weights: ArrayWeights::Q4,
         };
         let group_bytes = (2 + 2 * columns as usize) * (ARRAY_TRANSFER_BYTES + ARRAY_WAIT_BYTES);
         let mut txn = vec![0; 16 + 2 * group_bytes];

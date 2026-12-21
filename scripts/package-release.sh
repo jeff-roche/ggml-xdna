@@ -10,26 +10,29 @@ fi
 
 name="ggml-xdna-$version-linux-x86_64"
 build=${LLAMA_BUILD_DIR:-build/release-llama}
-catalog=xdna2-m256-4x8-bfp16
-default_source="$HOME/.cache/ggml-xdna/kernels/$catalog"
-if [[ ! -d $default_source ]]; then
-    default_source="$HOME/.cache/ggml-xdna/kernels/wp08-m256-runtime"
-fi
-source=${XDNA_KERNEL_SOURCE:-"$default_source"}
-sums="$PWD/assets/kernels/$catalog/SHA256SUMS"
 dist=${DIST_DIR:-dist}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 stage="$work/$name"
-kernels="$stage/share/ggml-xdna/kernels/$catalog"
-mkdir -p "$dist" "$stage/bin" "$stage/lib" "$kernels"
+kernel_root="$stage/share/ggml-xdna/kernels"
+mkdir -p "$dist" "$stage/bin" "$stage/lib" "$kernel_root"
 
-(cd "$source" && sha256sum --check "$sums")
-while read -r _ file; do
-    install -m 644 "$source/$file" "$kernels/$file"
-done < "$sums"
-install -m 644 "$sums" "$kernels/SHA256SUMS"
-(cd "$kernels" && sha256sum --check SHA256SUMS)
+for catalog in wp08-m256-runtime bfp16-4x8; do
+    dest="$kernel_root/$catalog"
+    if [[ -n ${XDNA_KERNEL_ROOT:-} ]]; then
+        source="$XDNA_KERNEL_ROOT/$catalog"
+        sums="$PWD/assets/kernels/$catalog/SHA256SUMS"
+        (cd "$source" && sha256sum --check "$sums")
+        mkdir -p "$dest"
+        while read -r _ file; do
+            install -m 644 "$source/$file" "$dest/$file"
+        done < "$sums"
+        install -m 644 "$sums" "$dest/SHA256SUMS"
+    else
+        bash scripts/fetch-kernels.sh "$dest" "$catalog"
+    fi
+    (cd "$dest" && sha256sum --check SHA256SUMS)
+done
 
 GGML_XDNA_RELEASE_VERSION="$version" cargo build --locked --release -p xdna-ctl
 for tool in llama-cli llama-server llama-bench; do
@@ -52,7 +55,8 @@ for backend in ggml-cpu ggml-vulkan ggml-xdna; do
 done
 
 install -m 755 scripts/release/install.sh scripts/release/uninstall.sh "$stage/"
-install -m 644 LICENSE scripts/release/README-RELEASE.txt "$stage/"
+install -m 644 LICENSE "$stage/"
+sed "s/@VERSION@/$version/g" scripts/release/README-RELEASE.txt > "$stage/README-RELEASE.txt"
 install -m 644 third_party/llama.cpp/LICENSE "$stage/share/ggml-xdna/llama.cpp-LICENSE"
 
 (

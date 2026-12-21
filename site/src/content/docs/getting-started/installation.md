@@ -7,16 +7,16 @@ Use an AMD Ryzen AI system with a 4×8 XDNA 2 array, a Linux kernel with the in-
 
 ## System-wide install
 
-Download the Linux archive and `SHA256SUMS` from the same tag on [Releases](https://github.com/jeff-roche/ggml-xdna/releases). To put the tools in `/usr/local/bin` for ordinary and privileged use, run from the download directory:
+Download the [v0.8.0 Linux archive](https://github.com/jeff-roche/ggml-xdna/releases/download/v0.8.0/ggml-xdna-v0.8.0-linux-x86_64.tar.gz) and its [`SHA256SUMS`](https://github.com/jeff-roche/ggml-xdna/releases/download/v0.8.0/SHA256SUMS). From the download directory:
 
 ```sh
 sha256sum -c SHA256SUMS
-tar -xf ggml-xdna-v0.7.0-linux-x86_64.tar.gz
-sudo env PREFIX=/usr/local ./ggml-xdna-v0.7.0-linux-x86_64/install.sh
+tar -xf ggml-xdna-v0.8.0-linux-x86_64.tar.gz
+sudo env PREFIX=/usr/local ./ggml-xdna-v0.8.0-linux-x86_64/install.sh
 /usr/local/bin/xdna-ctl doctor
 ```
 
-Use the archive name for your tag. The installer checks the internal payload before copying it. Passing `PREFIX=/usr/local` explicitly also works with the original `v0.7.0` installer, which defaulted to `~/.local`. The release tools find the included `share/ggml-xdna/kernels/xdna2-m256-4x8-bfp16` relative to their executable.
+The installer verifies the internal payload and both catalog manifests. `xdna-ctl doctor` should report `wp08-m256-runtime (Q4_K/Q4_0)` and `bfp16-4x8 (Q8_0)` as SHA-256 verified, followed by `Auto-PDI readiness: ready for Q4_K/Q4_0 and Q8_0`. The executables find both under `share/ggml-xdna/kernels/` relative to their installation prefix.
 
 If you are switching from a user-only install, run its `"$HOME/.local/share/ggml-xdna/uninstall.sh"` first so an older copy does not take precedence on your `PATH`.
 

@@ -46,3 +46,11 @@ The tested GGUFs for these two Qwen models were `Qwen3.8-27B-UD-Q4_K_M.gguf` and
 | Qwen2.5-32B-Instruct | 54.809 / 61.186 | 0.5140 / 0.4290 | 1.974 / 1.820 |
 
 Fine-grained MoE experts remain on Vulkan. WP-12 did not meet the indexed decode latency gate and full expert placement exceeded the physical-memory target. WP-13 bypasses dense attention offload by default on MoE models.
+
+## Multi-Quant & Auto-PDI (`Q8_0`, `Q4_0`, `Q2_K`)
+
+These are separate from the banked matrix above.
+
+- **Qwen3-14B Q8_0, auto `bfp16-4x8` vs. stock:** **+15.92%** `pp2048` throughput (**164.529 vs. 141.936 tok/s**) and **14.65% less** PPT energy (**0.1684 vs. 0.1973 J/token**). Decode retained **92.11%** (**2.381 vs. 2.585 tok/s**). Peak PRIME plus reserves was **13.797 GiB**. [WP-17](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp17.md#g17d--load-time-selection-and-model-comparisons)
+- **Nemotron-3.5-Bolt-E4B Q4_0, WP-08:** prefill cosine was **0.999939053** at the default cutoff; decode-step cosines were **0.999908747 / 0.999778152**. Greedy IDs matched exactly: `691, 6984, 528`. [WP-15](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp15.md#bolt-e4b-quality-with-the-existing-wp-08-catalog)
+- **Standalone 4×8 NPU probes:** peak throughput in the measured shape grid was **6.738 TOPS** for BFP16, **5.234 TOPS** for WP-08 Q4, and **3.475 TOPS** for Q2. Q4 keeps its established path and standalone BFP16 passed the Q8_0 model promotion gate. Q2 is opt-in because neither measured model improved `pp2048` throughput or energy. [WP-16](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp16.md#g16a--standalone-m512-and-q4_1) · [WP-17](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp17.md#g17b--standalone-array)

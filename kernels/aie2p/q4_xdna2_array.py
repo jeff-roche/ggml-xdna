@@ -12,7 +12,14 @@ from aie.ir import IndexType, IntegerType
 from q4_xdna2_gemm import Q4_XDNA2_TILE_BYTES, TILE_K, TILE_M, TILE_N
 
 
-def build_array_mlir(m, k, n, columns, activation_tile_bytes, kernel_obj, token_tiles=1):
+def build_array_mlir(m, k, n, columns, activation_tile_bytes, kernel_obj, token_tiles=1,
+                     weight_mode="q4", q2_tile_bytes=None):
+    if weight_mode not in ("q4", "q2", "bfp16", "unified"):
+        raise ValueError(f"Unknown weight mode: {weight_mode}")
+    native_bfp16 = weight_mode == "bfp16"
+    unified = weight_mode == "unified"
+    if weight_mode != "q4" and (columns, token_tiles) != (8, 4):
+        raise ValueError("Specialized weight modes require the 4x8 four-strip array")
     rows = 4
     worker_rows = TILE_M // rows
     k_tiles, n_tiles = k // TILE_K, n // TILE_N
@@ -23,9 +30,16 @@ def build_array_mlir(m, k, n, columns, activation_tile_bytes, kernel_obj, token_
     activation_words = activation_tile_bytes // 4
     activation_tiles = k_tiles * (block_rows // TILE_M)
     block_words = (1 + activation_tiles) * activation_words
-    stripe_bytes = stripe_tiles * k_tiles * Q4_XDNA2_TILE_BYTES
+    weight_tile_bytes = TILE_N * TILE_K * 9 // 8 if native_bfp16 else Q4_XDNA2_TILE_BYTES
+    if weight_mode == "q2":
+        assert q2_tile_bytes and q2_tile_bytes % 4 == 0
+        weight_tile_bytes = q2_tile_bytes
+    stripe_bytes = stripe_tiles * k_tiles * weight_tile_bytes
+    # A chunk divides both native tile sizes. The shim can transfer a contiguous
+    # stripe in either format, and the worker joins five or nine chunks.
+    weight_chunk_bytes = 512 if unified else weight_tile_bytes
     a_type = np.ndarray[(activation_words,), np.dtype[np.int32]]
-    w_type = np.ndarray[(Q4_XDNA2_TILE_BYTES,), np.dtype[np.uint8]]
+    w_type = np.ndarray[(weight_chunk_bytes,), np.dtype[np.uint8]]
     c_type = np.ndarray[(TILE_M * TILE_N,), np.dtype[np.float32]]
     row_type = np.ndarray[(worker_rows * TILE_N,), np.dtype[np.float32]]
 
@@ -87,12 +101,21 @@ def build_array_mlir(m, k, n, columns, activation_tile_bytes, kernel_obj, token_
         kernels.append(Kernel("q4_xdna2_gemm_pair_16x64", kernel_obj,
                               [a_type, a_type, w_type, row_type, row_type, np.int32]))
 
-    def worker_quad(in_a, in_w, out_c, row, space, staged, prepare, update, clear, finalize, emit):
+    def worker_quad(in_a, in_w, out_c, row, space, staged, prepare, update, clear, finalize, emit, copy_chunk=None):
         row = arith.ConstantOp(IntegerType.get_signless(32), row).result
         cfg = in_a.acquire(1)
         ks = arith.index_cast(IndexType.get(), cfg[0])
         ns = arith.index_cast(IndexType.get(), cfg[1])
         extra = cfg[3]
+        if unified:
+            mode = cfg[4]
+            native = mode == 1
+            idx = IndexType.get()
+            q4_chunks = arith.ConstantOp(idx, Q4_XDNA2_TILE_BYTES // weight_chunk_bytes).result
+            bfp_chunks = arith.ConstantOp(idx, TILE_N * TILE_K * 9 // 8 // weight_chunk_bytes).result
+            zero = arith.ConstantOp(idx, 0).result
+            chunk_count = arith.select(native, bfp_chunks, q4_chunks)
+            chunk_start = arith.select(native, q4_chunks, zero)
         in_a.release(1)
         active = [extra > i for i in range(len(staged))]
 
@@ -103,17 +126,30 @@ def build_array_mlir(m, k, n, columns, activation_tile_bytes, kernel_obj, token_
                 with if_(needed):
                     clear(strip)
             for _ in range_(ks):
-                w = in_w.acquire(1)
-                prepare(w, space)
-                in_w.release(1)
+                if unified:
+                    for chunk in range_(chunk_start, chunk_start + chunk_count):
+                        w = in_w.acquire(1)
+                        copy_chunk(w, space, arith.index_cast(IntegerType.get_signless(32), chunk))
+                        in_w.release(1)
+                    prepare(space, mode)
+                    packed = space
+                else:
+                    w = in_w.acquire(1)
+                    packed = w
+                    if not native_bfp16:
+                        prepare(w, space)
+                        in_w.release(1)
+                        packed = space
                 a = in_a.acquire(1)
-                update(a, space, c, row)
+                update(a, packed, c, row)
                 in_a.release(1)
                 for needed, strip in zip(active, staged):
                     with if_(needed):
                         a = in_a.acquire(1)
-                        update(a, space, strip, row)
+                        update(a, packed, strip, row)
                         in_a.release(1)
+                if native_bfp16:
+                    in_w.release(1)
             finalize(c)
             out_c.release(1)
             for needed, strip in zip(active, staged):
@@ -124,16 +160,27 @@ def build_array_mlir(m, k, n, columns, activation_tile_bytes, kernel_obj, token_
 
     if token_tiles == 4:
         # 64x64 BFP16 operands plus a cache-line-sized validity record.
-        workspace_type = np.ndarray[(activation_words + 16,), np.dtype[np.int32]]
-        prepare = Kernel("q4_xdna2_gemm_prepare_bfp16", kernel_obj, [w_type, workspace_type])
-        update = Kernel("q4_xdna2_gemm_stream_16x64", kernel_obj, [a_type, workspace_type, row_type, np.int32])
+        workspace_words = activation_words + 16 + (Q4_XDNA2_TILE_BYTES // 4 if unified else 0)
+        workspace_type = np.ndarray[(workspace_words,), np.dtype[np.int32]]
+        if unified:
+            copy_chunk = Kernel("xdna2_copy_weight_chunk", kernel_obj, [w_type, workspace_type, np.int32])
+            prepare = Kernel("xdna2_prepare_unified", kernel_obj, [workspace_type, np.int32])
+            update = Kernel("xdna2_gemm_unified_16x64", kernel_obj, [a_type, workspace_type, row_type, np.int32])
+        elif native_bfp16:
+            prepare = None
+            update = Kernel("bfp16_xdna2_gemm_stream_16x64", kernel_obj, [a_type, w_type, row_type, np.int32])
+        else:
+            prepare_prefix = "q2" if weight_mode == "q2" else "q4"
+            prepare = Kernel(f"{prepare_prefix}_xdna2_gemm_prepare_bfp16", kernel_obj, [w_type, workspace_type])
+            update = Kernel("q4_xdna2_gemm_stream_16x64", kernel_obj, [a_type, workspace_type, row_type, np.int32])
         emit = Kernel("q4_xdna2_gemm_emit_16x64", kernel_obj, [row_type, row_type])
 
     workers, dma_w, dma_c = [], [], []
     for col in range(columns):
         mem = Tile(col, 1)
         shim = Tile(col, 0)
-        weights = ObjectFifo(w_type, name=f"array_weights_{col}")
+        weight_name = "array_bfp_weights" if native_bfp16 else "array_weights"
+        weights = ObjectFifo(w_type, name=f"{weight_name}_{col}")
         shared_w = weights.cons().forward(tile=mem)
         output = ObjectFifo(c_type, name=f"array_output_{col}")
         output_rows = output.prod().join(
@@ -146,8 +193,10 @@ def build_array_mlir(m, k, n, columns, activation_tile_bytes, kernel_obj, token_
                 # Hold one output FIFO element during reduction, then emit the
                 # remaining 16-row strips from L1 staging after the K loop.
                 args = [shared_a.cons(), shared_w.cons(), c_row.prod(depth=1), r * worker_rows,
-                        Buffer(workspace_type), [Buffer(row_type) for _ in range(3)],
-                        prepare, update, clear, finalize, emit]
+                         None if native_bfp16 else Buffer(workspace_type), [Buffer(row_type) for _ in range(3)],
+                         prepare, update, clear, finalize, emit]
+                if unified:
+                    args.append(copy_chunk)
                 workers.append(Worker(worker_quad, args, tile=Tile(col, r + 2), stack_size=8192))
             else:
                 args = [shared_a.cons(), shared_w.cons(), c_row.prod(), r * worker_rows, *kernels]
@@ -164,10 +213,10 @@ def build_array_mlir(m, k, n, columns, activation_tile_bytes, kernel_obj, token_
         for block, group in TaskGroup.pipelined(m // block_rows, depth=1):
             start = block * block_words
             a_fifo.fill(a, tap=tap(a.shape, start, [1, 1, 1, activation_words], [0, 0, 0, 1]),
-                        wait=True, group=group)
+                         wait=True, group=group)
             a_fifo.fill(a, tap=tap(a.shape, start + activation_words,
                                     [stripe_tiles, 1, 1, activation_tiles * activation_words], [0, 0, 0, 1]),
-                        wait=True, group=group)
+                         wait=True, group=group)
             for col, fifo in enumerate(fifos[:columns]):
                 fifo.fill(w, tap=tap(w.shape, col * stripe_bytes, [1, 1, 1, stripe_bytes], [0, 0, 0, 1]),
                           wait=True, group=group)

@@ -21,7 +21,8 @@ Usage: xdna-ctl <command>
   completions bash                             Print the Bash completion script
   update [--check]                             Update xdna-ctl or check for a newer release
   --version                                    Show this executable's release version";
-const BANKED: &str = include_str!("../../../assets/kernels/xdna2-m256-4x8-bfp16/SHA256SUMS");
+const BANKED: &str = include_str!("../../../assets/kernels/wp08-m256-runtime/SHA256SUMS");
+const BFP16: &str = include_str!("../../../assets/kernels/bfp16-4x8/SHA256SUMS");
 const BASH_COMPLETIONS: &str = include_str!("../completions/xdna-ctl.bash");
 const RELEASE_VERSION: &str = match option_env!("GGML_XDNA_RELEASE_VERSION") {
     Some(version) => version,
@@ -87,9 +88,8 @@ fn doctor_line(ok: bool, check: &str, detail: &str) -> String {
     format!("[{}] {check}: {detail}", if ok { "OK" } else { "FAIL" })
 }
 
-fn resolve() -> Option<PathBuf> {
-    let selection = std::env::var_os("GGML_XDNA_KERNEL_DIR").unwrap_or_else(|| "auto".into());
-    catalog::candidates(&selection).into_iter().find(|path| {
+fn resolve(selection: &OsStr) -> Option<PathBuf> {
+    catalog::candidates(selection).into_iter().find(|path| {
         let Ok(bytes) = fs::read(path.join("catalog.json")) else {
             return false;
         };
@@ -97,7 +97,9 @@ fn resolve() -> Option<PathBuf> {
             return false;
         };
         let runtime = &meta["runtime_gemm"];
-        if selection == "auto" && meta["compute_mode"] != "bfp16" {
+        if selection == "auto"
+            && (meta["compute_mode"] != "bfp16" || runtime.get("weight_mode").is_some())
+        {
             return false;
         }
         !runtime.is_object()
@@ -109,16 +111,13 @@ fn resolve() -> Option<PathBuf> {
     })
 }
 
-fn check_catalog(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let checks = if [catalog::RELEASE_CATALOG, catalog::LEGACY_RELEASE_CATALOG]
-        .into_iter()
-        .any(|name| path.file_name() == Some(OsStr::new(name)))
-    {
-        BANKED
-    } else {
-        // The developer cache can have a newer parametric manifest for the same artifact.
-        BANKED.split_once('\n').expect("banked artifact hashes").1
-    };
+fn check_catalog(path: &Path, checks: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let manifest = path.join("SHA256SUMS");
+    let sums =
+        fs::read_to_string(&manifest).map_err(|err| format!("{}: {err}", manifest.display()))?;
+    if sums != checks {
+        return Err(format!("{} does not match the release manifest", manifest.display()).into());
+    }
     let mut child = Command::new("sha256sum")
         .args(["--check", "--status", "-"])
         .current_dir(path)
@@ -130,9 +129,102 @@ fn check_catalog(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         .expect("piped sha256sum input")
         .write_all(checks.as_bytes())?;
     if !child.wait()?.success() {
-        return Err("Release catalog checksum mismatch".into());
+        return Err(format!("{}: release catalog checksum mismatch", path.display()).into());
     }
     Ok(())
+}
+
+fn promoted_catalogs(candidates: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
+    candidates
+        .iter()
+        .filter(|path| path.ends_with("kernels"))
+        .find_map(|root| {
+            let old_name = root.join(catalog::RELEASE_CATALOG);
+            let banked = if old_name.is_dir() {
+                old_name
+            } else {
+                root.join(catalog::LEGACY_RELEASE_CATALOG)
+            };
+            let bfp16 = root.join("bfp16-4x8");
+            (banked.is_dir() || bfp16.is_dir()).then_some((banked, bfp16))
+        })
+}
+
+fn catalog_checks(candidates: &[PathBuf]) -> [(bool, String); 2] {
+    let (banked, bfp16) = promoted_catalogs(candidates).unzip();
+    [
+        ("wp08-m256-runtime (Q4_K/Q4_0)", banked, BANKED),
+        ("bfp16-4x8 (Q8_0)", bfp16, BFP16),
+    ]
+    .map(|(label, path, sums)| {
+        let result: Result<String, Box<dyn std::error::Error>> = path
+            .ok_or_else(|| "no promoted catalogs found in the kernel search roots".into())
+            .and_then(|path| {
+                if !path.is_dir() {
+                    return Err(format!("catalog not found at {}", path.display()).into());
+                }
+                check_catalog(&path, sums)?;
+                Ok(format!("{} (SHA-256 verified)", path.display()))
+            });
+        match result {
+            Ok(detail) => (true, doctor_line(true, label, &detail)),
+            Err(err) => (false, doctor_line(false, label, &err.to_string())),
+        }
+    })
+}
+
+fn print_catalog_checks(selection: &OsStr) -> bool {
+    let override_ok = if selection.is_empty() {
+        println!("Kernel catalog override: native dispatch disabled");
+        true
+    } else if selection != "auto" {
+        let result = resolve(selection)
+            .ok_or_else(|| {
+                format!(
+                    "{}: catalog or runtime files missing",
+                    selection.to_string_lossy()
+                )
+            })
+            .and_then(|path| {
+                let sums = match path.file_name().and_then(OsStr::to_str) {
+                    Some(catalog::RELEASE_CATALOG | catalog::LEGACY_RELEASE_CATALOG) => BANKED,
+                    Some("bfp16-4x8") => BFP16,
+                    _ => return Ok(format!("{} (custom catalog)", path.display())),
+                };
+                check_catalog(&path, sums).map_err(|err| err.to_string())?;
+                Ok(format!("{} (SHA-256 verified)", path.display()))
+            });
+        match result {
+            Ok(detail) => {
+                println!("{}", doctor_line(true, "Kernel catalog override", &detail));
+                true
+            }
+            Err(detail) => {
+                println!("{}", doctor_line(false, "Kernel catalog override", &detail));
+                false
+            }
+        }
+    } else {
+        true
+    };
+    let checks = catalog_checks(&catalog::candidates(OsStr::new("auto")));
+    for (_, message) in &checks {
+        println!("{message}");
+    }
+    let ready = checks.iter().all(|(ok, _)| *ok);
+    println!(
+        "Auto-PDI readiness: {}",
+        if ready {
+            "ready for Q4_K/Q4_0 and Q8_0"
+        } else {
+            "one or more promoted catalogs unavailable or unverified"
+        }
+    );
+    if selection == "auto" {
+        ready
+    } else {
+        override_ok
+    }
 }
 
 fn radv_device() -> Result<String, Box<dyn std::error::Error>> {
@@ -167,10 +259,14 @@ fn status() -> Result<(), Box<dyn std::error::Error>> {
     let clocks = device.query_clocks()?;
     println!("MP-NPU clock: {}", clock_label(clocks.mp_npu_clock));
     println!("H-Clock: {}", clock_label(clocks.h_clock));
-    println!(
-        "Kernel catalog: {}",
-        resolve().map_or_else(|| "not found".into(), |p| p.display().to_string())
-    );
+    let selection = std::env::var_os("GGML_XDNA_KERNEL_DIR").unwrap_or_else(|| "auto".into());
+    if selection == "auto" {
+        println!(
+            "Kernel catalog: {}",
+            resolve(&selection).map_or_else(|| "not found".into(), |p| p.display().to_string())
+        );
+    }
+    print_catalog_checks(&selection);
     Ok(())
 }
 
@@ -209,15 +305,9 @@ fn doctor() -> bool {
             Ok("amdxdna".into())
         })(),
     );
-    check(
-        "Kernel catalog",
-        (|| {
-            let path = resolve().ok_or("no kernel catalog found")?;
-            check_catalog(&path)?;
-            Ok(format!("{} (SHA-256 verified)", path.display()))
-        })(),
-    );
     check("Vulkan", radv_device());
+    let selection = std::env::var_os("GGML_XDNA_KERNEL_DIR").unwrap_or_else(|| "auto".into());
+    passed &= print_catalog_checks(&selection);
     let platform = fs::read_to_string("/sys/firmware/acpi/platform_profile").unwrap_or_default();
     let tuned = Command::new("tuned-adm")
         .arg("active")
@@ -348,6 +438,48 @@ mod tests {
             doctor_line(false, "Vulkan", "no device"),
             "[FAIL] Vulkan: no device"
         );
+    }
+
+    #[test]
+    fn reports_both_catalogs_and_names_missing_catalogs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("prefix/kernels");
+        let other = temp.path().join("fallback/kernels");
+        let q4 = root.join(catalog::RELEASE_CATALOG);
+        let q8 = root.join("bfp16-4x8");
+        fs::create_dir_all(&q4).unwrap();
+        fs::create_dir_all(other.join("bfp16-4x8")).unwrap();
+        let candidates = vec![q4.clone(), root, other];
+        assert_eq!(promoted_catalogs(&candidates), Some((q4, q8.clone())));
+        let [(_, q4_report), (ready, q8_report)] = catalog_checks(&candidates);
+        assert!(q4_report.contains("wp08-m256-runtime (Q4_K/Q4_0)"));
+        assert!(!ready && q8_report.contains("bfp16-4x8 (Q8_0): catalog not found"));
+        assert!(q8_report.contains("prefix/kernels/bfp16-4x8"));
+
+        fs::create_dir(&q8).unwrap();
+        let [(_, _), (_, q8_report)] = catalog_checks(&candidates);
+        assert!(q8_report.contains("bfp16-4x8/SHA256SUMS"));
+    }
+
+    #[test]
+    fn checks_manifest_against_release_and_verifies_payload() {
+        const SUMS: &str =
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  payload\n";
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("SHA256SUMS"), SUMS).unwrap();
+        let payload = directory.path().join("payload");
+        fs::write(&payload, b"abc").unwrap();
+        assert!(check_catalog(directory.path(), SUMS).is_ok());
+        fs::write(&payload, b"changed").unwrap();
+        assert!(check_catalog(directory.path(), SUMS)
+            .unwrap_err()
+            .to_string()
+            .contains("checksum mismatch"));
+        fs::write(directory.path().join("SHA256SUMS"), "").unwrap();
+        assert!(check_catalog(directory.path(), SUMS)
+            .unwrap_err()
+            .to_string()
+            .contains("release manifest"));
     }
 
     #[test]
