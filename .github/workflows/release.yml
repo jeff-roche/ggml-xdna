@@ -32,6 +32,12 @@ jobs:
         with:
           submodules: recursive
           fetch-depth: 0
+      - name: Verify Git checkout in the release container
+        run: |
+          # Checkout's temporary Git config does not carry over to shell steps.
+          git config --system --add safe.directory "$GITHUB_WORKSPACE"
+          git config --system --add safe.directory "$GITHUB_WORKSPACE/third_party/llama.cpp"
+          bash scripts/check-patches.sh
       - name: Verify both release catalogs and compile on glibc 2.39
         run: |
           for catalog in wp08-m256-runtime bfp16-4x8; do
