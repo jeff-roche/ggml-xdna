@@ -13,6 +13,19 @@ use crate::{sys, BoInfo, DrmSyncobj, MmapRegion, Result, XdnaDevice, XdnaError};
 
 pub const HEAP_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_RUNTIME_GEMM_BLOCKS: usize = 32;
+
+/// Validate the array template and return its token tiles and maximum transaction
+/// operation count. Each shim task group is retired before the next starts.
+pub fn array_transaction_limits(
+    instructions: &[u8],
+    columns: u32,
+    format: ActivationFormat,
+) -> Result<(usize, usize)> {
+    let dma = RuntimeDma::array(instructions, columns, format)?;
+    let tiles = dma.token_tiles_per_block();
+    let ops = u32::from_le_bytes(instructions[8..12].try_into().unwrap()) as usize;
+    Ok((tiles, ops * MAX_RUNTIME_GEMM_BLOCKS.div_ceil(tiles)))
+}
 const TXN_HEADER_BYTES: usize = 16;
 const ERT_START_NPU: u32 = 20;
 const ERT_NEW: u32 = 1;

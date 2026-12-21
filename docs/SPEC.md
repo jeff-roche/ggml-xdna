@@ -53,7 +53,9 @@ Native prefill defaults to BFP16 activation ABI v3 on the 4×8 array. It packs e
 
 `just build-kernels` installs the default catalog under `~/.cache/ggml-xdna/kernels/`. `just bench` sets `GGML_XDNA_KERNEL_DIR=auto` unless the caller supplies a value. Use the same value when invoking `llama.cpp` directly: the plug-in tries the default BFP16 catalog, then the verified `wp05d-runtime-bfp16` catalog under the same directory. Vulkan requires the variable to be present to enable native routing. An explicit catalog path selects another mode; unsetting the variable or setting it to an empty value disables native prefill.
 
-The default BFP16 4×8 catalog reuses each streamed weight tile across up to four 64-token tiles and handles shorter final groups in the same context. It includes the eligible Q4_K feed-forward shapes of Muse-Glimmer 30B. Use `just --set kernel_out_dir PATH build-kernels --runtime-array 8 --pair-tokens` and `GGML_XDNA_KERNEL_DIR=PATH` to select the earlier two-tile kernel explicitly.
+The default BFP16 4×8 catalog reuses each streamed weight tile across up to four 64-token tiles and handles shorter final groups in the same context. With `auto`, the four-strip template uses [parametric shape bounds](../crates/ggml-xdna/catalogs/wp08-m256-shapes.json), including for Muse-Glimmer 30B feed-forward weights. An explicit catalog can declare `shape_policy: "parametric"` with `shape_bounds`; older explicit catalogs use their `entries` list. Set `GGML_XDNA_STRICT_ALLOWLIST=1` to admit only explicitly listed shapes. Use `just --set kernel_out_dir PATH build-kernels --runtime-array 8 --pair-tokens` and `GGML_XDNA_KERNEL_DIR=PATH` to select the earlier two-tile kernel explicitly.
+
+`GGML_XDNA_MIN_WEIGHT_ELEMS` sets the minimum `K * N` for native weight placement (default `8388608`; `0` disables the cutoff). Valid shapes below the threshold use the original quantization and ordinary Vulkan device memory. `GGML_XDNA_MIN_TOKENS` still controls when shared weights can be dispatched to the NPU.
 
 `GGML_XDNA_WATCHDOG=sampled` (default) checks a strided sample in every output row and 64-column tile, including the floating-point kernel's NaN sentinel lanes. Set `full` to check every value or `off` to disable the numerical watchdog. `GGML_XDNA_PROFILE_PREFILL=1` reports packing, shared cache flushes (including lazy weight flushes with older Vulkan builds), BO binding, scratch and instruction sync, DMA patching, watchdog, and trace time.
 
@@ -106,7 +108,7 @@ bool ggml_vk_export_dmabuf(const void* ggml_buffer, xdna_vk_slab_export_t* out);
 ## 5. Scheduler Routing Policy (`libggml-xdna.so`)
 
 Vulkan keeps graph allocation and scheduling ownership and calls `libggml-xdna.so` through the backend registry for eligible nodes. This preserves the existing tensor allocations for downstream Vulkan ops and allows Vulkan to recompute a failed projection in place. Native GEMM eligibility requires:
-1. `op->op == GGML_OP_MUL_MAT` with a catalog entry for K and N, contiguous F32 output, and contiguous F32 activations (F16 is also supported by ABI v3). Kernels process full 64-token blocks; runtime projections can submit up to 32 blocks in one command, subject to activation scratch capacity.
+1. `op->op == GGML_OP_MUL_MAT` with K and N accepted by the catalog's shape and placement policy, contiguous F32 output, and contiguous F32 activations (F16 is also supported by ABI v3). Kernels process full 64-token blocks; runtime projections can submit up to 32 blocks in one command, subject to activation scratch capacity.
 2. `op->src[1]->ne[1] >= min_prefill_tokens` (default `32`, env `GGML_XDNA_MIN_TOKENS`).
 3. `M * N * K >= min_mac_threshold` (default `32768`).
 4. Weights, activations and output reside in XDNA-mappable `Vulkan_XDNA_Shared` buffers; the weight tensor has the `Q4_XDNA2` flag set.

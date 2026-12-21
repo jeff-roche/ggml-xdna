@@ -90,6 +90,10 @@ impl RuntimeGemmShape {
         self.activation_bytes + self.format.tile_bytes()
     }
 
+    pub fn weight_bytes(&self) -> usize {
+        self.weight_bytes
+    }
+
     pub fn control(&self) -> Q4Xdna2GemmControl {
         Q4Xdna2GemmControl {
             k_tiles: self.k_tiles,
@@ -310,6 +314,8 @@ impl RuntimeDma {
         self.columns == shape.columns
             && self.format == shape.format
             && u32::try_from(shape.activation_bytes / 4 * self.token_tiles).is_ok()
+            && u32::try_from(shape.output_bytes / self.columns as usize / 4 * self.token_tiles)
+                .is_ok()
     }
 }
 

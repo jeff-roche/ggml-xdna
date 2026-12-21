@@ -395,6 +395,7 @@ unsafe extern "C" fn xdna_get_proc_address(_reg: sys::ggml_backend_reg_t, name: 
     match CStr::from_ptr(name).to_bytes() {
         b"ggml_xdna_prefill_supports" => native_prefill::supports as *mut c_void,
         b"ggml_xdna_prefill_supports_shape" => native_prefill::supports_shape as *mut c_void,
+        b"ggml_xdna_prefill_supports_weight_shape" => native_prefill::supports_weight_shape as *mut c_void,
         b"ggml_xdna_prefill_run" => native_prefill::run as *mut c_void,
         b"ggml_xdna_prefill_run_group" => native_prefill::run_group as *mut c_void,
         b"ggml_xdna_prefill_run_rms_group" => native_prefill::run_rms_group as *mut c_void,

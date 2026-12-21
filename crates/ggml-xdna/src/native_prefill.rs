@@ -14,7 +14,7 @@ use q4_xdna2_abi::{
     Q4_XDNA2_SWIGLU_WIDTH, Q4_XDNA2_TILE_BYTES, Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_M, Q4_XDNA2_TILE_N,
     Q4_XDNA2_TILE_VERSION, XDNA_VK_FLAG_NPU_MAPPABLE, XDNA_VK_FLAG_Q4_XDNA2,
 };
-use xdna_driver::gemm::{GemmHeap, MAX_RUNTIME_GEMM_BLOCKS};
+use xdna_driver::gemm::{array_transaction_limits, GemmHeap, MAX_RUNTIME_GEMM_BLOCKS};
 use xdna_driver::{
     mmap_fd, sys as drm, BoWindowManager, GemmKernel, MappedBo, MmapRegion, RuntimeGemmShape,
     SharedBo, SlabKey, XdnaDevice, XdnaError,
@@ -27,11 +27,85 @@ use crate::{
 
 const RMS_ROW_BYTES: usize = Q4_XDNA2_RMS_WIDTH * std::mem::size_of::<f32>();
 const MAX_BATCH_SCRATCH_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_MIN_WEIGHT_ELEMS: usize = 8_388_608;
+const DEFAULT_SHAPE_POLICY: &str = include_str!("../catalogs/wp08-m256-shapes.json");
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Shape {
     k: usize,
     n: usize,
+}
+
+struct ParametricShapes {
+    k_align: usize,
+    n_align: usize,
+    k_min: usize,
+    n_min: usize,
+    max_k: usize,
+    max_n: usize,
+    max_weight_bytes: usize,
+    format: ActivationFormat,
+    columns: u32,
+}
+
+impl ParametricShapes {
+    fn from_bounds(
+        bounds: &serde_json::Value,
+        format: ActivationFormat,
+        columns: u32,
+        max_dma_ops: usize,
+    ) -> Option<Self> {
+        let get = |key: &str| usize::try_from(bounds[key].as_u64()?).ok().filter(|&n| n != 0);
+        let policy = Self {
+            k_align: get("k_align")?,
+            n_align: get("n_align")?,
+            k_min: get("k_min")?,
+            n_min: get("n_min")?,
+            max_k: get("max_k")?,
+            max_n: get("max_n")?,
+            max_weight_bytes: get("max_weight_bytes")?,
+            format,
+            columns,
+        };
+        if max_dma_ops > get("max_dma_ops")?
+            || policy.k_align % Q4_XDNA2_TILE_K != 0
+            || policy.n_align % (Q4_XDNA2_TILE_N * columns as usize) != 0
+            || policy.k_min > policy.max_k
+            || policy.n_min > policy.max_n
+            || policy.k_min % policy.k_align != 0
+            || policy.n_min % policy.n_align != 0
+            || policy.max_k % policy.k_align != 0
+            || policy.max_n % policy.n_align != 0
+        {
+            return None;
+        }
+        let max_shape = RuntimeGemmShape::for_format(policy.max_k, policy.max_n, columns, format)?;
+        (max_shape.activation_bo_bytes() <= MAX_BATCH_SCRATCH_BYTES).then_some(policy)
+    }
+
+    fn allows(&self, shape: Shape) -> bool {
+        (self.k_min..=self.max_k).contains(&shape.k)
+            && (self.n_min..=self.max_n).contains(&shape.n)
+            && shape.k % self.k_align == 0
+            && shape.n % self.n_align == 0
+            && RuntimeGemmShape::for_format(shape.k, shape.n, self.columns, self.format)
+                .is_some_and(|gemm| gemm.weight_bytes() <= self.max_weight_bytes)
+    }
+}
+
+struct ShapePolicy {
+    entries: HashSet<Shape>,
+    bounds: Option<ParametricShapes>,
+    strict_allowlist: bool,
+    min_weight_elems: usize,
+}
+
+impl ShapePolicy {
+    fn allows(&self, shape: Shape) -> bool {
+        shape.k.saturating_mul(shape.n) >= self.min_weight_elems
+            && self.bounds.as_ref().is_none_or(|bounds| bounds.allows(shape))
+            && ((self.bounds.is_some() && !self.strict_allowlist) || self.entries.contains(&shape))
+    }
 }
 
 struct Artifact {
@@ -96,7 +170,7 @@ struct ActiveKernel {
 struct Runtime {
     artifacts: HashMap<Shape, Artifact>,
     universal: Option<Artifact>,
-    shapes: HashSet<Shape>,
+    shape_policy: ShapePolicy,
     max_scratch: usize,
     active: Option<ActiveKernel>,
     heap: Option<Arc<GemmHeap>>,
@@ -122,12 +196,12 @@ fn runtime() -> Option<&'static Mutex<Runtime>> {
                 let cache = PathBuf::from(std::env::var_os("HOME")?).join(".cache/ggml-xdna/kernels");
                 [cache.clone(), cache.join("wp05d-runtime-bfp16")]
                     .into_iter()
-                    .filter_map(Runtime::new)
+                    .filter_map(|path| Runtime::new(path, true))
                     .find(|runtime| runtime.activation_format == ActivationFormat::Bfp16)
             } else if selection.is_empty() {
                 return None;
             } else {
-                Runtime::new(PathBuf::from(selection))
+                Runtime::new(PathBuf::from(selection), false)
             };
             match runtime {
                 Some(runtime) => Some(Mutex::new(runtime)),
@@ -181,7 +255,7 @@ pub extern "C" fn release_shared(fd: c_int, bytes: u64) {
 }
 
 impl Runtime {
-    fn new(path: PathBuf) -> Option<Self> {
+    fn new(path: PathBuf, auto: bool) -> Option<Self> {
         let cache = SharedCacheFlush::detect()?;
         let device = Arc::clone(global_state().device.as_ref()?);
         let manifest = std::fs::read(path.join("catalog.json")).ok()?;
@@ -216,16 +290,57 @@ impl Runtime {
         {
             return None;
         }
+        let mut shape_policy = ShapePolicy {
+            entries: HashSet::new(),
+            bounds: None,
+            strict_allowlist: std::env::var_os("GGML_XDNA_STRICT_ALLOWLIST").is_some_and(|v| v == "1"),
+            min_weight_elems: std::env::var("GGML_XDNA_MIN_WEIGHT_ELEMS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_MIN_WEIGHT_ELEMS),
+        };
+        let defaults: serde_json::Value;
+        let policy_manifest = match catalog.get("shape_policy") {
+            Some(policy) if policy == "parametric" => Some(&catalog),
+            Some(_) => return None,
+            None if auto
+                && activation_format == ActivationFormat::Bfp16
+                && catalog["runtime_gemm"]["array_columns"] == 8
+                && catalog["runtime_gemm"]["token_tiles"] == 4 =>
+            {
+                // Older kernel builders emit the same runtime template with a static list.
+                defaults = serde_json::from_str(DEFAULT_SHAPE_POLICY).ok()?;
+                Some(&defaults)
+            }
+            None => None,
+        };
         let mut artifacts = HashMap::new();
-        let mut shapes = HashSet::new();
         let mut max_scratch = 0usize;
+        if let Some(manifest) = policy_manifest {
+            let artifact = universal.as_ref()?;
+            let instructions = std::fs::read(&artifact.instructions).ok()?;
+            let (_, max_dma_ops) =
+                array_transaction_limits(&instructions, artifact.array_columns, activation_format).ok()?;
+            let bounds = ParametricShapes::from_bounds(
+                &manifest["shape_bounds"], activation_format, artifact.array_columns, max_dma_ops,
+            )?;
+            max_scratch = RuntimeGemmShape::for_format(
+                bounds.max_k, bounds.max_n, artifact.array_columns, activation_format,
+            )?.activation_bo_bytes();
+            shape_policy.bounds = Some(bounds);
+        }
         if universal
             .as_ref()
             .is_some_and(|artifact| artifact.rmsnorm.is_some())
         {
             max_scratch = RMS_ROW_BYTES + scratch_bytes(Q4_XDNA2_RMS_WIDTH)?;
         }
-        for entry in catalog["entries"].as_object()?.values() {
+        let entries = match catalog.get("entries") {
+            Some(entries) => Some(entries.as_object()?),
+            None if shape_policy.bounds.is_some() => None,
+            None => return None,
+        };
+        for entry in entries.into_iter().flat_map(|entries| entries.values()) {
             let shape = Shape {
                 k: usize::try_from(entry["k"].as_u64()?).ok()?,
                 n: usize::try_from(entry["n"].as_u64()?).ok()?,
@@ -249,7 +364,7 @@ impl Runtime {
                 scratch_bytes(shape.k)?
             };
             max_scratch = max_scratch.max(bytes);
-            shapes.insert(shape);
+            shape_policy.entries.insert(shape);
         }
         if universal.is_some() {
             max_scratch = max_scratch
@@ -265,10 +380,10 @@ impl Runtime {
             .checked_add(max_scratch as u64)?
             .checked_add(8192)?;
         let imports = BoWindowManager::new(Arc::clone(&device), cap.checked_sub(reserve)?);
-        (!shapes.is_empty()).then_some(Self {
+        (shape_policy.bounds.is_some() || !shape_policy.entries.is_empty()).then_some(Self {
             artifacts,
             universal,
-            shapes,
+            shape_policy,
             max_scratch,
             active: None,
             heap: None,
@@ -1216,7 +1331,7 @@ impl Operation {
             return None;
         }
         let shape = Shape { k, n };
-        if !runtime.shapes.contains(&shape) {
+        if !runtime.shape_policy.allows(shape) {
             return None;
         }
         let a = TensorBuffer::get(input, 0, m.checked_mul(k)?.checked_mul(input_bytes)?)?;
@@ -1257,7 +1372,14 @@ pub extern "C" fn supports_shape(k: usize, n: usize) -> bool {
     runtime().is_some_and(|runtime| {
         runtime
             .lock()
-            .is_ok_and(|r| !r.failed && r.shapes.contains(&Shape { k, n }))
+            .is_ok_and(|r| !r.failed && r.shape_policy.allows(Shape { k, n }))
+    })
+}
+
+// Allocation and upload must agree even if a concurrent dispatch trips the watchdog.
+pub extern "C" fn supports_weight_shape(k: usize, n: usize) -> bool {
+    runtime().is_some_and(|runtime| {
+        runtime.lock().is_ok_and(|r| r.shape_policy.allows(Shape { k, n }))
     })
 }
 
@@ -1411,6 +1533,59 @@ fn finish(runtime: &mut Runtime, result: Result<bool, Box<dyn std::error::Error>
             eprintln!("[ggml-xdna] WARN: {err}; using Vulkan");
             0
         }
+    }
+}
+
+#[cfg(test)]
+mod shape_policy_tests {
+    use super::*;
+
+    fn bounds() -> ParametricShapes {
+        let manifest: serde_json::Value = serde_json::from_str(DEFAULT_SHAPE_POLICY).unwrap();
+        ParametricShapes::from_bounds(
+            &manifest["shape_bounds"], ActivationFormat::Bfp16, 8, 720,
+        ).unwrap()
+    }
+
+    #[test]
+    fn unlisted_shapes_must_fit_the_dma_and_scratch_envelope() {
+        let policy = bounds();
+        for (k, n) in [(4096, 14336), (14336, 4096), (5120, 13824), (13824, 5120), (3584, 18944), (6656, 19968)] {
+            assert!(policy.allows(Shape { k, n }));
+        }
+        for (k, n) in [(96, 512), (4096, 513), (0, 512), (32832, 512), (64, 131584), (32768, 131072)] {
+            assert!(!policy.allows(Shape { k, n }));
+        }
+        assert!(policy.allows(Shape { k: 64, n: 131072 }));
+        assert!(RuntimeGemmShape::for_format(64, 131584, 8, ActivationFormat::Bfp16).is_none());
+        assert!(RuntimeGemmShape::for_format(1 << 31, 131072, 8, ActivationFormat::Bfp16).is_none());
+        let manifest: serde_json::Value = serde_json::from_str(DEFAULT_SHAPE_POLICY).unwrap();
+        assert!(ParametricShapes::from_bounds(
+            &manifest["shape_bounds"], ActivationFormat::Bfp16, 8, 721,
+        ).is_none());
+    }
+
+    #[test]
+    fn legacy_and_strict_catalogs_require_listed_shapes_and_respect_threshold() {
+        let listed = Shape { k: 4096, n: 2048 };
+        let unlisted = Shape { k: 6656, n: 19968 };
+        let mut policy = ShapePolicy {
+            entries: HashSet::from([listed]),
+            bounds: None,
+            strict_allowlist: false,
+            min_weight_elems: 8_388_608,
+        };
+        assert!(policy.allows(listed));
+        assert!(!policy.allows(unlisted));
+        policy.min_weight_elems += 1;
+        assert!(!policy.allows(listed));
+        policy.bounds = Some(bounds());
+        assert!(policy.allows(unlisted));
+        assert!(!policy.allows(Shape { k: 5120, n: 1024 }));
+        policy.strict_allowlist = true;
+        assert!(!policy.allows(unlisted));
+        policy.min_weight_elems = 0;
+        assert!(policy.allows(listed));
     }
 }
 

@@ -1,0 +1,13 @@
+{
+  "shape_policy": "parametric",
+  "shape_bounds": {
+    "k_align": 64,
+    "n_align": 512,
+    "k_min": 64,
+    "n_min": 512,
+    "max_k": 32768,
+    "max_n": 131072,
+    "max_weight_bytes": 1073741824,
+    "max_dma_ops": 720
+  }
+}
