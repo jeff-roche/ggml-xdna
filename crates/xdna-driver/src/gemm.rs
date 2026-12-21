@@ -564,6 +564,23 @@ impl GemmKernel {
         w: Binding,
         c: Binding,
     ) -> Result<()> {
+        unsafe { self.dispatch_runtime_batch_with_overlap(shape, blocks, a, w, c, || {}) }
+    }
+
+    /// Run host work after submission and before the wait, with one command in flight.
+    ///
+    /// # Safety
+    /// The usual runtime batch binding rules apply. `host_work` must not access
+    /// any memory used by the command or unwind before the queue is retired.
+    pub unsafe fn dispatch_runtime_batch_with_overlap(
+        &mut self,
+        shape: &RuntimeGemmShape,
+        blocks: usize,
+        a: Binding,
+        w: Binding,
+        c: Binding,
+        host_work: impl FnOnce(),
+    ) -> Result<()> {
         let Geometry::Runtime(dma) = &self.geometry else {
             return Err(XdnaError::InvalidKernel("runtime GEMM is not configured"));
         };
@@ -581,7 +598,9 @@ impl GemmKernel {
         {
             return Err(XdnaError::InvalidKernel("invalid runtime GEMM bindings"));
         }
-        unsafe { self.submit(&[a, w, c], Dispatch::Projection(Some((shape, blocks)))) }
+        unsafe {
+            self.submit_with_overlap(&[a, w, c], Dispatch::Projection(Some((shape, blocks))), host_work)
+        }
     }
 
     /// Normalize and quantize 64 rows with the same configured PDI.
@@ -636,6 +655,15 @@ impl GemmKernel {
     }
 
     unsafe fn submit(&mut self, bindings: &[Binding], dispatch: Dispatch<'_>) -> Result<()> {
+        unsafe { self.submit_with_overlap(bindings, dispatch, || {}) }
+    }
+
+    unsafe fn submit_with_overlap(
+        &mut self,
+        bindings: &[Binding],
+        dispatch: Dispatch<'_>,
+        host_work: impl FnOnce(),
+    ) -> Result<()> {
         let context = self
             .context
             .as_ref()
@@ -756,6 +784,7 @@ impl GemmKernel {
             ..Default::default()
         };
         let seq = context.device.exec_cmd(&mut submit)?;
+        host_work();
         if let Err(err) = context.completed.timeline_wait(seq, WAIT_TIMEOUT_NS) {
             // Tear down the queue before any caller can reuse an output buffer.
             let context = self.context.as_mut().unwrap();

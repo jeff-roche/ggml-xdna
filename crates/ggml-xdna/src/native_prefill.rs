@@ -622,6 +622,27 @@ impl Runtime {
         } else {
             1
         };
+        let overlap_outputs = runtime
+            && rms.is_none()
+            && ops.len() > 1
+            && ops.iter().all(|op| {
+                op.c.offset % self.cache.line_bytes == 0 && op.c.bytes % self.cache.line_bytes == 0
+            });
+        let verify_output = |(map, offset, bytes, n): (&MmapRegion, usize, usize, usize),
+                             timing: &mut Option<PrefillTiming>| {
+            time_flush(timing, || self.cache.flush_shared(map, offset, bytes))?;
+            let values = std::slice::from_raw_parts(
+                map.as_ptr().add(offset).cast::<f32>(),
+                bytes / std::mem::size_of::<f32>(),
+            );
+            if !time_phase(timing.as_mut().map(|t| &mut t.watchdog), || {
+                self.watchdog.verify(values, values.len() / n, n, n)
+            }) {
+                return Err(XdnaError::InvalidKernel("prefill NaN/Inf watchdog triggered"));
+            }
+            Ok(())
+        };
+        let mut pack_hits = 0;
         for block in (0..total_blocks).step_by(batch_blocks) {
             let blocks = (total_blocks - block).min(batch_blocks);
             if let Some(rms) = rms {
@@ -680,7 +701,11 @@ impl Runtime {
                     })?;
                 }
             }
-            for (i, (op, &(weight, output))) in ops.iter().zip(&bindings).enumerate() {
+            // Scratch belongs to this block of this call. No graph writes or
+            // other microbatches can intervene between these projections.
+            let mut packed = None;
+            let mut pending_output = None;
+            for (op, &(weight, output)) in ops.iter().zip(&bindings) {
                 let bind_start = timing.as_ref().map(|_| Instant::now());
                 let n = op.shape.n;
                 let c_map = self
@@ -707,47 +732,82 @@ impl Runtime {
                 if runtime {
                     let shape = RuntimeGemmShape::for_format(k, n, active.array_columns, self.activation_format)
                         .ok_or(XdnaError::InvalidKernel("GEMM shape"))?;
-                    for local in (0..blocks).step_by(token_tiles) {
-                        let mut control = shape.control();
-                        if rms.is_some() {
-                            control.input_layout = Q4_XDNA2_GEMM_ROW_ACTIVATIONS;
+                    let reused = PackedActivation::lookup(packed, op.activation);
+                    pack_hits += usize::from(reused.is_some());
+                    if reused.is_none_or(|last| last.control_n != n) {
+                        for local in (0..blocks).step_by(token_tiles) {
+                            let mut control = shape.control();
+                            if rms.is_some() {
+                                control.input_layout = Q4_XDNA2_GEMM_ROW_ACTIVATIONS;
+                            }
+                            // The paired program treats nonzero as two tiles.
+                            control.reserved[0] = ((blocks - local).min(token_tiles) - 1) as u32;
+                            active.scratch.as_bytes_mut()[local * scratch_extent + control_offset..]
+                                .as_mut_ptr()
+                                .cast::<Q4Xdna2GemmControl>()
+                                .write(control);
                         }
-                        // The paired program treats a nonzero value as two tiles.
-                        // The four-strip program reads the count of extra tiles.
-                        control.reserved[0] = ((blocks - local).min(token_tiles) - 1) as u32;
-                        active.scratch.as_bytes_mut()[local * scratch_extent + control_offset..]
-                            .as_mut_ptr()
-                            .cast::<Q4Xdna2GemmControl>()
-                            .write(control);
-                    }
-                    time_phase(timing.as_mut().map(|t| &mut t.scratch_sync), || {
-                        active.scratch.sync_prefix_to_device(
-                            if rms.is_none() && (i == 0 || blocks > 1) {
-                                scratch_extent * blocks
+                        time_phase(timing.as_mut().map(|t| &mut t.scratch_sync), || {
+                            if reused.is_some() {
+                                // Only shape records changed. Leave the packed strips alone.
+                                let scratch = active.scratch.as_bytes();
+                                for local in (0..blocks).step_by(token_tiles) {
+                                    let offset = local * scratch_extent + control_offset;
+                                    let lines = self.cache.lines(
+                                        scratch.len(),
+                                        offset,
+                                        std::mem::size_of::<Q4Xdna2GemmControl>(),
+                                    ).ok_or(XdnaError::InvalidKernel("GEMM control cache flush range"))?;
+                                    self.cache.flush_lines(scratch.as_ptr(), lines);
+                                }
+                                Ok(())
                             } else {
-                                a_offset
-                            },
-                        )
-                    })?;
-                    active
-                        .kernel
-                        .dispatch_runtime_batch(&shape, blocks, a_binding, w_binding, c_binding)?;
+                                let bytes = if rms.is_none() {
+                                    scratch_extent * blocks
+                                } else {
+                                    a_offset
+                                };
+                                active.scratch.sync_prefix_to_device(bytes)
+                            }
+                        })?;
+                    }
+                    if rms.is_none() {
+                        packed = Some(PackedActivation {
+                            input: op.activation,
+                            control_n: n,
+                        });
+                    }
+                    let mut previous_result = Ok(());
+                    active.kernel.dispatch_runtime_batch_with_overlap(
+                        &shape,
+                        blocks,
+                        a_binding,
+                        w_binding,
+                        c_binding,
+                        || {
+                            if let Some(previous) = pending_output.take() {
+                                let start = timing.as_ref().map(|_| Instant::now());
+                                previous_result = verify_output(previous, &mut timing);
+                                if let Some((t, start)) = timing.as_mut().zip(start) {
+                                    t.host_overlap += start.elapsed();
+                                }
+                            }
+                        },
+                    )?;
+                    // A failed watchdog can only return after the current command retires.
+                    previous_result?;
                 } else {
                     active.kernel.dispatch(a_binding, w_binding, c_binding)?;
                 }
-                time_flush(&mut timing, || self.cache.flush_shared(c_map, c_offset, out_bytes))?;
-                let block_values = Q4_XDNA2_TILE_M * n;
-                let values = std::slice::from_raw_parts(
-                    c_map.as_ptr().add(c_offset).cast::<f32>(),
-                    blocks * block_values,
-                );
-                if !time_phase(timing.as_mut().map(|t| &mut t.watchdog), || {
-                    self.watchdog.verify(values, blocks * Q4_XDNA2_TILE_M, n, n)
-                }) {
-                    return Err(
-                        XdnaError::InvalidKernel("prefill NaN/Inf watchdog triggered").into(),
-                    );
+                let output = (c_map, c_offset, out_bytes, n);
+                if overlap_outputs {
+                    pending_output = Some(output);
+                } else {
+                    verify_output(output, &mut timing)?;
                 }
+            }
+            if let Some(output) = pending_output {
+                verify_output(output, &mut timing)?;
             }
         }
         let trace_start = timing.as_ref().filter(|_| self.trace).map(|_| Instant::now());
@@ -764,10 +824,10 @@ impl Runtime {
                     "[ggml-xdna] native RMSNorm + Q8_1 for {} NPU projections",
                     ops.len()
                 );
-            } else if ops.len() > 1 {
+            } else {
                 eprintln!(
-                    "[ggml-xdna] shared RMSNorm activations for {} NPU projections",
-                    ops.len()
+                    "[ggml-xdna] prefill packs: hits={pack_hits} projections={}",
+                    ops.len() * total_blocks.div_ceil(batch_blocks),
                 );
             }
         }
@@ -789,6 +849,7 @@ struct PrefillTiming {
     binding: Duration,
     scratch_sync: Duration,
     watchdog: Duration,
+    host_overlap: Duration,
     trace: Duration,
 }
 
@@ -802,6 +863,7 @@ impl PrefillTiming {
             binding: Duration::ZERO,
             scratch_sync: Duration::ZERO,
             watchdog: Duration::ZERO,
+            host_overlap: Duration::ZERO,
             trace: Duration::ZERO,
         }
     }
@@ -809,7 +871,7 @@ impl PrefillTiming {
     fn report(self, kernel: &mut GemmKernel) {
         let dispatch = kernel.take_dispatch_timing().unwrap_or_default();
         eprintln!(
-            "[ggml-xdna] prefill timing: packing_ns={} flush_ns={} native_ns={} first_weight_flush_ns={} binding_ns={} scratch_sync_ns={} dma_patch_ns={} instruction_sync_ns={} watchdog_ns={} trace_ns={}",
+            "[ggml-xdna] prefill timing: packing_ns={} flush_ns={} native_ns={} first_weight_flush_ns={} binding_ns={} scratch_sync_ns={} dma_patch_ns={} instruction_sync_ns={} watchdog_ns={} trace_ns={} host_overlap_ns={}",
             self.packing.as_nanos(),
             (self.flush + self.first_weight_flush).as_nanos(),
             self.start.elapsed().as_nanos(),
@@ -820,6 +882,7 @@ impl PrefillTiming {
             dispatch.instruction_sync.as_nanos(),
             self.watchdog.as_nanos(),
             self.trace.as_nanos(),
+            self.host_overlap.as_nanos(),
         );
     }
 }
@@ -1030,9 +1093,31 @@ impl TensorBuffer {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ActivationKey {
+    tensor: usize,
+    data: usize,
+    bytes: usize,
+    m: usize,
+    k: usize,
+}
+
+#[derive(Clone, Copy)]
+struct PackedActivation {
+    input: ActivationKey,
+    control_n: usize,
+}
+
+impl PackedActivation {
+    fn lookup(packed: Option<Self>, input: ActivationKey) -> Option<Self> {
+        packed.filter(|packed| packed.input == input)
+    }
+}
+
 struct Operation {
     shape: Shape,
     tokens: usize,
+    activation: ActivationKey,
     activation_f16: bool,
     a: TensorBuffer,
     w: TensorBuffer,
@@ -1134,11 +1219,19 @@ impl Operation {
         if !runtime.shapes.contains(&shape) {
             return None;
         }
+        let a = TensorBuffer::get(input, 0, m.checked_mul(k)?.checked_mul(input_bytes)?)?;
         Some(Self {
             shape,
             tokens: m,
+            activation: ActivationKey {
+                tensor: node.src[1] as usize,
+                data: input.data as usize,
+                bytes: a.bytes,
+                m,
+                k,
+            },
             activation_f16: input_bytes == 2,
-            a: TensorBuffer::get(input, 0, m.checked_mul(k)?.checked_mul(input_bytes)?)?,
+            a,
             w: TensorBuffer::get(
                 weight,
                 XDNA_VK_FLAG_Q4_XDNA2,
@@ -1267,7 +1360,7 @@ unsafe fn run_projections(nodes: &[*const sys::ggml_tensor], fuse_rms: bool) -> 
     if runtime.failed || (nodes.len() > 1 && runtime.universal.is_none()) {
         return 0;
     }
-    if nodes.len() > 1 && !crate::fusion::rmsnorm_projections(nodes) {
+    if fuse_rms && !crate::fusion::rmsnorm_projections(nodes) {
         return 0;
     }
     let Some(ops) = nodes
@@ -1277,6 +1370,9 @@ unsafe fn run_projections(nodes: &[*const sys::ggml_tensor], fuse_rms: bool) -> 
     else {
         return 0;
     };
+    if ops.iter().any(|op| op.activation != ops[0].activation) {
+        return 0;
+    }
     let rms = if fuse_rms {
         if !runtime
             .universal
@@ -1315,5 +1411,36 @@ fn finish(runtime: &mut Runtime, result: Result<bool, Box<dyn std::error::Error>
             eprintln!("[ggml-xdna] WARN: {err}; using Vulkan");
             0
         }
+    }
+}
+
+#[cfg(test)]
+mod activation_reuse_tests {
+    use super::{ActivationKey, PackedActivation};
+
+    #[test]
+    fn packed_input_is_reused_only_in_the_current_batch() {
+        let input = ActivationKey {
+            tensor: 1,
+            data: 64,
+            bytes: 512 * 2048 * 4,
+            m: 512,
+            k: 2048,
+        };
+        let packed = Some(PackedActivation {
+            input,
+            control_n: 1024,
+        });
+        assert_eq!(
+            PackedActivation::lookup(packed, input).unwrap().control_n,
+            1024
+        );
+        assert!(PackedActivation::lookup(packed, ActivationKey { data: 128, ..input }).is_none());
+        assert!(PackedActivation::lookup(packed, ActivationKey { tensor: 2, ..input }).is_none());
+        assert!(PackedActivation::lookup(packed, ActivationKey { m: 256, ..input }).is_none());
+        assert!(PackedActivation::lookup(packed, ActivationKey { k: 1024, ..input }).is_none());
+        assert!(PackedActivation::lookup(packed, ActivationKey { bytes: 4, ..input }).is_none());
+        // A new block or graph starts with an empty slot even at the same address.
+        assert!(PackedActivation::lookup(None, input).is_none());
     }
 }

@@ -1,0 +1,204 @@
+Subject: [PATCH 6/6] vk: co-dispatch XDNA siblings from one handoff
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+index 112fcfbb56536e2393edbb5f76f5023048b4955f..06b9581a1e9e146fce671bc2e4d48bc0dd3e0cf9 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -242,8 +242,8 @@ vk_pipeline ggml_vk_add_rms_pipeline(ggml_backend_vk_context * ctx, const ggml_t
+
+ // graph
+ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subctx);
+-bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int node_idx, ggml_tensor *node_begin, int node_idx_begin, bool last_node, bool almost_ready, bool submit);
+-void ggml_vk_compute_forward(ggml_backend_vk_context* ctx, ggml_cgraph * cgraph, ggml_tensor* tensor, int tensor_idx, bool almost_ready);
++bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int node_idx, ggml_tensor *node_begin, int node_idx_begin, bool last_node, bool almost_ready, bool submit, bool wait_for_cpu = false);
++void ggml_vk_compute_forward(ggml_backend_vk_context* ctx, ggml_cgraph * cgraph, ggml_tensor* tensor, int tensor_idx, bool almost_ready, bool wait_for_cpu = false);
+ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx);
+ void ggml_vk_cleanup(ggml_backend_vk_context * ctx);
+ void ggml_vk_synchronize(ggml_backend_vk_context * ctx);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 2f7d974a136968e358d3bc5b8dba8dbc148376d0..bf451aa4fe249ed5fa428da9378f5e8b0de960f8 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -15503,7 +15503,7 @@ bool ggml_vk_add_rms_partials(ggml_backend_vk_context * ctx, const ggml_cgraph *
+     return true;
+ }
+
+-bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int node_idx, ggml_tensor *node_begin, int node_idx_begin, bool last_node, bool almost_ready, bool submit){
++bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int node_idx, ggml_tensor *node_begin, int node_idx_begin, bool last_node, bool almost_ready, bool submit, bool wait_for_cpu){
+     ggml_tensor * node = cgraph->nodes[node_idx];
+     if (ggml_is_empty(node) || ggml_op_is_empty(node->op) || !node->buffer) {
+         return false;
+@@ -16064,6 +16064,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+     // Force context reset on each node so that each tensor ends up in its own context
+     // and can be run and compared to its CPU equivalent separately
+     last_node = true;
++    wait_for_cpu = false;
+ #endif
+
+     if (submit || last_node) {
+@@ -16079,12 +16080,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+
+         ctx->compute_ctx.reset();
+
+-        ggml_vk_compute_forward(ctx, cgraph, node_begin, node_idx_begin, almost_ready);
++        ggml_vk_compute_forward(ctx, cgraph, node_begin, node_idx_begin, almost_ready, last_node && wait_for_cpu);
+     }
+     return true;
+ }
+
+-void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, ggml_tensor * tensor, int tensor_idx, bool almost_ready) {
++void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, ggml_tensor * tensor, int tensor_idx, bool almost_ready, bool wait_for_cpu) {
+     GGML_UNUSED(cgraph);
+     GGML_UNUSED(tensor);
+
+@@ -16107,16 +16108,26 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+             memset(mset.dst, mset.val, mset.n);
+         }
+
++        ctx->submit_pending = true;
+         if (ctx->device->serialize_submissions) {
+             ggml_vk_submit(subctx, ctx->fence);
++        } else if (wait_for_cpu && ctx->transfer_ctx.expired() &&
++                   ctx->transfer_semaphore_last_submitted == ctx->transfer_semaphore.value) {
++            // The last compute submission can signal the handoff fence itself.
++            ggml_vk_submit(subctx, ctx->fence);
++            VK_CHECK(ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX), "wait for CPU handoff", ctx->device);
++            ctx->device->device.resetFences({ ctx->fence });
++            if (ctx->almost_ready_fence_pending) {
++                ctx->device->device.resetFences({ ctx->almost_ready_fence });
++                ctx->almost_ready_fence_pending = false;
++            }
++            ctx->submit_pending = false;
+         } else if (almost_ready && !ctx->almost_ready_fence_pending) {
+             ggml_vk_submit(subctx, ctx->almost_ready_fence);
+             ctx->almost_ready_fence_pending = true;
+         } else {
+             ggml_vk_submit(subctx, {});
+         }
+-        ctx->submit_pending = true;
+-
+ #ifdef GGML_VULKAN_CHECK_RESULTS
+         ggml_vk_synchronize(ctx);
+         ggml_vk_check_results_1(ctx, cgraph, tensor_idx);
+@@ -17878,7 +17889,7 @@ static int32_t find_first_set(uint32_t x) {
+     return ret;
+ }
+
+-static ggml_status ggml_backend_vk_graph_compute_gpu(ggml_backend_t backend, ggml_cgraph * cgraph) {
++static ggml_status ggml_backend_vk_graph_compute_gpu(ggml_backend_t backend, ggml_cgraph * cgraph, bool wait_for_cpu = false) {
+     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
+     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+
+@@ -18316,13 +18327,13 @@ static ggml_status ggml_backend_vk_graph_compute_gpu(ggml_backend_t backend, ggm
+         }
+
+         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
+-        bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
++        bool almost_ready = !wait_for_cpu && (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
+         bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
+                       (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
+                       (i + ctx->num_additional_fused_ops >= last_node) ||
+                       (almost_ready && !ctx->almost_ready_fence_pending);
+
+-        bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit);
++        bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit, wait_for_cpu && !vk_perf_logger_enabled);
+
+         if (vk_perf_logger_enabled && enqueued) {
+             compute_ctx = ggml_vk_get_compute_ctx(ctx);
+@@ -18547,6 +18558,13 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+     const auto supports_swiglu = getenv("GGML_XDNA_KERNEL_DIR") ?
+         reinterpret_cast<bool (*)()>(ggml_vk_xdna_proc("ggml_xdna_prefill_supports_swiglu")) : nullptr;
+     const bool swiglu_enabled = supports_swiglu && supports_swiglu();
++    auto const &xdna_projection = [&](const ggml_tensor * node) {
++        return (node->flags & GGML_TENSOR_FLAG_COMPUTE) && node->op == GGML_OP_MUL_MAT &&
++            node->ne[1] >= Q4_XDNA2_TILE_M && !node->view_src && !node->src[1]->view_src &&
++            node->src[0]->op == GGML_OP_NONE &&
++            ggml_vk_is_q4_xdna2_eligible(ctx->device, node->src[0]) &&
++            supports_shape(node->src[0]->ne[0], node->src[0]->ne[1]);
++    };
+ #endif
+
+     // scheduled or zero-compute nodes in [lo, hi)
+@@ -18978,6 +18996,31 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+     }
+     // Replace the graph with the new order.
+     GGML_ASSERT((int) new_order.size() == graph->n_nodes);
++#if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
++    if (supports_shape && params && !swiglu_enabled) {
++        for (int i = 0; i < graph->n_nodes; ++i) {
++            const auto * first = new_order[i];
++            if (!xdna_projection(first)) {
++                continue;
++            }
++            int end = i + 1;
++            for (int j = end; j < std::min(i + 20, graph->n_nodes) && end - i < 3; ++j) {
++                const auto * candidate = new_order[j];
++                if (candidate->src[1] != first->src[1] || !xdna_projection(candidate)) {
++                    continue;
++                }
++                const bool independent = std::none_of(new_order.begin() + end, new_order.begin() + j, [&](const ggml_tensor * between) {
++                    return is_src_of(candidate, between) || is_src_of(between, candidate);
++                });
++                if (independent) {
++                    std::rotate(new_order.begin() + end, new_order.begin() + j, new_order.begin() + j + 1);
++                    ++end;
++                }
++            }
++            i = end - 1;
++        }
++    }
++#endif
+     for (int i = 0; i < graph->n_nodes; ++i) {
+         graph->nodes[i] = new_order[i];
+     }
+@@ -19064,12 +19107,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         const bool swiglu_enabled = prefill_swiglu && supports_swiglu && supports_swiglu();
+         if (supports && prefill) {
+             auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
+-            auto gpu_range = [&](int start, int end) {
++            auto gpu_range = [&](int start, int end, bool wait_for_cpu) {
+                 ggml_cgraph view = *graph;
+                 view.nodes += start;
+                 view.n_nodes = end - start;
+                 view.uid = 0;
+-                const auto status = ggml_backend_vk_graph_compute_gpu(backend, &view);
++                const auto status = ggml_backend_vk_graph_compute_gpu(backend, &view, wait_for_cpu);
+                 ctx->device->diag_cgraph = nullptr;
+                 return status;
+             };
+@@ -19086,7 +19129,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                     ggml_vk_xdna_swiglu_end(graph, i) : 0;
+                 if (swiglu_end && eligible(node) && eligible(graph->nodes[i + 1]) && eligible(graph->nodes[swiglu_end - 1])) {
+                     if (i > start) {
+-                        const auto status = gpu_range(start, i);
++                        const auto status = gpu_range(start, i, true);
+                         if (status != GGML_STATUS_SUCCESS) {
+                             return status;
+                         }
+@@ -19112,7 +19155,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                         return projection->src[1] == graph->nodes[i + 1] && eligible(projection);
+                     })) {
+                     if (i > start) {
+-                        const auto status = gpu_range(start, i);
++                        const auto status = gpu_range(start, i, true);
+                         if (status != GGML_STATUS_SUCCESS) {
+                             return status;
+                         }
+@@ -19134,7 +19177,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                     continue;
+                 }
+                 if (i > start) {
+-                    const auto status = gpu_range(start, i);
++                    const auto status = gpu_range(start, i, true);
+                     if (status != GGML_STATUS_SUCCESS) {
+                         return status;
+                     }
+@@ -19165,7 +19208,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 split = true;
+             }
+             if (split) {
+-                return start < graph->n_nodes ? gpu_range(start, graph->n_nodes) : GGML_STATUS_SUCCESS;
++                return start < graph->n_nodes ? gpu_range(start, graph->n_nodes, false) : GGML_STATUS_SUCCESS;
+             }
+         }
+     }
