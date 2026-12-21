@@ -3,30 +3,39 @@ title: ggml-xdna
 description: Single-copy XDNA 2 prefill and RADV Vulkan decode for llama.cpp.
 template: splash
 hero:
-  tagline: Accelerate long prompts on AMD Ryzen AI with XDNA 2 and RADV Vulkan, using one resident copy of each weight. No AMD XRT required.
+  tagline: Start with a dense Q4_K_M GGUF for long prompts on AMD Ryzen AI. XDNA 2 and RADV Vulkan share one resident copy of the weights. No AMD XRT required.
 ---
 
 import { Card, CardGrid } from '@astrojs/starlight/components';
 
-Several 14B–32B dense models processed long prompts faster and at lower package energy per token than same-build stock Vulkan. Gains depend on the model and workload; see the [complete comparison](./benchmarks/dense-matrix/).
+## Recommended models
+
+**Choose a dense model in standard `Q4_K_M` GGUF.** That's the quantization used for the picks below. `UD-Q4_K_M`, `UD-Q4_K_XL`, and `IQ4_*` can use different tensor formats, so these results don't carry over directly.
+
+**Use hybrid for long prompts**, such as document Q&A and large code context. The gains below are for processing a 2,048-token prompt (`pp2048`) versus stock Vulkan from the same build. These picks generated tokens more slowly in the decode benchmark, so use stock Vulkan if you mostly send short prompts or care more about generation speed. MoE models use stock Vulkan by default.
 
 <CardGrid>
+  <Card title="Qwen3 14B — start here" icon="rocket">
+    A smaller starting point than the 24B–32B picks. `pp2048`: **+5.76%** throughput and **-12.20%** PPT J/token.
+  </Card>
+  <Card title="Mistral Small 3.2 24B — faster long prompts" icon="rocket">
+    `pp2048`: **+14.29%** throughput and **-21.00%** PPT J/token.
+  </Card>
+  <Card title="Phi-4 14B — lower prompt energy" icon="rocket">
+    `pp2048`: **+3.60%** throughput and **-35.19%** PPT J/token.
+  </Card>
+  <Card title="Devstral Small 2 24B — coding" icon="rocket">
+    `pp2048`: **+8.48%** throughput and **-32.92%** PPT J/token.
+  </Card>
   <Card title="Muse-Glimmer 30B" icon="rocket">
     `pp2048`: **+14.95%** throughput and **-20.30%** PPT J/token.
-  </Card>
-  <Card title="Mistral Small 3.2 24B" icon="rocket">
-    `pp2048`: **+14.29%** throughput and **-21.00%** PPT J/token.
   </Card>
   <Card title="Qwen 32B" icon="rocket">
     `pp2048`: **+11.63%** throughput and **-16.54%** PPT J/token.
   </Card>
-  <Card title="Devstral Small 2 24B" icon="rocket">
-    `pp2048`: **+8.48%** throughput and **-32.92%** PPT J/token.
-  </Card>
-  <Card title="Phi-4 14B" icon="rocket">
-    `pp2048`: **+3.60%** throughput and **-35.19%** PPT J/token.
-  </Card>
 </CardGrid>
+
+See the [model selection guide](./guides/model-selection/) for quantization and MoE details, or the [full benchmark matrix](./benchmarks/dense-matrix/) for throughput, energy, and memory measurements.
 
 ## Install and run
 
