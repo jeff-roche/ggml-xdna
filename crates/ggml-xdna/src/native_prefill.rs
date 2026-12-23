@@ -267,25 +267,42 @@ fn runtime() -> Option<ActiveRuntime> {
 const PROMOTE_Q2: bool = false;
 const PROMOTE_Q8: bool = true;
 
-fn choose_catalog(histogram: [u64; 4], moe: bool, q2: bool, q8: bool) -> Option<ArrayWeights> {
+fn choose_catalog(histogram: [u64; 5], moe: bool, q2: bool, q8: bool) -> Option<ArrayWeights> {
     if moe {
         return None;
     }
-    let [q4_count, q8_count, q2_count, other] = histogram;
-    if q8 && q8_count > q4_count.max(q2_count).max(other) {
+    let [q4_k, q8_count, q2_count, other, q4_0] = histogram;
+    let q4_total = q4_k.saturating_add(q4_0);
+    if q8 && q8_count > q4_total.max(q2_count).max(other) {
         Some(ArrayWeights::Bfp16)
-    } else if q2 && q2_count > q4_count.max(q8_count).max(other) {
+    } else if q2 && q2_count > q4_total.max(q8_count).max(other) {
         Some(ArrayWeights::Q2)
+    } else if q4_k > q4_0 {
+        Some(ArrayWeights::Q4V3)
     } else {
         Some(ArrayWeights::Q4)
     }
 }
 
-/// Hold the chosen catalog during allocation. Each native weight slab holds its
-/// own lease, so another model cannot switch the runtime while those slabs exist.
-pub unsafe extern "C" fn begin_catalog(histogram: *const u64) -> bool {
+fn preferred_catalog_names(mode: ArrayWeights) -> &'static [(&'static str, ArrayWeights)] {
+    match mode {
+        ArrayWeights::Bfp16 => &[
+            ("bfp16-4x8-v4-m512", ArrayWeights::Bfp16),
+            ("bfp16-4x8", ArrayWeights::Bfp16),
+        ],
+        ArrayWeights::Q2 => &[("q2-4x8", ArrayWeights::Q2)],
+        ArrayWeights::Q4V3 => &[
+            ("q4v3-4x8-v4-m512", ArrayWeights::Q4V3),
+            ("q4-4x8-v4-m512", ArrayWeights::Q4),
+        ],
+        ArrayWeights::Q4 => &[("q4-4x8-v4-m512", ArrayWeights::Q4)],
+        _ => &[],
+    }
+}
+
+fn begin_catalog_inner(histogram: [u64; 5]) -> bool {
     let selection = std::env::var_os("GGML_XDNA_KERNEL_DIR").unwrap_or_else(|| "auto".into());
-    if histogram.is_null() || selection.is_empty() {
+    if selection.is_empty() {
         return false;
     }
     let Ok(mut slot) = NATIVE.lock() else {
@@ -299,21 +316,8 @@ pub unsafe extern "C" fn begin_catalog(histogram: *const u64) -> bool {
         let q8 = std::env::var("GGML_XDNA_BFP16_QUANTS").map_or(PROMOTE_Q8, |value| {
             value.split(',').any(|quant| quant == "q8_0")
         });
-        let histogram = histogram.cast::<[u64; 4]>().read();
         let mode = choose_catalog(histogram, false, q2, q8).unwrap();
-        let names: &[(&str, ArrayWeights)] = match mode {
-            ArrayWeights::Bfp16 => &[
-                ("bfp16-4x8-v4-m512", ArrayWeights::Bfp16),
-                ("bfp16-4x8", ArrayWeights::Bfp16),
-            ],
-            ArrayWeights::Q2 => &[("q2-4x8", ArrayWeights::Q2)],
-            ArrayWeights::Q4 => &[
-                ("q4v3-4x8-v4-m512", ArrayWeights::Q4V3),
-                ("q4-4x8-v4-m512", ArrayWeights::Q4),
-            ],
-            _ => &[],
-        };
-        for &(name, w_mode) in names {
+        for &(name, w_mode) in preferred_catalog_names(mode) {
             for path in &candidates {
                 let candidate = if path.ends_with("kernels") {
                     path.join(name)
@@ -360,6 +364,26 @@ pub unsafe extern "C" fn begin_catalog(histogram: *const u64) -> bool {
         return true;
     }
     false
+}
+
+/// Hold the chosen catalog during allocation. Each native weight slab holds its
+/// own lease, so another model cannot switch the runtime while those slabs exist.
+pub unsafe extern "C" fn begin_catalog(histogram: *const u64) -> bool {
+    if histogram.is_null() {
+        return false;
+    }
+    let h = histogram.cast::<[u64; 4]>().read();
+    begin_catalog_inner([h[0], h[1], h[2], h[3], 0])
+}
+
+/// Variant of `begin_catalog` accepting a length-checked histogram slice:
+/// `[q4_k, q8_0, q2_k, other, q4_0]`. A 4-element slice defaults `q4_0` to 0.
+pub unsafe extern "C" fn begin_catalog_v2(histogram: *const u64, len: usize) -> bool {
+    if histogram.is_null() || len < 4 {
+        return false;
+    }
+    let s = std::slice::from_raw_parts(histogram, len);
+    begin_catalog_inner([s[0], s[1], s[2], s[3], s.get(4).copied().unwrap_or(0)])
 }
 
 pub extern "C" fn retain_catalog() {
@@ -1269,24 +1293,87 @@ impl Runtime {
                                 self.cache.flush_shared(c_map1, c_offset1, out_bytes)
                             })?;
                         }
-                        let seq0 = active.kernel.submit_runtime_batch_slot(
-                            0, &shape, blocks, a_binding, w_binding, c_binding,
-                        )?;
-                        let seq1 = active.kernel.submit_runtime_batch_slot(
-                            1, &shape, blocks, a_binding, w_binding1, c_binding1,
-                        )?;
+                        type SlotBinding = (u32, u64, usize);
+                        type OutputDesc<'a> = (&'a MmapRegion, usize, usize, usize);
+                        struct ActiveQd2Burst<'a, 'b, F> {
+                            kernel: &'a mut GemmKernel,
+                            timing: &'a mut Option<PrefillTiming>,
+                            pending_output: &'a mut Option<OutputDesc<'b>>,
+                            verify_output: &'a F,
+                            gpu_watchdog: bool,
+                            shape: &'a RuntimeGemmShape,
+                            blocks: usize,
+                            a_binding: SlotBinding,
+                            slots: [(SlotBinding, SlotBinding); 2],
+                            outputs: [OutputDesc<'b>; 2],
+                        }
+                        impl<'b, F> Qd2Burst for ActiveQd2Burst<'_, 'b, F>
+                        where
+                            F: Fn(
+                                OutputDesc<'b>,
+                                &mut Option<PrefillTiming>,
+                            ) -> xdna_driver::Result<()>,
+                        {
+                            fn submit_slot(&mut self, slot: usize) -> xdna_driver::Result<u64> {
+                                let (w_binding, c_binding) = self.slots[slot];
+                                unsafe {
+                                    self.kernel.submit_runtime_batch_slot(
+                                        slot,
+                                        self.shape,
+                                        self.blocks,
+                                        self.a_binding,
+                                        w_binding,
+                                        c_binding,
+                                    )
+                                }
+                            }
+
+                            fn wait_slot(
+                                &mut self,
+                                slot: usize,
+                                seq: u64,
+                            ) -> xdna_driver::Result<()> {
+                                self.kernel.wait_slot(slot, seq)
+                            }
+
+                            fn verify_prev(&mut self) -> xdna_driver::Result<()> {
+                                if let Some(previous) = self.pending_output.take() {
+                                    let start = self.timing.as_ref().map(|_| Instant::now());
+                                    let result = (self.verify_output)(previous, self.timing);
+                                    if let Some((t, start)) = self.timing.as_mut().zip(start) {
+                                        t.host_overlap += start.elapsed();
+                                    }
+                                    result
+                                } else {
+                                    Ok(())
+                                }
+                            }
+
+                            fn verify_slot(&mut self, slot: usize) -> xdna_driver::Result<()> {
+                                if !self.gpu_watchdog {
+                                    (self.verify_output)(self.outputs[slot], self.timing)
+                                } else {
+                                    Ok(())
+                                }
+                            }
+                        }
+                        let mut burst = ActiveQd2Burst {
+                            kernel: &mut active.kernel,
+                            timing: &mut timing,
+                            pending_output: &mut pending_output,
+                            verify_output: &verify_output,
+                            gpu_watchdog,
+                            shape: &shape,
+                            blocks,
+                            a_binding,
+                            slots: [(w_binding, c_binding), (w_binding1, c_binding1)],
+                            outputs: [
+                                (c_map, c_offset, out_bytes, n),
+                                (c_map1, c_offset1, out_bytes, n),
+                            ],
+                        };
+                        execute_qd2_burst(&mut burst)?;
                         pack_hits += 1;
-                        if let Some(previous) = pending_output.take() {
-                            verify_output(previous, &mut timing)?;
-                        }
-                        active.kernel.wait_slot(0, seq0)?;
-                        if !gpu_watchdog {
-                            verify_output((c_map, c_offset, out_bytes, n), &mut timing)?;
-                        }
-                        active.kernel.wait_slot(1, seq1)?;
-                        if !gpu_watchdog {
-                            verify_output((c_map1, c_offset1, out_bytes, n), &mut timing)?;
-                        }
                         op_idx += 2;
                         continue;
                     }
@@ -1357,6 +1444,57 @@ impl Runtime {
             timing.report(&mut active.kernel);
         }
         Ok(true)
+    }
+}
+
+trait Qd2Burst {
+    fn submit_slot(&mut self, slot: usize) -> xdna_driver::Result<u64>;
+    fn wait_slot(&mut self, slot: usize, seq: u64) -> xdna_driver::Result<()>;
+    fn verify_prev(&mut self) -> xdna_driver::Result<()>;
+    fn verify_slot(&mut self, slot: usize) -> xdna_driver::Result<()>;
+}
+
+fn merge_burst_error(first: &mut Option<XdnaError>, next: xdna_driver::Result<()>) {
+    if let Err(err) = next {
+        if matches!(err, XdnaError::Unquiesced { .. }) || first.is_none() {
+            *first = Some(err);
+        }
+    }
+}
+
+fn execute_qd2_burst<B: Qd2Burst>(burst: &mut B) -> xdna_driver::Result<()> {
+    let seq0 = burst.submit_slot(0)?;
+    let seq1 = match burst.submit_slot(1) {
+        Ok(seq1) => seq1,
+        Err(submit1_err) => {
+            let mut first = Some(submit1_err);
+            merge_burst_error(&mut first, burst.wait_slot(0, seq0));
+            return Err(first.unwrap());
+        }
+    };
+
+    let mut first_err = None;
+    merge_burst_error(&mut first_err, burst.verify_prev());
+
+    let wait0_res = burst.wait_slot(0, seq0);
+    let wait0_ok = wait0_res.is_ok();
+    merge_burst_error(&mut first_err, wait0_res);
+
+    if first_err.is_none() && wait0_ok {
+        merge_burst_error(&mut first_err, burst.verify_slot(0));
+    }
+
+    let wait1_res = burst.wait_slot(1, seq1);
+    let wait1_ok = wait1_res.is_ok();
+    merge_burst_error(&mut first_err, wait1_res);
+
+    if first_err.is_none() && wait1_ok {
+        merge_burst_error(&mut first_err, burst.verify_slot(1));
+    }
+
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
 }
 
@@ -2198,21 +2336,29 @@ mod shape_policy_tests {
     #[test]
     fn load_time_weight_histograms_select_only_eligible_modes() {
         for (model, histogram, expected) in [
-            ("Q4_K_M", [90, 1, 0, 9], ArrayWeights::Q4),
-            ("Q4_0", [100, 0, 0, 0], ArrayWeights::Q4),
-            ("Q8_0", [0, 99, 0, 1], ArrayWeights::Bfp16),
-            ("Q6_K", [0, 1, 0, 99], ArrayWeights::Q4),
-            ("Q2_K", [5, 0, 71, 24], ArrayWeights::Q2),
-            ("UD-Q4_K_M", [67, 1, 12, 20], ArrayWeights::Q4),
+            ("Q4_K_M", [90, 1, 0, 9, 0], ArrayWeights::Q4V3),
+            ("Q4_0", [0, 0, 0, 0, 100], ArrayWeights::Q4),
+            ("mixed Q4_K dominant", [80, 0, 0, 5, 15], ArrayWeights::Q4V3),
+            ("mixed Q4_0 dominant", [15, 0, 0, 5, 80], ArrayWeights::Q4),
+            ("tie Q4_K == Q4_0", [50, 0, 0, 0, 50], ArrayWeights::Q4),
+            ("Q8_0", [0, 99, 0, 1, 0], ArrayWeights::Bfp16),
+            ("Q6_K", [0, 1, 0, 99, 0], ArrayWeights::Q4),
+            ("Q2_K", [5, 0, 71, 24, 0], ArrayWeights::Q2),
+            ("UD-Q4_K_M", [67, 1, 12, 20, 0], ArrayWeights::Q4V3),
         ] {
             assert_eq!(
                 choose_catalog(histogram, false, true, true),
                 Some(expected),
                 "{model}"
             );
+            let disabled_expected = if histogram[0] > histogram[4] {
+                ArrayWeights::Q4V3
+            } else {
+                ArrayWeights::Q4
+            };
             assert_eq!(
                 choose_catalog(histogram, false, false, false),
-                Some(ArrayWeights::Q4),
+                Some(disabled_expected),
                 "{model}"
             );
             assert_eq!(
@@ -2221,6 +2367,24 @@ mod shape_policy_tests {
                 "{model} MoE"
             );
         }
+    }
+
+    #[test]
+    fn preferred_catalog_names_keep_q4_0_off_q4v3() {
+        assert!(!preferred_catalog_names(ArrayWeights::Q4)
+            .iter()
+            .any(|&(name, mode)| name == "q4v3-4x8-v4-m512" || mode == ArrayWeights::Q4V3));
+        assert_eq!(
+            preferred_catalog_names(ArrayWeights::Q4),
+            &[("q4-4x8-v4-m512", ArrayWeights::Q4)]
+        );
+        assert_eq!(
+            preferred_catalog_names(ArrayWeights::Q4V3),
+            &[
+                ("q4v3-4x8-v4-m512", ArrayWeights::Q4V3),
+                ("q4-4x8-v4-m512", ArrayWeights::Q4),
+            ]
+        );
     }
 
     fn bounds() -> ParametricShapes {
@@ -2320,5 +2484,201 @@ mod activation_reuse_tests {
         assert!(PackedActivation::lookup(packed, ActivationKey { bytes: 4, ..input }).is_none());
         // A new block or graph starts with an empty slot even at the same address.
         assert!(PackedActivation::lookup(None, input).is_none());
+    }
+}
+
+#[cfg(test)]
+mod qd2_retirement_tests {
+    use super::{execute_qd2_burst, Qd2Burst, Watchdog, XdnaError};
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event {
+        Submit(usize),
+        VerifyPrev,
+        Wait(usize, u64),
+        Verify(usize),
+    }
+
+    struct FakeQd2Burst {
+        events: Vec<Event>,
+        retired: [bool; 2],
+        seqs: [u64; 2],
+        submit_err: [Option<fn() -> XdnaError>; 2],
+        wait_err: [Option<fn() -> XdnaError>; 2],
+        prev_buf: Vec<f32>,
+        slot_bufs: [Vec<f32>; 2],
+    }
+
+    impl FakeQd2Burst {
+        fn ok() -> Self {
+            Self {
+                events: Vec::new(),
+                retired: [false, false],
+                seqs: [10, 11],
+                submit_err: [None, None],
+                wait_err: [None, None],
+                prev_buf: vec![1.0; 4],
+                slot_bufs: [vec![1.0; 4], vec![2.0; 4]],
+            }
+        }
+
+        fn verify_buf(buf: &[f32]) -> xdna_driver::Result<()> {
+            if !Watchdog::Full.verify(buf, 1, buf.len(), buf.len()) {
+                return Err(XdnaError::InvalidKernel(
+                    "prefill NaN/Inf watchdog triggered",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    impl Qd2Burst for FakeQd2Burst {
+        fn submit_slot(&mut self, slot: usize) -> xdna_driver::Result<u64> {
+            self.events.push(Event::Submit(slot));
+            if let Some(err) = self.submit_err[slot] {
+                return Err(err());
+            }
+            self.retired[slot] = false;
+            Ok(self.seqs[slot])
+        }
+
+        fn wait_slot(&mut self, slot: usize, seq: u64) -> xdna_driver::Result<()> {
+            self.events.push(Event::Wait(slot, seq));
+            assert_eq!(seq, self.seqs[slot]);
+            self.retired[slot] = true;
+            match self.wait_err[slot] {
+                Some(err) => Err(err()),
+                None => Ok(()),
+            }
+        }
+
+        fn verify_prev(&mut self) -> xdna_driver::Result<()> {
+            self.events.push(Event::VerifyPrev);
+            Self::verify_buf(&self.prev_buf)
+        }
+
+        fn verify_slot(&mut self, slot: usize) -> xdna_driver::Result<()> {
+            self.events.push(Event::Verify(slot));
+            Self::verify_buf(&self.slot_bufs[slot])
+        }
+    }
+
+    #[test]
+    fn happy_path_runs_expected_event_sequence() {
+        let mut burst = FakeQd2Burst::ok();
+        assert!(execute_qd2_burst(&mut burst).is_ok());
+        assert_eq!(burst.retired, [true, true]);
+        assert_eq!(
+            burst.events,
+            vec![
+                Event::Submit(0),
+                Event::Submit(1),
+                Event::VerifyPrev,
+                Event::Wait(0, 10),
+                Event::Verify(0),
+                Event::Wait(1, 11),
+                Event::Verify(1),
+            ]
+        );
+    }
+
+    #[test]
+    fn slot0_nan_retires_slot1_before_returning_watchdog_error() {
+        let mut burst = FakeQd2Burst::ok();
+        burst.slot_bufs[0][2] = f32::NAN;
+        let err = execute_qd2_burst(&mut burst).unwrap_err();
+        assert!(matches!(
+            err,
+            XdnaError::InvalidKernel("prefill NaN/Inf watchdog triggered")
+        ));
+        assert_eq!(burst.retired, [true, true]);
+        assert_eq!(
+            burst.events,
+            vec![
+                Event::Submit(0),
+                Event::Submit(1),
+                Event::VerifyPrev,
+                Event::Wait(0, 10),
+                Event::Verify(0),
+                Event::Wait(1, 11),
+            ]
+        );
+    }
+
+    #[test]
+    fn submit1_failure_retires_slot0_before_returning_submit_error() {
+        let mut burst = FakeQd2Burst::ok();
+        burst.submit_err[1] = Some(|| XdnaError::InvalidKernel("submit1 failed"));
+        let err = execute_qd2_burst(&mut burst).unwrap_err();
+        assert!(matches!(err, XdnaError::InvalidKernel("submit1 failed")));
+        assert_eq!(burst.retired, [true, false]);
+        assert_eq!(
+            burst.events,
+            vec![Event::Submit(0), Event::Submit(1), Event::Wait(0, 10)]
+        );
+    }
+
+    #[test]
+    fn verify_prev_nan_retires_both_slots_before_returning_watchdog_error() {
+        let mut burst = FakeQd2Burst::ok();
+        burst.prev_buf[0] = f32::NAN;
+        let err = execute_qd2_burst(&mut burst).unwrap_err();
+        assert!(matches!(
+            err,
+            XdnaError::InvalidKernel("prefill NaN/Inf watchdog triggered")
+        ));
+        assert_eq!(burst.retired, [true, true]);
+        assert_eq!(
+            burst.events,
+            vec![
+                Event::Submit(0),
+                Event::Submit(1),
+                Event::VerifyPrev,
+                Event::Wait(0, 10),
+                Event::Wait(1, 11),
+            ]
+        );
+    }
+
+    #[test]
+    fn wait0_command_state_still_retires_slot1() {
+        let mut burst = FakeQd2Burst::ok();
+        burst.wait_err[0] = Some(|| XdnaError::CommandState(4));
+        let err = execute_qd2_burst(&mut burst).unwrap_err();
+        assert!(matches!(err, XdnaError::CommandState(4)));
+        assert_eq!(burst.retired, [true, true]);
+        assert_eq!(
+            burst.events,
+            vec![
+                Event::Submit(0),
+                Event::Submit(1),
+                Event::VerifyPrev,
+                Event::Wait(0, 10),
+                Event::Wait(1, 11),
+            ]
+        );
+    }
+
+    #[test]
+    fn wait1_unquiesced_overrides_slot0_watchdog_error() {
+        let mut burst = FakeQd2Burst::ok();
+        burst.slot_bufs[0][1] = f32::NAN;
+        burst.wait_err[1] = Some(|| XdnaError::Unquiesced {
+            source: Box::new(XdnaError::CommandState(9)),
+        });
+        let err = execute_qd2_burst(&mut burst).unwrap_err();
+        assert!(matches!(err, XdnaError::Unquiesced { .. }));
+        assert_eq!(burst.retired, [true, true]);
+        assert_eq!(
+            burst.events,
+            vec![
+                Event::Submit(0),
+                Event::Submit(1),
+                Event::VerifyPrev,
+                Event::Wait(0, 10),
+                Event::Verify(0),
+                Event::Wait(1, 11),
+            ]
+        );
     }
 }
