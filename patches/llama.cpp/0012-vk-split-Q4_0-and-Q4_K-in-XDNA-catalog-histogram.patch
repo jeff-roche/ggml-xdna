@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ggml-xdna <dev@ggml-xdna>
+Date: Wed, 23 Dec 2026 07:55:00 -0500
+Subject: [PATCH 12/12] vk: split Q4_0 and Q4_K in XDNA catalog histogram
+
+Track GGML_TYPE_Q4_0 separately in histogram[4] while keeping it in
+total_eligible so Q4_0 models do not hit small-model auto-bypass or select
+the Q4_K-only q4v3-4x8-v4-m512 catalog. Call ggml_xdna_begin_catalog_v2
+when exported and fall back to the legacy 4-element ggml_xdna_begin_catalog
+ABI otherwise.
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -16941,7 +16941,7 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+     }
+ 
+     auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(buft->context);
+-    std::array<uint64_t, 4> histogram = {};
++    std::array<uint64_t, 5> histogram = {};
+     const char * min_elems_env = getenv("GGML_XDNA_MIN_WEIGHT_ELEMS");
+     const uint64_t min_elems = min_elems_env ? std::strtoull(min_elems_env, nullptr, 10) : 8388608;
+     for (int i = 0; i < count; ++i) {
+@@ -16959,16 +16959,16 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+             continue;
+         }
+         switch (tensor->type) {
+-            case GGML_TYPE_Q4_0:
+             case GGML_TYPE_Q4_K: histogram[0] += elements; break;
+             case GGML_TYPE_Q8_0: histogram[1] += elements; break;
+             case GGML_TYPE_Q2_K: histogram[2] += elements; break;
++            case GGML_TYPE_Q4_0: histogram[4] += elements; break;
+             default: histogram[3] += elements; break;
+         }
+     }
+ 
+     const auto min_model_elems_fn = reinterpret_cast<uint64_t (*)()>(ggml_vk_xdna_proc("ggml_xdna_min_model_elems"));
+-    const uint64_t total_eligible = histogram[0] + histogram[1] + histogram[2];
++    const uint64_t total_eligible = histogram[0] + histogram[1] + histogram[2] + histogram[4];
+     if (min_model_elems_fn && total_eligible < min_model_elems_fn()) {
+         if (getenv("GGML_XDNA_TRACE")) {
+             GGML_LOG_INFO("ggml_vulkan: XDNA auto-bypass small model (%llu < %llu eligible elements)\n",
+@@ -16981,9 +16981,24 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+         return ggml_backend_buft_alloc_buffer_n(&planner, tensors, count);
+     }
+ 
++    const auto begin_v2 = reinterpret_cast<bool (*)(const uint64_t *, size_t)>(ggml_vk_xdna_proc("ggml_xdna_begin_catalog_v2"));
+     const auto begin = reinterpret_cast<bool (*)(const uint64_t *)>(ggml_vk_xdna_proc("ggml_xdna_begin_catalog"));
+     const auto release = reinterpret_cast<void (*)()>(ggml_vk_xdna_proc("ggml_xdna_release_catalog"));
+-    if (!begin || !release || !begin(histogram.data())) {
++    bool started = false;
++    if (release) {
++        if (begin_v2) {
++            started = begin_v2(histogram.data(), histogram.size());
++        } else if (begin) {
++            const std::array<uint64_t, 4> legacy_histogram = {
++                histogram[0] + histogram[4],
++                histogram[1],
++                histogram[2],
++                histogram[3],
++            };
++            started = begin(legacy_histogram.data());
++        }
++    }
++    if (!started) {
+         planner.iface.alloc_buffer = [](ggml_backend_buffer_type_t type, size_t bytes) {
+             auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(type->context);
+             return ggml_vk_alloc_buffer(&ctx->device->buffer_type, bytes, false);
