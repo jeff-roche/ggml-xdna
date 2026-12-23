@@ -82,8 +82,58 @@ pub fn pack_activations_fp<T: Copy + Into<f32> + Sync>(
     match format {
         ActivationFormat::Bfp16 => pack_fp_tiles(rows, k, dst, token_tiles, 9, pack_bfp16_block),
         ActivationFormat::Bf16 => pack_fp_tiles(rows, k, dst, token_tiles, 16, pack_bf16_block),
-        ActivationFormat::Q8_1 => false,
+        ActivationFormat::Bfp16RowSlice | ActivationFormat::Q8_1 => false,
     }
+}
+
+/// Pack up to `plane_token_tiles` 64-token blocks into 4 contiguous 16-row BFP16
+/// ShimDMA planes (ABI v4) in one Rayon pass.
+/// `dst` must have length `4 * plane_stride_bytes` where
+/// `plane_stride_bytes = (k / 64) * plane_token_tiles * 1152`.
+pub fn pack_activations_fp_row_sliced<T: Copy + Into<f32> + Sync>(
+    rows: &[T],
+    k: usize,
+    dst: &mut [u8],
+    plane_stride_bytes: usize,
+) -> bool {
+    const SLICE_ROWS: usize = TILE_M / 4;
+    const ROW_BYTES: usize = 9;
+    const SLICE_TILE_BYTES: usize = SLICE_ROWS * (Q4_XDNA2_TILE_K / 8) * ROW_BYTES;
+    let token_tiles = rows.len() / (TILE_M * k);
+    let k_tiles = k / Q4_XDNA2_TILE_K;
+    let used_plane_bytes = k_tiles * token_tiles * SLICE_TILE_BYTES;
+    debug_assert!(token_tiles >= 1);
+    debug_assert_eq!(rows.len(), token_tiles * TILE_M * k);
+    debug_assert!(used_plane_bytes <= plane_stride_bytes);
+    debug_assert_eq!(dst.len(), 4 * plane_stride_bytes);
+    dst.par_chunks_exact_mut(plane_stride_bytes)
+        .enumerate()
+        .all(|(r, plane)| {
+            plane[..used_plane_bytes]
+                .par_chunks_exact_mut(token_tiles * SLICE_TILE_BYTES)
+                .enumerate()
+                .all(|(tk, k_chunk)| {
+                    let mut output_rows = k_chunk.as_chunks_mut::<ROW_BYTES>().0.iter_mut();
+                    let k_base = tk * Q4_XDNA2_TILE_K;
+                    for t in 0..token_tiles {
+                        let slice_row_base = t * TILE_M + r * SLICE_ROWS;
+                        for mb in (0..SLICE_ROWS).step_by(8) {
+                            for kb in (0..Q4_XDNA2_TILE_K).step_by(8) {
+                                for dm in 0..8 {
+                                    let start = (slice_row_base + mb + dm) * k + k_base + kb;
+                                    if !pack_bfp16_block(
+                                        &rows[start..start + 8],
+                                        output_rows.next().unwrap(),
+                                    ) {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    true
+                })
+        })
 }
 
 fn pack_fp_tiles<T: Sync>(

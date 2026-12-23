@@ -1,3 +1,5 @@
+mod concurrent;
+mod probe;
 mod telemetry;
 
 use std::ffi::{CStr, CString};
@@ -627,6 +629,43 @@ fn bench_prime_roundtrip(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--probe-array") {
+        let Some(dir) = args.get(2) else {
+            eprintln!("Usage: interop-bench --probe-array <catalog-dir>");
+            std::process::exit(2);
+        };
+        if let Err(err) = probe::run_array_probe(std::path::Path::new(dir)) {
+            eprintln!("Array probe failed: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--concurrent-bench") {
+        let Some(dir) = args.get(2) else {
+            eprintln!("Usage: interop-bench --concurrent-bench <catalog-dir>");
+            std::process::exit(2);
+        };
+        if let Err(err) = concurrent::run_concurrent_bench(std::path::Path::new(dir)) {
+            eprintln!("[G22A] FAIL: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--stress-depth2") {
+        let Some(dir) = args.get(2) else {
+            eprintln!("Usage: interop-bench --stress-depth2 <catalog-dir> [bursts]");
+            std::process::exit(2);
+        };
+        let bursts = args
+            .get(3)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(500);
+        if let Err(err) = probe::run_depth2_stress(std::path::Path::new(dir), bursts) {
+            eprintln!("[G21B] FAIL: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("--set-power-mode") {
         let mode = match (args.len(), args.get(2).map(String::as_str)) {
             (3, Some("default")) => PowerMode::Default,

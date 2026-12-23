@@ -1,0 +1,74 @@
+#version 450
+
+// 32x32 shared-memory tiled F32 GEMM (4x4 register blocking per thread, 64 threads/WG).
+// Matches RDNA 3.5 mul_mmq compute & memory pressure (~4 TFLOPS on Radeon 860M) without
+// requiring optional extensions, for G22A simultaneous GPU + NPU contention measurement.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A { float data_a[]; }; // [M, K]
+layout(binding = 1) readonly buffer B { float data_b[]; }; // [N, K] (row-major N x K)
+layout(binding = 2) writeonly buffer C { float data_c[]; }; // [M, N]
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint N;
+    uint K;
+} p;
+
+shared float sA[32][16];
+shared float sB[32][16];
+
+void main() {
+    const uint tx = gl_LocalInvocationID.x; // 0..7
+    const uint ty = gl_LocalInvocationID.y; // 0..7
+    const uint tid = ty * 8u + tx;          // 0..63
+    const uint row0 = gl_WorkGroupID.y * 32u + ty * 4u;
+    const uint col0 = gl_WorkGroupID.x * 32u + tx * 4u;
+
+    float acc[4][4];
+    for (uint i = 0u; i < 4u; ++i) {
+        for (uint j = 0u; j < 4u; ++j) {
+            acc[i][j] = 0.0;
+        }
+    }
+
+    const uint load_row = tid >> 1u;         // 0..31
+    const uint load_k0 = (tid & 1u) * 8u;    // 0 or 8
+
+    for (uint kb = 0u; kb < p.K; kb += 16u) {
+        const uint a_r = gl_WorkGroupID.y * 32u + load_row;
+        const uint b_r = gl_WorkGroupID.x * 32u + load_row;
+        for (uint kk = 0u; kk < 8u; ++kk) {
+            sA[load_row][load_k0 + kk] = (a_r < p.M && kb + load_k0 + kk < p.K)
+                ? data_a[a_r * p.K + kb + load_k0 + kk] : 0.0;
+            sB[load_row][load_k0 + kk] = (b_r < p.N && kb + load_k0 + kk < p.K)
+                ? data_b[b_r * p.K + kb + load_k0 + kk] : 0.0;
+        }
+        barrier();
+
+        for (uint kk = 0u; kk < 16u; ++kk) {
+            float a_reg[4];
+            float b_reg[4];
+            for (uint i = 0u; i < 4u; ++i) {
+                a_reg[i] = sA[ty * 4u + i][kk];
+                b_reg[i] = sB[tx * 4u + i][kk];
+            }
+            for (uint i = 0u; i < 4u; ++i) {
+                for (uint j = 0u; j < 4u; ++j) {
+                    acc[i][j] = fma(a_reg[i], b_reg[j], acc[i][j]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    for (uint i = 0u; i < 4u; ++i) {
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint r = row0 + i;
+            const uint c = col0 + j;
+            if (r < p.M && c < p.N) {
+                data_c[r * p.N + c] = acc[i][j];
+            }
+        }
+    }
+}

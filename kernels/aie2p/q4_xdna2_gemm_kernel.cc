@@ -504,8 +504,13 @@ static inline Acc32Float dequantization_offset(const aie::vector<float, 32> & of
 
 // Unpack and dequantize eight weight rows at a time, reusing the native
 // operands across every token block before moving to the next eight rows.
+#ifdef Q4_XDNA2_ROW_SLICED_ACTIVATIONS
+static inline void dequantize_strip(const q4_xdna2_tile_t * w, const WeightMetadata & meta,
+                                    unsigned nb, FpWeight * dst, [[maybe_unused]] unsigned slot = 0) {
+#else
 [[gnu::noinline]] static void dequantize_strip(const q4_xdna2_tile_t * w, const WeightMetadata & meta,
                                                unsigned nb, FpWeight * dst, [[maybe_unused]] unsigned slot = 0) {
+#endif
     const auto zeros = aie::load_v<64>(meta.zeros[nb * 8]);
 #ifdef Q4_XDNA2_COMPUTE_BFP16
     aie::block_vector_output_buffer_stream<FpWeight, 64> packed(dst);
@@ -519,6 +524,9 @@ static inline Acc32Float dequantization_offset(const aie::vector<float, 32> & of
         const FloatParts scales0(scale0), scales1(scale1);
         const auto offset0 = dequantization_offset(min0, scales0);
         const auto offset1 = dequantization_offset(min1, scales1);
+#ifdef Q4_XDNA2_ROW_SLICED_ACTIVATIONS
+        #pragma clang loop unroll(full)
+#endif
         for (unsigned kb = 0; kb < 4; ++kb) {
             const auto * src = w->qweights + (nb * 8 + group * 4 + kb) * 32;
             const auto q = aie::sub(aie::load_v<64>(reinterpret_cast<const uint4 *>(src)).unpack().cast_to<int8>(),
@@ -543,7 +551,11 @@ static inline Acc32Float dequantization_offset(const aie::vector<float, 32> & of
 }
 
 template<unsigned Rows>
+#ifdef Q4_XDNA2_ROW_SLICED_ACTIVATIONS
+static inline void fp_update_strip(const uint8_t * activation, const FpWeight * weights, float * c) {
+#else
 [[gnu::noinline]] static void fp_update_strip(const uint8_t * activation, const FpWeight * weights, float * c) {
+#endif
 #ifdef Q4_XDNA2_COMPUTE_BFP16
     const auto * start = reinterpret_cast<const FpWeight *>(activation);
     for (unsigned row = 0; row < Rows; row += 16) {
@@ -555,7 +567,11 @@ template<unsigned Rows>
         FpMmul bot0(aie::load_v<64>(out + 8 * 64)), bot1(aie::load_v<64>(out + 9 * 64));
         // Seek between rows and columns after consuming two adjacent K
         // operands. Each operand feeds two independent accumulator chains.
+#ifdef Q4_XDNA2_ROW_SLICED_ACTIVATIONS
+#pragma clang loop unroll(full)
+#else
 #pragma clang loop unroll_count(2)
+#endif
         for (unsigned kb = 0; kb < 8; kb += 2) {
             const auto a0 = in_a.pop();
             const auto a1 = in_a.pop_seek(6);
@@ -819,39 +835,61 @@ extern "C" void q4_xdna2_gemm_prepare_bfp16(const q4_xdna2_tile_t * w, uint32_t 
 }
 
 extern "C" void q4_xdna2_gemm_stream_16x64(
-    const uint8_t * a, const uint32_t * workspace, float * c, int32_t row
+    const uint8_t * a, const uint32_t * workspace, float * c, [[maybe_unused]] int32_t row
 ) {
     if (!workspace[FpWeightTileBytes / sizeof(uint32_t)] ||
         (__builtin_bit_cast(uint32_t, c[0]) & 0x7f800000) == 0x7f800000) {
         c[0] = __builtin_nanf("");
         return;
     }
+#ifdef Q4_XDNA2_ROW_SLICED_ACTIVATIONS
+    const auto * activation = a;
+#else
     constexpr unsigned row_bytes = Q4_XDNA2_ACTIVATION_BFP16_BYTES / Q4_XDNA2_TILE_M;
+    const auto * activation = a + row * row_bytes;
+#endif
     const auto * bytes = reinterpret_cast<const uint8_t *>(workspace);
     for (unsigned nb = 0; nb < 8; nb += FpStripCount) {
         const auto * weights = reinterpret_cast<const FpWeight *>(bytes + nb * FpStripBytes);
-        fp_update_strip<16>(a + row * row_bytes, weights, c + nb * 64);
+        fp_update_strip<16>(activation, weights, c + nb * 64);
     }
 }
 
 extern "C" void q4_xdna2_gemm_emit_16x64(const float * accum, float * out) {
+#ifdef Q4_XDNA2_ROW_SLICED_ACTIVATIONS
+    for (unsigned row = 0; row < 16; row += 8) {
+        const auto * src = accum + row * Q4_XDNA2_TILE_N;
+        auto * dst = out + row * Q4_XDNA2_TILE_N;
+        for (unsigned i = 0; i < 8; ++i) {
+            for (unsigned j = 0; j < 8; ++j) {
+                aie::store_v(dst + (j * 8 + i) * 8, aie::load_v<8>(src + (i * 8 + j) * 8));
+            }
+        }
+    }
+#else
     for (unsigned i = 0; i < 16 * 64; i += 32) {
         aie::store_v(out + i, aie::load_v<32>(accum + i));
     }
     finalize_output<16>(out);
+#endif
 }
 
 #ifdef BFP16_XDNA2_NATIVE_WEIGHTS
 extern "C" void bfp16_xdna2_gemm_stream_16x64(
-    const uint8_t * a, const uint8_t * w, float * c, int32_t row
+    const uint8_t * a, const uint8_t * w, float * c, [[maybe_unused]] int32_t row
 ) {
     constexpr unsigned block_bytes = aie::block_vector<bfp16ebs8, 64>::memory_bytes();
     constexpr unsigned strip_bytes = 2 * 8 * block_bytes;
+#ifdef Q4_XDNA2_ROW_SLICED_ACTIVATIONS
+    const auto * activation = a;
+#else
     constexpr unsigned row_bytes = Q4_XDNA2_ACTIVATION_BFP16_BYTES / Q4_XDNA2_TILE_M;
+    const auto * activation = a + row * row_bytes;
+#endif
     static_assert(4 * strip_bytes == BFP16_XDNA2_TILE_BYTES);
     for (unsigned nb = 0; nb < 8; nb += 2) {
         const auto * weights = reinterpret_cast<const FpWeight *>(w + nb / 2 * strip_bytes);
-        fp_update_strip<16>(a + row * row_bytes, weights, c + nb * 64);
+        fp_update_strip<16>(activation, weights, c + nb * 64);
     }
 }
 #endif
@@ -894,6 +932,93 @@ extern "C" void q2_xdna2_gemm_prepare_bfp16(const q2_xdna2_tile_t * w, uint32_t 
                     const auto w0 = dequantize_quad(q.extract<32>(0), s0, offset0);
                     const auto w1 = dequantize_quad(q.extract<32>(1), s1, offset1);
                     packed.push_seek(aie::concat(w0, w1).to_vector<FpWeight>(), 1);
+                }
+            }
+        }
+    }
+}
+#endif
+
+#ifdef Q4V3_XDNA2_NATIVE_WEIGHTS
+struct alignas(64) Q4V3DecodedMeta {
+    float scales[8][64];
+    float mins[8][64];
+    uint32_t finite;
+    uint32_t _pad[15];
+};
+static_assert(sizeof(Q4V3DecodedMeta) == (8 * 64 * 2 + 16) * sizeof(uint32_t));
+
+extern "C" void q4v3_xdna2_decode_header(const uint8_t * hdr_bytes, uint32_t * meta_words) {
+    const auto * hdr = reinterpret_cast<const q4_xdna2_superblock_t *>(hdr_bytes);
+    auto * meta = reinterpret_cast<Q4V3DecodedMeta *>(meta_words);
+    bool finite = true;
+    for (unsigned n = 0; n < 64; n += 16) {
+        const auto factors = aie::load_v<32>(reinterpret_cast<const uint16 *>(hdr->factors + n));
+        const HalfFactor hd(aie::filter_even(factors));
+        const HalfFactor hdm(aie::filter_odd(factors));
+        finite &= (hd.invalid.to_uint32() | hdm.invalid.to_uint32()) == 0;
+
+        const auto sc_lo_w = aie::load_v<32>(reinterpret_cast<const uint16 *>(hdr->sc_lo + n));
+        const auto m_lo_w  = aie::load_v<32>(reinterpret_cast<const uint16 *>(hdr->m_lo + n));
+        const auto hi_w    = aie::load_v<32>(reinterpret_cast<const uint16 *>(hdr->hi_bits + n));
+
+        const auto sc_lo_03 = aie::filter_even(sc_lo_w);
+        const auto sc_lo_47 = aie::filter_odd(sc_lo_w);
+        const auto m_lo_03  = aie::filter_even(m_lo_w);
+        const auto m_lo_47  = aie::filter_odd(m_lo_w);
+        const auto sc_hi    = aie::filter_even(hi_w);
+        const auto m_hi     = aie::filter_odd(hi_w);
+
+        #pragma clang loop unroll(full)
+        for (unsigned g = 0; g < 8; ++g) {
+            const auto sc_lo_g = (g < 4) ? aie::downshift(sc_lo_03, g * 4) : aie::downshift(sc_lo_47, (g - 4) * 4);
+            const auto m_lo_g  = (g < 4) ? aie::downshift(m_lo_03, g * 4)  : aie::downshift(m_lo_47, (g - 4) * 4);
+            const auto sc_hi_g = aie::bit_and(uint16{3}, aie::downshift(sc_hi, g * 2));
+            const auto m_hi_g  = aie::bit_and(uint16{3}, aie::downshift(m_hi, g * 2));
+            const auto sc = aie::bit_or(aie::bit_and(uint16{15}, sc_lo_g), aie::upshift(sc_hi_g, 4));
+            const auto m  = aie::bit_or(aie::bit_and(uint16{15}, m_lo_g),  aie::upshift(m_hi_g, 4));
+            aie::store_v(meta->scales[g] + n, hd.scaled(sc));
+            aie::store_v(meta->mins[g] + n, aie::neg(hdm.scaled(m)));
+        }
+    }
+    meta->finite = finite ? 1u : 0u;
+}
+
+extern "C" void q4v3_xdna2_prepare_half(
+    const uint32_t * meta_words, const uint8_t * qw_half, uint32_t * workspace,
+    int32_t quarter, int32_t half
+) {
+    const auto * meta = reinterpret_cast<const Q4V3DecodedMeta *>(meta_words);
+    workspace[FpWeightTileBytes / sizeof(uint32_t)] = meta->finite;
+    if (!meta->finite) {
+        return;
+    }
+    const unsigned g_base = static_cast<unsigned>(quarter) * 2;
+    const unsigned nb_base = static_cast<unsigned>(half) * 4;
+    auto * bytes = reinterpret_cast<uint8_t *>(workspace);
+    for (unsigned local_nb = 0; local_nb < 4; local_nb += FpStripCount) {
+        const unsigned nb = nb_base + local_nb;
+        auto * weights = reinterpret_cast<FpWeight *>(bytes + nb * FpStripBytes);
+        for (unsigned strip = 0; strip < FpStripCount; ++strip) {
+            const unsigned cur_nb = nb + strip;
+            const unsigned cur_local_nb = local_nb + strip;
+            aie::block_vector_output_buffer_stream<FpWeight, 64> packed(weights);
+            packed.seek(strip);
+            for (unsigned group = 0; group < 2; ++group) {
+                const auto [scale0, scale1] =
+                    repeat_row_factors(aie::load_v<8>(meta->scales[g_base + group] + cur_nb * 8));
+                const auto [min0, min1] =
+                    repeat_row_factors(aie::load_v<8>(meta->mins[g_base + group] + cur_nb * 8));
+                const FloatParts scales0(scale0), scales1(scale1);
+                const auto offset0 = dequantization_offset(min0, scales0);
+                const auto offset1 = dequantization_offset(min1, scales1);
+                #pragma clang loop unroll(full)
+                for (unsigned kb = 0; kb < 4; ++kb) {
+                    const auto * src = qw_half + (cur_local_nb * 8 + group * 4 + kb) * 32;
+                    const auto q = aie::load_v<64>(reinterpret_cast<const uint4 *>(src)).unpack().cast_to<int8>();
+                    const auto weight0 = dequantize_quad(q.extract<32>(0), scales0, offset0);
+                    const auto weight1 = dequantize_quad(q.extract<32>(1), scales1, offset1);
+                    packed.push_seek(aie::concat(weight0, weight1).to_vector<FpWeight>(), 1);
                 }
             }
         }

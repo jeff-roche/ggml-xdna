@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 root=$PWD
 llama="$root/third_party/llama.cpp"
 patches=("$root"/patches/llama.cpp/0*.patch)
-[[ ${#patches[@]} == 10 ]]
+[[ ${#patches[@]} == 11 ]]
 for i in "${!patches[@]}"; do
     printf -v number '%04d' "$((i + 1))"
     [[ ${patches[i]##*/} == "$number"-*.patch ]]
@@ -39,5 +39,5 @@ if [[ $checkout != "$head" && $checkout != "$tree" ]]; then
     echo "llama.cpp worktree differs from both HEAD and the verified patched tree." >&2
     exit 1
 fi
-echo "Vulkan patches 0001–0010 apply and reverse cleanly; all changes are confined to ggml/src/ggml-vulkan/." >&2
+echo "Vulkan patches 0001–0011 apply and reverse cleanly; all changes are confined to ggml/src/ggml-vulkan/." >&2
 if [[ ${1:-} == --tree ]]; then printf '%s\n' "$tree"; fi

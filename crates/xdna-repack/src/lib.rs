@@ -5,6 +5,7 @@ pub mod bfp16;
 pub mod cache;
 mod cache_flush;
 pub mod q2;
+pub mod q4v3;
 
 use q4_xdna2_abi::{
     group_index, qweight_byte_offset, tile_count, tiles_k, tiles_n, Q4Xdna2Tile, Q4_XDNA2_TILE_K,
@@ -300,7 +301,7 @@ fn repack_q4_k(
 
 /// Packs 8 6-bit `(sc, m)` pairs into GGUF `block_q4_K::scales[12]`.
 #[inline]
-fn pack_scale_min_k4(sc: &[u8; 8], m: &[u8; 8]) -> [u8; 12] {
+pub(crate) fn pack_scale_min_k4(sc: &[u8; 8], m: &[u8; 8]) -> [u8; 12] {
     let mut q = [0u8; 12];
     for j in 0..4 {
         q[j] = (sc[j] & 63) | ((sc[j + 4] >> 4) << 6);
@@ -609,7 +610,7 @@ unsafe fn repack_ffi(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use half::f16;
 
@@ -631,7 +632,7 @@ mod tests {
         out
     }
 
-    fn ref_dequant_q4_k(src: &[u8], n: usize, k: usize) -> Vec<f32> {
+    pub(crate) fn ref_dequant_q4_k(src: &[u8], n: usize, k: usize) -> Vec<f32> {
         let blocks_per_row = k / Q4_K_BLOCK_SIZE;
         let row_bytes = blocks_per_row * Q4_K_BLOCK_BYTES;
         let mut out = vec![0.0f32; n * k];
@@ -682,7 +683,7 @@ mod tests {
         buf
     }
 
-    fn make_synthetic_q4_k(n: usize, k: usize) -> Vec<u8> {
+    pub(crate) fn make_synthetic_q4_k(n: usize, k: usize) -> Vec<u8> {
         let blocks_per_row = k / Q4_K_BLOCK_SIZE;
         let row_bytes = blocks_per_row * Q4_K_BLOCK_BYTES;
         let mut buf = vec![0u8; n * row_bytes];

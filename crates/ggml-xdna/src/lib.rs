@@ -413,6 +413,9 @@ unsafe extern "C" fn xdna_get_proc_address(
         b"ggml_xdna_prefill_supports_q2_weight_shape" => {
             native_prefill::supports_q2_weight_shape as *mut c_void
         }
+        b"ggml_xdna_prefill_supports_q4v3_weight_shape" => {
+            native_prefill::supports_q4v3_weight_shape as *mut c_void
+        }
         b"ggml_xdna_prefill_supports" => native_prefill::supports as *mut c_void,
         b"ggml_xdna_prefill_supports_shape" => native_prefill::supports_shape as *mut c_void,
         b"ggml_xdna_prefill_supports_bfp16_weight_shape" => {
@@ -423,6 +426,11 @@ unsafe extern "C" fn xdna_get_proc_address(
         }
         b"ggml_xdna_prefill_run" => native_prefill::run as *mut c_void,
         b"ggml_xdna_prefill_run_group" => native_prefill::run_group as *mut c_void,
+        b"ggml_xdna_gpu_pack_prepare" => native_prefill::gpu_pack_prepare as *mut c_void,
+        b"ggml_xdna_prefill_run_group_prepacked" => {
+            native_prefill::run_group_prepacked as *mut c_void
+        }
+        b"ggml_xdna_min_model_elems" => native_prefill::min_model_elems as *mut c_void,
         b"ggml_xdna_prefill_run_rms_group" => native_prefill::run_rms_group as *mut c_void,
         b"ggml_xdna_prefill_supports_rms_width" => {
             native_prefill::supports_rms_width as *mut c_void

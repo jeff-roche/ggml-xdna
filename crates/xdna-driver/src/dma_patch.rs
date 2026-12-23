@@ -7,7 +7,8 @@
 use q4_xdna2_abi::{
     ActivationFormat, Q4Xdna2GemmControl, BFP16_XDNA2_TILE_BYTES, Q2_XDNA2_TILE_BYTES,
     Q4_XDNA2_ACTIVATION_TILE_BYTES, Q4_XDNA2_TILE_BYTES, Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_M,
-    Q4_XDNA2_TILE_N, XDNA2_WEIGHT_MODE_BFP16, XDNA2_WEIGHT_MODE_Q2, XDNA2_WEIGHT_MODE_Q4,
+    Q4_XDNA2_TILE_N, Q4_XDNA2_V3_TILE_BYTES, XDNA2_WEIGHT_MODE_BFP16, XDNA2_WEIGHT_MODE_Q2,
+    XDNA2_WEIGHT_MODE_Q4, XDNA2_WEIGHT_MODE_Q4_V3,
 };
 
 use crate::{Result, XdnaError};
@@ -35,6 +36,7 @@ const ARRAY_OUTPUT_D1: usize = 32;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArrayWeights {
     Q4,
+    Q4V3,
     Bfp16,
     Q2,
     Unified,
@@ -44,6 +46,7 @@ impl ArrayWeights {
     fn reference_mode(self) -> u32 {
         match self {
             Self::Q4 | Self::Unified => XDNA2_WEIGHT_MODE_Q4,
+            Self::Q4V3 => XDNA2_WEIGHT_MODE_Q4_V3,
             Self::Bfp16 => XDNA2_WEIGHT_MODE_BFP16,
             Self::Q2 => XDNA2_WEIGHT_MODE_Q2,
         }
@@ -58,6 +61,7 @@ fn weight_tile_bytes(mode: u32) -> usize {
     match mode {
         XDNA2_WEIGHT_MODE_Q2 => Q2_XDNA2_TILE_BYTES,
         XDNA2_WEIGHT_MODE_BFP16 => BFP16_XDNA2_TILE_BYTES,
+        XDNA2_WEIGHT_MODE_Q4_V3 => Q4_XDNA2_V3_TILE_BYTES,
         _ => Q4_XDNA2_TILE_BYTES,
     }
 }
@@ -94,6 +98,14 @@ impl RuntimeGemmShape {
         Self::for_weight_mode(k, n, 8, ActivationFormat::Bfp16, XDNA2_WEIGHT_MODE_BFP16)
     }
 
+    pub fn for_bfp16_weights_with_format(
+        k: usize,
+        n: usize,
+        format: ActivationFormat,
+    ) -> Option<Self> {
+        Self::for_weight_mode(k, n, 8, format, XDNA2_WEIGHT_MODE_BFP16)
+    }
+
     pub fn for_q2_weights(k: usize, n: usize) -> Option<Self> {
         if !k.is_multiple_of(256) {
             return None;
@@ -101,7 +113,18 @@ impl RuntimeGemmShape {
         Self::for_weight_mode(k, n, 8, ActivationFormat::Bfp16, XDNA2_WEIGHT_MODE_Q2)
     }
 
-    fn for_weight_mode(
+    pub fn for_q4v3_weights_with_format(
+        k: usize,
+        n: usize,
+        format: ActivationFormat,
+    ) -> Option<Self> {
+        if !k.is_multiple_of(256) {
+            return None;
+        }
+        Self::for_weight_mode(k, n, 8, format, XDNA2_WEIGHT_MODE_Q4_V3)
+    }
+
+    pub fn for_weight_mode(
         k: usize,
         n: usize,
         columns: u32,
@@ -145,13 +168,35 @@ impl RuntimeGemmShape {
     }
 
     pub fn activation_bo_bytes(&self) -> usize {
-        self.activation_bytes + self.format.tile_bytes()
+        self.activation_bytes + self.format.slice_bytes()
     }
 
-    /// Byte stride between group headers. A group occupies one slot per
-    /// 64-token tile even though it transfers only one control header.
+    /// Byte stride between group headers.
+    /// For ABI v3, a group occupies one slot per 64-token tile even though it
+    /// transfers only one control header. For ABI v4 (row-sliced), a group has
+    /// one 1,152 B control header followed by four contiguous row-slice planes.
     pub fn activation_group_stride(&self, token_tiles: usize) -> usize {
-        self.activation_bo_bytes() * token_tiles
+        if self.format.slices() > 1 {
+            self.format.slice_bytes() + self.activation_bytes * token_tiles
+        } else {
+            self.activation_bo_bytes() * token_tiles
+        }
+    }
+
+    /// Bytes per ShimDMA activation channel in one group of `token_tiles` blocks.
+    pub fn activation_plane_bytes(&self, token_tiles: usize) -> usize {
+        (self.activation_bytes / self.format.slices()) * token_tiles
+    }
+
+    /// Minimum activation binding length for `blocks` 64-token tiles.
+    pub fn required_activation_bytes(&self, blocks: usize, token_tiles: usize) -> Option<usize> {
+        if self.format.slices() > 1 {
+            blocks
+                .div_ceil(token_tiles)
+                .checked_mul(self.activation_group_stride(token_tiles))
+        } else {
+            self.activation_bo_bytes().checked_mul(blocks)
+        }
     }
 
     pub fn weight_bytes(&self) -> usize {
@@ -161,8 +206,13 @@ impl RuntimeGemmShape {
     pub fn control(&self) -> Q4Xdna2GemmControl {
         let mut reserved = [0; 13];
         reserved[1] = self.weight_mode;
+        let k_tiles = if self.weight_mode == XDNA2_WEIGHT_MODE_Q4_V3 {
+            self.k_tiles / 4
+        } else {
+            self.k_tiles
+        };
         Q4Xdna2GemmControl {
-            k_tiles: self.k_tiles,
+            k_tiles,
             n_tiles: self.n_tiles / self.columns,
             input_layout: 0,
             reserved,
@@ -223,21 +273,27 @@ impl RuntimeDma {
             return Err(invalid());
         }
         let columns = columns as usize;
-        let transfers = 2 + 2 * columns;
+        let slices = format.slices();
+        let transfers = 2 * slices + 2 * columns;
         if txn.len() != 16 + transfers * (ARRAY_TRANSFER_BYTES + ARRAY_WAIT_BYTES)
             || word(txn, 8) as usize != 5 * transfers
         {
             return Err(invalid());
         }
-        let first_output = 16 + (columns + 2) * ARRAY_TRANSFER_BYTES;
+        let first_output = 16 + (2 * slices + columns) * ARRAY_TRANSFER_BYTES;
         let output_rows = (word(txn, first_output + ARRAY_OUTPUT_D1) & D1_WRAP) >> 20;
         let token_tiles = match (output_rows as usize, format) {
-            (Q4_XDNA2_TILE_M, _) => 1,
+            (
+                Q4_XDNA2_TILE_M,
+                ActivationFormat::Q8_1 | ActivationFormat::Bfp16 | ActivationFormat::Bf16,
+            ) => 1,
             (128, ActivationFormat::Bfp16) => 2,
-            (256, ActivationFormat::Bfp16) => 4,
+            (256, ActivationFormat::Bfp16 | ActivationFormat::Bfp16RowSlice) => 4,
+            (384, ActivationFormat::Bfp16 | ActivationFormat::Bfp16RowSlice) => 6,
+            (512, ActivationFormat::Bfp16 | ActivationFormat::Bfp16RowSlice) => 8,
             _ => return Err(invalid()),
         };
-        if weights != ArrayWeights::Q4 && (columns != 8 || token_tiles != 4) {
+        if (weights != ArrayWeights::Q4 || slices > 1) && (columns != 8 || token_tiles < 4) {
             return Err(invalid());
         }
         let reference = RuntimeGemmShape::for_weight_mode(
@@ -249,31 +305,58 @@ impl RuntimeDma {
         )
         .unwrap();
         let stripe = ARRAY_REFERENCE_N / columns;
+        let col_stride = columns / slices;
+        let mut shared_act_ch: Option<u32> = None;
         for i in 0..transfers {
             let at = 16 + i * ARRAY_TRANSFER_BYTES;
             let wait = 16 + transfers * ARRAY_TRANSFER_BYTES + i * ARRAY_WAIT_BYTES;
-            let (binding, column, bytes, addend) = match i {
-                0 => (0, 0, format.tile_bytes(), 0),
-                1 => (
+            let (binding, column, bytes, addend) = if i < slices {
+                (0, i * col_stride, format.slice_bytes(), 0)
+            } else if i < 2 * slices {
+                let r = i - slices;
+                let plane_bytes = reference.activation_plane_bytes(token_tiles);
+                (
                     0,
-                    0,
-                    reference.activation_bytes * token_tiles,
-                    format.tile_bytes(),
-                ),
-                i if i < columns + 2 => {
-                    let col = i - 2;
-                    let bytes = reference.weight_bytes / columns;
-                    (1, col, bytes, col * bytes)
+                    r * col_stride,
+                    plane_bytes,
+                    format.slice_bytes() + r * plane_bytes,
+                )
+            } else if i < 2 * slices + columns {
+                let col = i - 2 * slices;
+                let bytes = reference.weight_bytes / columns;
+                (1, col, bytes, col * bytes)
+            } else {
+                let col = i - 2 * slices - columns;
+                (
+                    2,
+                    col,
+                    reference.output_bytes / columns * token_tiles,
+                    col * stripe * 4,
+                )
+            };
+            let wait_flags = word(txn, wait + 12);
+            let wait_flags_ok = if binding == 2 || (binding == 1 && column % col_stride != 0) {
+                wait_flags == 0x00010100
+            } else if binding == 0 {
+                let ch = match wait_flags {
+                    0x00010100 => 0,
+                    0x01010100 => 1,
+                    _ => return Err(invalid()),
+                };
+                match shared_act_ch {
+                    Some(prev) => prev == ch,
+                    None => {
+                        shared_act_ch = Some(ch);
+                        true
+                    }
                 }
-                i => {
-                    let col = i - columns - 2;
-                    (
-                        2,
-                        col,
-                        reference.output_bytes / columns * token_tiles,
-                        col * stripe * 4,
-                    )
-                }
+            } else {
+                let expected = if shared_act_ch == Some(0) {
+                    0x01010100
+                } else {
+                    0x00010100
+                };
+                wait_flags == expected
             };
             if word(txn, at) != 1
                 || word(txn, at + 8) >> 25 != column as u32
@@ -288,7 +371,7 @@ impl RuntimeDma {
                 || word(txn, wait) != 0x80
                 || word(txn, wait + 4) != ARRAY_WAIT_BYTES as u32
                 || word(txn, wait + 8) != ((column as u32) << 16) | u32::from(binding != 2)
-                || word(txn, wait + 12) != if i == 2 { 0x01010100 } else { 0x00010100 }
+                || !wait_flags_ok
             {
                 return Err(invalid());
             }
@@ -300,10 +383,12 @@ impl RuntimeDma {
                 return Err(invalid());
             }
         }
-        if word(txn, 16 + ARRAY_TRANSFER_BYTES + ARRAY_QUEUE) & QUEUE_REPEAT
-            != (reference.n_tiles / columns as u32 - 1) << 16
-        {
-            return Err(invalid());
+        for r in 0..slices {
+            if word(txn, 16 + (slices + r) * ARRAY_TRANSFER_BYTES + ARRAY_QUEUE) & QUEUE_REPEAT
+                != (reference.n_tiles / columns as u32 - 1) << 16
+            {
+                return Err(invalid());
+            }
         }
         Ok(Self {
             columns: columns as u32,
@@ -325,7 +410,19 @@ impl RuntimeDma {
     ) -> u64 {
         let columns = self.columns as usize;
         match (columns, binding) {
-            (1, _) | (_, 0) => reference_offset,
+            (1, _) => reference_offset,
+            (_, 0) => {
+                if self.format.slices() > 1 && reference_offset > 0 {
+                    let slice_bytes = self.format.slice_bytes() as u64;
+                    let ref_plane = ((ARRAY_REFERENCE_K / Q4_XDNA2_TILE_K)
+                        * self.token_tiles
+                        * self.format.slice_bytes()) as u64;
+                    let plane = (reference_offset - slice_bytes) / ref_plane;
+                    slice_bytes + plane * shape.activation_plane_bytes(self.token_tiles) as u64
+                } else {
+                    reference_offset
+                }
+            }
             (_, 1) => {
                 let reference_stripe = (ARRAY_REFERENCE_N / Q4_XDNA2_TILE_N / columns)
                     * (ARRAY_REFERENCE_K / Q4_XDNA2_TILE_K)
@@ -355,20 +452,23 @@ impl RuntimeDma {
         };
         if self.columns > 1 {
             let columns = self.columns as usize;
-            let activation = 16 + ARRAY_TRANSFER_BYTES;
-            replace(
-                activation + ARRAY_LENGTH,
-                u32::MAX,
-                (shape.activation_bytes / 4 * token_tiles) as u32,
-            );
-            replace(
-                activation + ARRAY_QUEUE,
-                QUEUE_REPEAT,
-                (shape.n_tiles / self.columns - 1) << 16,
-            );
+            let slices = self.format.slices();
+            for r in 0..slices {
+                let activation = 16 + (slices + r) * ARRAY_TRANSFER_BYTES;
+                replace(
+                    activation + ARRAY_LENGTH,
+                    u32::MAX,
+                    (shape.activation_plane_bytes(token_tiles) / 4) as u32,
+                );
+                replace(
+                    activation + ARRAY_QUEUE,
+                    QUEUE_REPEAT,
+                    (shape.n_tiles / self.columns - 1) << 16,
+                );
+            }
             let n = shape.n_tiles * Q4_XDNA2_TILE_N as u32;
             for col in 0..columns {
-                let weights = 16 + (col + 2) * ARRAY_TRANSFER_BYTES;
+                let weights = 16 + (2 * slices + col) * ARRAY_TRANSFER_BYTES;
                 let output = weights + columns * ARRAY_TRANSFER_BYTES;
                 replace(
                     weights + ARRAY_LENGTH,
@@ -407,7 +507,7 @@ impl RuntimeDma {
             && (shape.weight_mode == self.weights.reference_mode()
                 || (self.weights == ArrayWeights::Unified
                     && shape.weight_mode == XDNA2_WEIGHT_MODE_BFP16))
-            && u32::try_from(shape.activation_bytes / 4 * self.token_tiles).is_ok()
+            && u32::try_from(shape.activation_plane_bytes(self.token_tiles) / 4).is_ok()
             && u32::try_from(shape.output_bytes / self.columns as usize / 4 * self.token_tiles)
                 .is_ok()
     }
@@ -551,6 +651,44 @@ mod tests {
             assert_eq!(
                 word(&txn, group_bytes + output + ARRAY_OUTPUT_D1),
                 ((tail as u32 * 64) << 20) | 1023,
+            );
+        }
+    }
+
+    #[test]
+    fn row_sliced_v4_patches_all_four_channels_and_offsets() {
+        let columns = 8;
+        let format = ActivationFormat::Bfp16RowSlice;
+        let shape = RuntimeGemmShape::for_bfp16_weights_with_format(5120, 17408, format).unwrap();
+        assert_eq!(shape.activation_plane_bytes(4), 80 * 4 * 1152);
+        assert_eq!(shape.activation_group_stride(4), 1152 + 4 * 80 * 4 * 1152);
+        let dma = RuntimeDma {
+            columns,
+            format,
+            token_tiles: 4,
+            weights: ArrayWeights::Bfp16,
+        };
+        assert!(dma.supports(&shape));
+        let ref_plane = 32 * 4 * 1152u64;
+        assert_eq!(dma.binding_offset(&shape, 0, 0), 0);
+        for r in 0..4u64 {
+            assert_eq!(
+                dma.binding_offset(&shape, 0, 1152 + r * ref_plane),
+                1152 + r * (80 * 4 * 1152u64)
+            );
+        }
+        let transfers = 24;
+        let group_bytes = transfers * (ARRAY_TRANSFER_BYTES + ARRAY_WAIT_BYTES);
+        let mut txn = vec![0; 16 + 2 * group_bytes];
+        dma.patch(&mut txn, &shape, 4, 0);
+        dma.patch(&mut txn, &shape, 1, group_bytes);
+        for r in 0..4 {
+            let act0 = 16 + (4 + r) * ARRAY_TRANSFER_BYTES;
+            assert_eq!(word(&txn, act0 + ARRAY_LENGTH), (80 * 4 * 1152 / 4) as u32);
+            assert_eq!(word(&txn, act0 + ARRAY_QUEUE) & QUEUE_REPEAT, 33 << 16);
+            assert_eq!(
+                word(&txn, group_bytes + act0 + ARRAY_LENGTH),
+                (80 * 1152 / 4) as u32
             );
         }
     }

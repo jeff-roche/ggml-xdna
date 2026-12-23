@@ -1,5 +1,6 @@
 //! Native KMQ submission for compiler-generated AIE2P GEMM programs.
 
+use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -193,6 +194,12 @@ impl SharedBo {
     pub fn binding(&self) -> (u32, u64, usize) {
         (self.bo.handle, self.address, self.mapping.len())
     }
+
+    pub fn export_dmabuf_fd(&self) -> Result<OwnedFd> {
+        self.bo
+            .device
+            .prime_handle_to_fd(self.bo.handle, sys::DRM_CLOEXEC | sys::DRM_RDWR)
+    }
 }
 
 struct Context {
@@ -260,14 +267,20 @@ impl GemmHeap {
     }
 }
 
-/// One configured AIE2P GEMM program. Retains its command BO, PDI and
-/// instruction BO across dispatches.
-pub struct GemmKernel {
-    timing: Option<DispatchTiming>,
-    context: Option<Context>,
+pub const MAX_QUEUE_SLOTS: usize = 2;
+
+struct CommandSlot {
     command_map: MmapRegion,
     command: Bo,
     instructions: Instructions,
+}
+
+/// One configured AIE2P GEMM program. Retains its command BO, PDI and
+/// instruction BO across dispatches (with 2 slots for async/depth-2 queuing).
+pub struct GemmKernel {
+    timing: Option<DispatchTiming>,
+    context: Option<Context>,
+    slots: [CommandSlot; MAX_QUEUE_SLOTS],
     rmsnorm: Option<Instructions>,
     swiglu: Option<Instructions>,
     _pdi: Bo,
@@ -459,7 +472,23 @@ impl GemmKernel {
         instructions: &[u8],
         weights: ArrayWeights,
     ) -> Result<Self> {
-        let dma = RuntimeDma::array_for_weights(instructions, 8, ActivationFormat::Bfp16, weights)?;
+        Self::with_specialized_array_heap_for_format(
+            heap,
+            pdi,
+            instructions,
+            ActivationFormat::Bfp16,
+            weights,
+        )
+    }
+
+    pub fn with_specialized_array_heap_for_format(
+        heap: Arc<GemmHeap>,
+        pdi: &[u8],
+        instructions: &[u8],
+        format: ActivationFormat,
+        weights: ArrayWeights,
+    ) -> Result<Self> {
+        let dma = RuntimeDma::array_for_weights(instructions, 8, format, weights)?;
         Self::configure(
             heap,
             Geometry::Runtime(dma),
@@ -498,7 +527,8 @@ impl GemmKernel {
             Geometry::Runtime(_) => MAX_RUNTIME_GEMM_BLOCKS,
             Geometry::Fixed(..) => 1,
         };
-        let instructions = Instructions::load(&heap, instructions, 3, max_blocks)?;
+        let instructions0 = Instructions::load(&heap, instructions, 3, max_blocks)?;
+        let instructions1 = Instructions::load(&heap, instructions, 3, max_blocks)?;
         let rmsnorm = rms_instructions
             .map(|data| Instructions::load(&heap, data, 3, 1))
             .transpose()?;
@@ -537,15 +567,26 @@ impl GemmKernel {
             param_val_size: std::mem::size_of_val(&cu) as u32,
             ..Default::default()
         })?;
-        let command = Bo::new(device, 4096, sys::AMDXDNA_BO_CMD)?;
-        let command_map = command.map(4096)?;
+        let command0 = Bo::new(device, 4096, sys::AMDXDNA_BO_CMD)?;
+        let command_map0 = command0.map(4096)?;
+        let command1 = Bo::new(device, 4096, sys::AMDXDNA_BO_CMD)?;
+        let command_map1 = command1.map(4096)?;
 
         Ok(Self {
             timing: None,
             context: Some(context),
-            command_map,
-            command,
-            instructions,
+            slots: [
+                CommandSlot {
+                    command_map: command_map0,
+                    command: command0,
+                    instructions: instructions0,
+                },
+                CommandSlot {
+                    command_map: command_map1,
+                    command: command1,
+                    instructions: instructions1,
+                },
+            ],
             rmsnorm,
             swiglu,
             _pdi: pdi_bo,
@@ -647,8 +688,7 @@ impl GemmKernel {
         if !dma.supports(shape)
             || !(1..=MAX_RUNTIME_GEMM_BLOCKS).contains(&blocks)
             || shape
-                .activation_bo_bytes()
-                .checked_mul(blocks)
+                .required_activation_bytes(blocks, dma.token_tiles_per_block())
                 .is_none_or(|bytes| a.2 < bytes)
             || w.2 < shape.weight_bytes
             || shape
@@ -718,6 +758,87 @@ impl GemmKernel {
         unsafe { self.submit(&[activation, gate, output, up, down], Dispatch::SwiGlu) }
     }
 
+    /// Enqueue one runtime batch into command `slot` (`0..MAX_QUEUE_SLOTS`) without waiting.
+    /// Caller must later call [`Self::wait_slot`] with the returned timeline sequence number.
+    ///
+    /// # Safety
+    /// All bindings must remain live and unmodified by CPU/GPU until `wait_slot` returns.
+    pub unsafe fn submit_runtime_batch_slot(
+        &mut self,
+        slot: usize,
+        shape: &RuntimeGemmShape,
+        blocks: usize,
+        a: Binding,
+        w: Binding,
+        c: Binding,
+    ) -> Result<u64> {
+        if slot >= MAX_QUEUE_SLOTS {
+            return Err(XdnaError::InvalidKernel("invalid NPU command slot"));
+        }
+        let Geometry::Runtime(dma) = &self.geometry else {
+            return Err(XdnaError::InvalidKernel("runtime GEMM is not configured"));
+        };
+        if !dma.supports(shape)
+            || !(1..=MAX_RUNTIME_GEMM_BLOCKS).contains(&blocks)
+            || shape
+                .required_activation_bytes(blocks, dma.token_tiles_per_block())
+                .is_none_or(|bytes| a.2 < bytes)
+            || w.2 < shape.weight_bytes
+            || shape
+                .output_bytes
+                .checked_mul(blocks)
+                .is_none_or(|bytes| c.2 < bytes)
+        {
+            return Err(XdnaError::InvalidKernel("invalid runtime GEMM bindings"));
+        }
+        unsafe {
+            self.enqueue_slot(
+                slot,
+                &[a, w, c],
+                Dispatch::Projection(Some((shape, blocks))),
+            )
+        }
+    }
+
+    /// Wait for a previously submitted command slot to complete and verify `ERT_COMPLETED`.
+    pub fn wait_slot(&mut self, slot: usize, seq: u64) -> Result<()> {
+        if slot >= MAX_QUEUE_SLOTS {
+            return Err(XdnaError::InvalidKernel("invalid NPU command slot"));
+        }
+        let hwctx = self
+            .context
+            .as_ref()
+            .and_then(|c| c.handle)
+            .ok_or(XdnaError::InvalidKernel("hardware context is closed"))?;
+        let wait_res = self
+            .context
+            .as_ref()
+            .unwrap()
+            .completed
+            .timeline_wait(seq, WAIT_TIMEOUT_NS);
+        if let Err(err) = wait_res {
+            let context = self.context.as_mut().unwrap();
+            if let Err(source) = context.device.destroy_hwctx(hwctx) {
+                return Err(XdnaError::Unquiesced {
+                    source: Box::new(source),
+                });
+            }
+            context.handle = None;
+            return Err(err);
+        }
+        let state = unsafe {
+            self.slots[slot]
+                .command_map
+                .as_ptr()
+                .cast::<u32>()
+                .read_volatile()
+        } & ERT_STATE_MASK;
+        if state != ERT_COMPLETED {
+            return Err(XdnaError::CommandState(state));
+        }
+        Ok(())
+    }
+
     unsafe fn submit(&mut self, bindings: &[Binding], dispatch: Dispatch<'_>) -> Result<()> {
         unsafe { self.submit_with_overlap(bindings, dispatch, || {}) }
     }
@@ -728,12 +849,23 @@ impl GemmKernel {
         dispatch: Dispatch<'_>,
         host_work: impl FnOnce(),
     ) -> Result<()> {
+        let seq = unsafe { self.enqueue_slot(0, bindings, dispatch)? };
+        host_work();
+        self.wait_slot(0, seq)
+    }
+
+    unsafe fn enqueue_slot(
+        &mut self,
+        slot: usize,
+        bindings: &[Binding],
+        dispatch: Dispatch<'_>,
+    ) -> Result<u64> {
         let context = self
             .context
             .as_ref()
             .ok_or(XdnaError::InvalidKernel("hardware context is closed"))?;
         let instructions = match dispatch {
-            Dispatch::Projection(_) => Some(&self.instructions),
+            Dispatch::Projection(_) => Some(&self.slots[slot].instructions),
             Dispatch::RmsNorm => self.rmsnorm.as_ref(),
             Dispatch::SwiGlu => self.swiglu.as_ref(),
         }
@@ -763,8 +895,6 @@ impl GemmKernel {
             scratch[8..12]
                 .copy_from_slice(&(instructions.operations * groups as u32).to_le_bytes());
             scratch[12..16].copy_from_slice(&(txn_bytes as u32).to_le_bytes());
-            // The transaction's output wait retires each block before the
-            // next block reuses its shim descriptors.
             for group in 1..groups {
                 scratch.copy_within(
                     TXN_HEADER_BYTES..instructions.bytes as usize,
@@ -780,7 +910,6 @@ impl GemmKernel {
                 );
             }
         }
-        // The KMQ firmware reads addresses from the shim DMA descriptors.
         for patch in &instructions.patches {
             let (_, base, bytes) = bindings[patch.binding];
             let offset = match (&self.geometry, dispatch) {
@@ -811,8 +940,6 @@ impl GemmKernel {
         if let Some((timing, start)) = self.timing.as_mut().zip(sync_start) {
             timing.instruction_sync += start.elapsed();
         }
-        // ERT_START_NPU: CU mask, instruction descriptor, and the MLIR_AIE
-        // instruction-buffer opcode.
         let payload = [
             1u32,
             instructions.address as u32,
@@ -825,7 +952,9 @@ impl GemmKernel {
         const ERT_CU: u32 = 3;
         let header =
             (ERT_CU << 28) | (ERT_START_NPU << 23) | ((payload.len() as u32) << 12) | ERT_NEW;
-        let packet = self.command_map.as_mut_slice();
+        let cmd_handle = self.slots[slot].command.handle;
+        let inst_handle = instructions.bo.handle;
+        let packet = self.slots[slot].command_map.as_mut_slice();
         for (bytes, word) in packet
             .as_chunks_mut::<4>()
             .0
@@ -836,11 +965,9 @@ impl GemmKernel {
         }
 
         let mut handles = [0u32; 6];
-        handles[0] = instructions.bo.handle;
+        handles[0] = inst_handle;
         let mut handle_count = 1;
         for &(handle, _, _) in bindings {
-            // Separate weight tensors can occupy one imported BO. KMQ
-            // accepts each reservation object only once per command.
             if !handles[..handle_count].contains(&handle) {
                 handles[handle_count] = handle;
                 handle_count += 1;
@@ -850,30 +977,12 @@ impl GemmKernel {
             hwctx: context
                 .handle
                 .ok_or(XdnaError::InvalidKernel("hardware context is closed"))?,
-            cmd_handles: u64::from(self.command.handle),
+            cmd_handles: u64::from(cmd_handle),
             args: handles.as_ptr() as u64,
             cmd_count: 1,
             arg_count: handle_count as u32,
             ..Default::default()
         };
-        let seq = context.device.exec_cmd(&mut submit)?;
-        host_work();
-        if let Err(err) = context.completed.timeline_wait(seq, WAIT_TIMEOUT_NS) {
-            // Tear down the queue before any caller can reuse an output buffer.
-            let context = self.context.as_mut().unwrap();
-            if let Err(source) = context.device.destroy_hwctx(submit.hwctx) {
-                return Err(XdnaError::Unquiesced {
-                    source: Box::new(source),
-                });
-            }
-            context.handle = None;
-            return Err(err);
-        }
-        let state =
-            unsafe { self.command_map.as_ptr().cast::<u32>().read_volatile() } & ERT_STATE_MASK;
-        if state != ERT_COMPLETED {
-            return Err(XdnaError::CommandState(state));
-        }
-        Ok(())
+        context.device.exec_cmd(&mut submit)
     }
 }

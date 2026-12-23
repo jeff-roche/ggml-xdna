@@ -3,17 +3,20 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_void, CStr};
 use std::os::fd::IntoRawFd;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use q4_xdna2_abi::{
-    ActivationFormat, Q4Xdna2ActivationTile, Q4Xdna2GemmControl, BFP16_XDNA2_TILE_BYTES,
-    Q2_XDNA2_TILE_BYTES, Q4_XDNA2_ACTIVATION_FP_VERSION, Q4_XDNA2_ACTIVATION_TILE_BYTES,
+    ActivationFormat, Q4Xdna2ActivationTile, Q4Xdna2GemmControl, XdnaGpuPackInfo,
+    BFP16_XDNA2_TILE_BYTES, Q2_XDNA2_TILE_BYTES, Q4_XDNA2_ACTIVATION_FP_ROW_SLICE_VERSION,
+    Q4_XDNA2_ACTIVATION_FP_VERSION, Q4_XDNA2_ACTIVATION_ROW_SLICES, Q4_XDNA2_ACTIVATION_TILE_BYTES,
     Q4_XDNA2_ACTIVATION_TILE_VERSION, Q4_XDNA2_GEMM_ROW_ACTIVATIONS, Q4_XDNA2_GEMM_RUNTIME_VERSION,
     Q4_XDNA2_RMS_VERSION, Q4_XDNA2_RMS_WIDTH, Q4_XDNA2_SWIGLU_HIDDEN, Q4_XDNA2_SWIGLU_VERSION,
     Q4_XDNA2_SWIGLU_WIDTH, Q4_XDNA2_TILE_BYTES, Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_M, Q4_XDNA2_TILE_N,
-    Q4_XDNA2_TILE_VERSION, XDNA_VK_FLAG_BFP16_XDNA2, XDNA_VK_FLAG_NPU_MAPPABLE,
-    XDNA_VK_FLAG_Q2_XDNA2, XDNA_VK_FLAG_Q4_XDNA2,
+    Q4_XDNA2_TILE_VERSION, Q4_XDNA2_V3_TILE_BYTES, XDNA_VK_FLAG_BFP16_XDNA2,
+    XDNA_VK_FLAG_NPU_MAPPABLE, XDNA_VK_FLAG_Q2_XDNA2, XDNA_VK_FLAG_Q4_XDNA2,
+    XDNA_VK_FLAG_Q4_XDNA2_V3,
 };
 use xdna_driver::gemm::{
     array_transaction_limits_for_weights, ArrayWeights, GemmHeap, MAX_RUNTIME_GEMM_BLOCKS,
@@ -24,7 +27,9 @@ use xdna_driver::{
 };
 
 use crate::{
-    compute::{pack_activations_fp, pack_activations_q8_1, Watchdog},
+    compute::{
+        pack_activations_fp, pack_activations_fp_row_sliced, pack_activations_q8_1, Watchdog,
+    },
     global_state, sys, vk_interop,
 };
 
@@ -164,13 +169,18 @@ impl Artifact {
         }
         let weights = match entry["weight_mode"].as_str() {
             None if entry.get("weight_mode").is_none() => ArrayWeights::Q4,
+            Some("q4v3") if entry["weight_tile_bytes"] == Q4_XDNA2_V3_TILE_BYTES => {
+                ArrayWeights::Q4V3
+            }
             Some("unified") => ArrayWeights::Unified,
             Some("bfp16") => ArrayWeights::Bfp16,
             Some("q2") if entry["weight_tile_bytes"] == Q2_XDNA2_TILE_BYTES => ArrayWeights::Q2,
             _ => return None,
         };
         if weights != ArrayWeights::Q4
-            && (array_columns != 8 || entry["columns"] != 8 || entry["token_tiles"] != 4)
+            && (array_columns != 8
+                || entry["columns"] != 8
+                || entry["token_tiles"].as_u64().is_none_or(|t| t < 4))
         {
             return None;
         }
@@ -186,11 +196,16 @@ impl Artifact {
     }
 }
 
+const SCRATCH_STATUS_TRAILER_BYTES: usize = 64;
+const DEFAULT_MIN_MODEL_ELEMS: u64 = 2_500_000_000;
+static NEXT_SCRATCH_ID: AtomicU64 = AtomicU64::new(1);
+
 struct ActiveKernel {
     fixed_shape: Option<Shape>,
     array_columns: u32,
     kernel: GemmKernel,
     scratch: SharedBo,
+    scratch_id: u64,
 }
 
 struct Runtime {
@@ -210,6 +225,7 @@ struct Runtime {
     trace: bool,
     trace_prime_peak: u64,
     watchdog: Watchdog,
+    queue_depth: usize,
     failed: bool,
 }
 
@@ -285,24 +301,33 @@ pub unsafe extern "C" fn begin_catalog(histogram: *const u64) -> bool {
         });
         let histogram = histogram.cast::<[u64; 4]>().read();
         let mode = choose_catalog(histogram, false, q2, q8).unwrap();
-        let name = match mode {
-            ArrayWeights::Bfp16 => Some("bfp16-4x8"),
-            ArrayWeights::Q2 => Some("q2-4x8"),
-            _ => None,
+        let names: &[(&str, ArrayWeights)] = match mode {
+            ArrayWeights::Bfp16 => &[
+                ("bfp16-4x8-v4-m512", ArrayWeights::Bfp16),
+                ("bfp16-4x8", ArrayWeights::Bfp16),
+            ],
+            ArrayWeights::Q2 => &[("q2-4x8", ArrayWeights::Q2)],
+            ArrayWeights::Q4 => &[
+                ("q4v3-4x8-v4-m512", ArrayWeights::Q4V3),
+                ("q4-4x8-v4-m512", ArrayWeights::Q4),
+            ],
+            _ => &[],
         };
-        if let Some(name) = name {
-            preferred = candidates
-                .iter()
-                .filter_map(|path| {
-                    if path.ends_with("kernels") {
-                        Some(path.join(name))
-                    } else {
-                        path.parent().map(|root| root.join(name))
-                    }
-                })
-                .filter(|path| path.join("catalog.json").is_file())
-                .map(|path| (path, mode))
-                .collect();
+        for &(name, w_mode) in names {
+            for path in &candidates {
+                let candidate = if path.ends_with("kernels") {
+                    path.join(name)
+                } else if let Some(root) = path.parent() {
+                    root.join(name)
+                } else {
+                    continue;
+                };
+                if candidate.join("catalog.json").is_file()
+                    && !preferred.iter().any(|(p, _)| p == &candidate)
+                {
+                    preferred.push((candidate, w_mode));
+                }
+            }
         }
     }
     let fallback = candidates.into_iter().map(|path| (path, ArrayWeights::Q4));
@@ -321,8 +346,10 @@ pub unsafe extern "C" fn begin_catalog(histogram: *const u64) -> bool {
             continue;
         };
         if auto
-            && (runtime.activation_format != ActivationFormat::Bfp16
-                || runtime.array_weights() != weights)
+            && (!matches!(
+                runtime.activation_format,
+                ActivationFormat::Bfp16 | ActivationFormat::Bfp16RowSlice
+            ) || runtime.array_weights() != weights)
         {
             continue;
         }
@@ -408,10 +435,16 @@ impl Runtime {
         ) {
             (Q4_XDNA2_ACTIVATION_TILE_VERSION, None | Some("int8")) => ActivationFormat::Q8_1,
             (Q4_XDNA2_ACTIVATION_FP_VERSION, Some("bfp16")) => ActivationFormat::Bfp16,
+            (Q4_XDNA2_ACTIVATION_FP_ROW_SLICE_VERSION, Some("bfp16"))
+                if catalog["activation_slices"].as_u64()
+                    == Some(Q4_XDNA2_ACTIVATION_ROW_SLICES as u64) =>
+            {
+                ActivationFormat::Bfp16RowSlice
+            }
             (Q4_XDNA2_ACTIVATION_FP_VERSION, Some("bf16")) => ActivationFormat::Bf16,
             _ => return None,
         };
-        if catalog["activation_tile_bytes"].as_u64()? != activation_format.tile_bytes() as u64 {
+        if catalog["activation_tile_bytes"].as_u64()? != activation_format.slice_bytes() as u64 {
             return None;
         }
         let universal = if let Some(entry) = catalog.get("runtime_gemm") {
@@ -425,7 +458,10 @@ impl Runtime {
         if universal.as_ref().is_some_and(|artifact| {
             (auto && artifact.weights == ArrayWeights::Unified)
                 || (artifact.weights != ArrayWeights::Q4
-                    && activation_format != ActivationFormat::Bfp16)
+                    && !matches!(
+                        activation_format,
+                        ActivationFormat::Bfp16 | ActivationFormat::Bfp16RowSlice
+                    ))
         }) {
             return None;
         }
@@ -564,6 +600,11 @@ impl Runtime {
             trace: std::env::var_os("GGML_XDNA_TRACE").is_some(),
             trace_prime_peak: 0,
             watchdog: Watchdog::from_env(),
+            queue_depth: std::env::var("GGML_XDNA_QUEUE_DEPTH")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|d| d.clamp(1, 2))
+                .unwrap_or(2),
             failed: false,
         })
     }
@@ -592,10 +633,11 @@ impl Runtime {
         };
         let (mut kernel, scratch_extent) = if artifact.weights != ArrayWeights::Q4 {
             (
-                GemmKernel::with_specialized_array_heap(
+                GemmKernel::with_specialized_array_heap_for_format(
                     Arc::clone(heap),
                     &pdi,
                     &instructions,
+                    self.activation_format,
                     artifact.weights,
                 )?,
                 self.max_scratch,
@@ -638,12 +680,14 @@ impl Runtime {
             )
         };
         kernel.profile_dispatches(self.profile_prefill);
-        let scratch = SharedBo::new(&self.device, scratch_extent)?;
+        let scratch = SharedBo::new(&self.device, scratch_extent + SCRATCH_STATUS_TRAILER_BYTES)?;
+        let scratch_id = NEXT_SCRATCH_ID.fetch_add(1, Ordering::Relaxed);
         self.active = Some(ActiveKernel {
             fixed_shape,
             array_columns: artifact.array_columns,
             kernel,
             scratch,
+            scratch_id,
         });
         Ok(())
     }
@@ -831,6 +875,8 @@ impl Runtime {
         &mut self,
         ops: &[Operation],
         rms: Option<RmsInput>,
+        prepacked: bool,
+        gpu_watchdog: bool,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         let mut timing = self.profile_prefill.then(PrefillTiming::new);
         let first = &ops[0];
@@ -887,7 +933,9 @@ impl Runtime {
         for (&(key, _), op) in bindings.iter().zip(ops) {
             self.flush_weights_once(key, op.w, &mut timing)?;
         }
-        let host_map = if let Some(gamma) = gamma_key {
+        let host_map = if prepacked {
+            None
+        } else if let Some(gamma) = gamma_key {
             for (key, buffer) in [(activation_key, a), (gamma, rms.unwrap().gamma)] {
                 let map = self
                     .imports
@@ -909,11 +957,19 @@ impl Runtime {
         };
         let active = self.active.as_mut().unwrap();
         let runtime = active.fixed_shape.is_none();
+        let row_sliced = self.activation_format.slices() > 1;
         let activation_tile_bytes = self.activation_format.tile_bytes();
+        let slice_bytes = self.activation_format.slice_bytes();
+        let usable_scratch = active
+            .scratch
+            .binding()
+            .2
+            .saturating_sub(SCRATCH_STATUS_TRAILER_BYTES);
+        let status_offset = usable_scratch;
         let a_offset = if rms.is_some() {
             RMS_ROW_BYTES
         } else if runtime {
-            activation_tile_bytes
+            slice_bytes
         } else {
             0
         };
@@ -921,16 +977,48 @@ impl Runtime {
             .checked_mul(activation_tile_bytes)
             .ok_or(XdnaError::InvalidKernel("scratch extent"))?;
         let scratch_extent = activation_bytes + a_offset;
-        let control_offset = a_offset.saturating_sub(activation_tile_bytes);
+        let control_offset = a_offset.saturating_sub(slice_bytes);
         let total_blocks = tokens / Q4_XDNA2_TILE_M;
         let token_tiles = active.kernel.token_tiles_per_block();
+        let group_stride = if row_sliced {
+            slice_bytes + activation_bytes * token_tiles
+        } else {
+            scratch_extent * token_tiles
+        };
+        let plane_stride_bytes = (activation_bytes / self.activation_format.slices()) * token_tiles;
         let batch_blocks = if runtime && rms.is_none() {
-            (active.scratch.binding().2 / scratch_extent).min(MAX_RUNTIME_GEMM_BLOCKS)
+            if row_sliced {
+                ((usable_scratch / group_stride) * token_tiles)
+                    .min(MAX_RUNTIME_GEMM_BLOCKS)
+                    .max(token_tiles)
+            } else {
+                (usable_scratch / scratch_extent).min(MAX_RUNTIME_GEMM_BLOCKS)
+            }
         } else {
             1
         };
+        if prepacked {
+            if !runtime || rms.is_some() || total_blocks > batch_blocks {
+                return Ok(false);
+            }
+            let scratch = active.scratch.as_bytes();
+            let lines = self
+                .cache
+                .lines(scratch.len(), status_offset, 4)
+                .ok_or(XdnaError::InvalidKernel("GPU pack status flush range"))?;
+            self.cache.flush_lines(scratch.as_ptr(), lines);
+            let status = u32::from_le_bytes(
+                scratch[status_offset..status_offset + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            if status != 0 {
+                return Ok(false);
+            }
+        }
         let overlap_outputs = runtime
             && rms.is_none()
+            && !gpu_watchdog
             && ops.len() > 1
             && ops.iter().all(|op| {
                 op.c.offset % self.cache.line_bytes == 0 && op.c.bytes % self.cache.line_bytes == 0
@@ -954,7 +1042,9 @@ impl Runtime {
         let mut pack_hits = 0;
         for block in (0..total_blocks).step_by(batch_blocks) {
             let blocks = (total_blocks - block).min(batch_blocks);
-            if let Some(rms) = rms {
+            if prepacked {
+                // Activations are already packed in active.scratch by Vulkan pack_bfp16_xdna2.
+            } else if let Some(rms) = rms {
                 let raw = imported[&activation_key];
                 let gamma = imported[&gamma_key.unwrap()];
                 let block_bytes = Q4_XDNA2_TILE_M * RMS_ROW_BYTES;
@@ -976,18 +1066,28 @@ impl Runtime {
                 let pack_start = timing.as_ref().map(|_| Instant::now());
                 let block_values = Q4_XDNA2_TILE_M * k;
                 let a_ptr = host_map.as_ref().unwrap().as_ptr().add(a.offset);
-                for local in (0..blocks).step_by(token_tiles) {
+                for (group_idx, local) in (0..blocks).step_by(token_tiles).enumerate() {
                     let tiles = (blocks - local).min(token_tiles);
                     let start = (block + local) * block_values;
-                    let offset = local * scratch_extent + a_offset;
-                    let scratch = &mut active.scratch.as_bytes_mut()
-                        [offset..offset + tiles * activation_bytes];
+                    let group_base = group_idx * group_stride;
+                    let offset = group_base + a_offset;
+                    let payload_len = if row_sliced {
+                        4 * plane_stride_bytes
+                    } else {
+                        tiles * activation_bytes
+                    };
+                    let scratch = &mut active.scratch.as_bytes_mut()[offset..offset + payload_len];
                     if first.activation_f16 {
                         let rows = std::slice::from_raw_parts(
                             a_ptr.cast::<half::f16>().add(start),
                             tiles * block_values,
                         );
-                        if !pack_activations_fp(rows, k, scratch, self.activation_format) {
+                        let ok = if row_sliced {
+                            pack_activations_fp_row_sliced(rows, k, scratch, plane_stride_bytes)
+                        } else {
+                            pack_activations_fp(rows, k, scratch, self.activation_format)
+                        };
+                        if !ok {
                             return Err(XdnaError::InvalidKernel(
                                 "nonfinite floating-point activation",
                             )
@@ -1005,11 +1105,18 @@ impl Runtime {
                             k / Q4_XDNA2_TILE_K,
                         );
                         pack_activations_q8_1(rows, k, tiles);
-                    } else if !pack_activations_fp(rows, k, scratch, self.activation_format) {
-                        return Err(XdnaError::InvalidKernel(
-                            "nonfinite floating-point activation",
-                        )
-                        .into());
+                    } else {
+                        let ok = if row_sliced {
+                            pack_activations_fp_row_sliced(rows, k, scratch, plane_stride_bytes)
+                        } else {
+                            pack_activations_fp(rows, k, scratch, self.activation_format)
+                        };
+                        if !ok {
+                            return Err(XdnaError::InvalidKernel(
+                                "nonfinite floating-point activation",
+                            )
+                            .into());
+                        }
                     }
                 }
                 if let Some((timing, start)) = timing.as_mut().zip(pack_start) {
@@ -1025,7 +1132,10 @@ impl Runtime {
             // other microbatches can intervene between these projections.
             let mut packed = None;
             let mut pending_output = None;
-            for (op, &(weight, output)) in ops.iter().zip(&bindings) {
+            let mut op_idx = 0usize;
+            while op_idx < ops.len() {
+                let op = &ops[op_idx];
+                let (weight, output) = bindings[op_idx];
                 let bind_start = timing.as_ref().map(|_| Instant::now());
                 let n = op.shape.n;
                 let c_map = self
@@ -1037,24 +1147,35 @@ impl Runtime {
                 let block_bytes = Q4_XDNA2_TILE_M * n * std::mem::size_of::<f32>();
                 let out_bytes = blocks * block_bytes;
                 let c_offset = op.c.offset + block * block_bytes;
-                let (a_handle, a_addr, a_bytes) = active.scratch.binding();
+                let (a_handle, a_addr, _) = active.scratch.binding();
                 let a_binding = (
                     a_handle,
                     a_addr + control_offset as u64,
-                    a_bytes - control_offset,
+                    usable_scratch - control_offset,
                 );
                 let w_binding = (w_bo.handle, w_bo.xdna_addr + op.w.offset as u64, op.w.bytes);
                 let c_binding = (c_bo.handle, c_bo.xdna_addr + c_offset as u64, out_bytes);
                 if let Some((t, start)) = timing.as_mut().zip(bind_start) {
                     t.binding += start.elapsed();
                 }
-                time_flush(&mut timing, || {
-                    self.cache.flush_shared(c_map, c_offset, out_bytes)
-                })?;
+                if !gpu_watchdog {
+                    time_flush(&mut timing, || {
+                        self.cache.flush_shared(c_map, c_offset, out_bytes)
+                    })?;
+                }
                 if runtime {
                     let shape = match op.weights {
-                        WeightLayout::Bfp16 => RuntimeGemmShape::for_bfp16_weights(k, n),
+                        WeightLayout::Bfp16 => RuntimeGemmShape::for_bfp16_weights_with_format(
+                            k,
+                            n,
+                            self.activation_format,
+                        ),
                         WeightLayout::Q2 => RuntimeGemmShape::for_q2_weights(k, n),
+                        WeightLayout::Q4V3 => RuntimeGemmShape::for_q4v3_weights_with_format(
+                            k,
+                            n,
+                            self.activation_format,
+                        ),
                         WeightLayout::Q4 => RuntimeGemmShape::for_format(
                             k,
                             n,
@@ -1068,25 +1189,24 @@ impl Runtime {
                     if reused.is_none_or(|last| {
                         last.control_n != n || last.control_weights != op.weights
                     }) {
-                        for local in (0..blocks).step_by(token_tiles) {
+                        for (group_idx, local) in (0..blocks).step_by(token_tiles).enumerate() {
                             let mut control = shape.control();
                             if rms.is_some() {
                                 control.input_layout = Q4_XDNA2_GEMM_ROW_ACTIVATIONS;
                             }
-                            // The paired program treats nonzero as two tiles.
                             control.reserved[0] = ((blocks - local).min(token_tiles) - 1) as u32;
                             active.scratch.as_bytes_mut()
-                                [local * scratch_extent + control_offset..]
+                                [group_idx * group_stride + control_offset..]
                                 .as_mut_ptr()
                                 .cast::<Q4Xdna2GemmControl>()
                                 .write(control);
                         }
                         time_phase(timing.as_mut().map(|t| &mut t.scratch_sync), || {
-                            if reused.is_some() {
-                                // Only shape records changed. Leave the packed strips alone.
+                            if reused.is_some() || prepacked {
+                                // Only shape records changed (or GPU already wrote payload).
                                 let scratch = active.scratch.as_bytes();
-                                for local in (0..blocks).step_by(token_tiles) {
-                                    let offset = local * scratch_extent + control_offset;
+                                for (group_idx, _) in (0..blocks).step_by(token_tiles).enumerate() {
+                                    let offset = group_idx * group_stride + control_offset;
                                     let lines = self
                                         .cache
                                         .lines(
@@ -1102,7 +1222,11 @@ impl Runtime {
                                 Ok(())
                             } else {
                                 let bytes = if rms.is_none() {
-                                    scratch_extent * blocks
+                                    if row_sliced {
+                                        blocks.div_ceil(token_tiles) * group_stride
+                                    } else {
+                                        scratch_extent * blocks
+                                    }
                                 } else {
                                     a_offset
                                 };
@@ -1116,6 +1240,55 @@ impl Runtime {
                             control_n: n,
                             control_weights: op.weights,
                         });
+                    }
+                    // Queue-depth-2 sibling burst when two consecutive projections share the exact
+                    // same control header (N and weight layout), e.g., ffn_gate + ffn_up or attn_k + attn_v.
+                    if self.queue_depth >= 2
+                        && op_idx + 1 < ops.len()
+                        && ops[op_idx + 1].shape.n == n
+                        && ops[op_idx + 1].weights == op.weights
+                    {
+                        let op1 = &ops[op_idx + 1];
+                        let (weight1, output1) = bindings[op_idx + 1];
+                        let c_map1 = self
+                            .imports
+                            .mapping(output1)
+                            .ok_or(XdnaError::InvalidKernel("missing output mapping"))?;
+                        let w_bo1 = imported[&weight1];
+                        let c_bo1 = imported[&output1];
+                        let c_offset1 = op1.c.offset + block * block_bytes;
+                        let w_binding1 = (
+                            w_bo1.handle,
+                            w_bo1.xdna_addr + op1.w.offset as u64,
+                            op1.w.bytes,
+                        );
+                        let c_binding1 =
+                            (c_bo1.handle, c_bo1.xdna_addr + c_offset1 as u64, out_bytes);
+                        if !gpu_watchdog {
+                            time_flush(&mut timing, || {
+                                self.cache.flush_shared(c_map1, c_offset1, out_bytes)
+                            })?;
+                        }
+                        let seq0 = active.kernel.submit_runtime_batch_slot(
+                            0, &shape, blocks, a_binding, w_binding, c_binding,
+                        )?;
+                        let seq1 = active.kernel.submit_runtime_batch_slot(
+                            1, &shape, blocks, a_binding, w_binding1, c_binding1,
+                        )?;
+                        pack_hits += 1;
+                        if let Some(previous) = pending_output.take() {
+                            verify_output(previous, &mut timing)?;
+                        }
+                        active.kernel.wait_slot(0, seq0)?;
+                        if !gpu_watchdog {
+                            verify_output((c_map, c_offset, out_bytes, n), &mut timing)?;
+                        }
+                        active.kernel.wait_slot(1, seq1)?;
+                        if !gpu_watchdog {
+                            verify_output((c_map1, c_offset1, out_bytes, n), &mut timing)?;
+                        }
+                        op_idx += 2;
+                        continue;
                     }
                     let mut previous_result = Ok(());
                     active.kernel.dispatch_runtime_batch_with_overlap(
@@ -1134,17 +1307,19 @@ impl Runtime {
                             }
                         },
                     )?;
-                    // A failed watchdog can only return after the current command retires.
                     previous_result?;
                 } else {
                     active.kernel.dispatch(a_binding, w_binding, c_binding)?;
                 }
-                let output = (c_map, c_offset, out_bytes, n);
-                if overlap_outputs {
-                    pending_output = Some(output);
-                } else {
-                    verify_output(output, &mut timing)?;
+                if !gpu_watchdog {
+                    let output = (c_map, c_offset, out_bytes, n);
+                    if overlap_outputs {
+                        pending_output = Some(output);
+                    } else {
+                        verify_output(output, &mut timing)?;
+                    }
                 }
+                op_idx += 1;
             }
             if let Some(output) = pending_output {
                 verify_output(output, &mut timing)?;
@@ -1464,6 +1639,7 @@ impl PackedActivation {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum WeightLayout {
     Q4,
+    Q4V3,
     Bfp16,
     Q2,
 }
@@ -1472,6 +1648,7 @@ impl WeightLayout {
     fn name(self) -> &'static str {
         match self {
             Self::Q4 => "Q4_XDNA2",
+            Self::Q4V3 => "Q4_XDNA2_V3",
             Self::Bfp16 => "BFP16_XDNA2",
             Self::Q2 => "Q2_XDNA2",
         }
@@ -1603,6 +1780,11 @@ impl Operation {
         }
         let a = TensorBuffer::get(input, 0, m.checked_mul(k)?.checked_mul(input_bytes)?)?;
         let (weights, weight_flag, tile_bytes) = match weight.type_ {
+            sys::ggml_type_GGML_TYPE_Q4_K if runtime.allows_q4v3(shape) => (
+                WeightLayout::Q4V3,
+                XDNA_VK_FLAG_Q4_XDNA2_V3,
+                Q4_XDNA2_V3_TILE_BYTES,
+            ),
             sys::ggml_type_GGML_TYPE_Q4_0 | sys::ggml_type_GGML_TYPE_Q4_K
                 if runtime.allows_q4(shape) =>
             {
@@ -1671,6 +1853,17 @@ impl Runtime {
         ) && self.shape_policy.allows(shape)
     }
 
+    fn allows_q4v3(&self, shape: Shape) -> bool {
+        self.array_weights() == ArrayWeights::Q4V3
+            && self.shape_policy.allows(shape)
+            && RuntimeGemmShape::for_q4v3_weights_with_format(
+                shape.k,
+                shape.n,
+                self.activation_format,
+            )
+            .is_some()
+    }
+
     fn allows_q2(&self, shape: Shape) -> bool {
         self.array_weights() == ArrayWeights::Q2
             && self.shape_policy.allows(shape)
@@ -1682,7 +1875,12 @@ impl Runtime {
             self.array_weights(),
             ArrayWeights::Bfp16 | ArrayWeights::Unified
         ) && self.shape_policy.allows(shape)
-            && RuntimeGemmShape::for_bfp16_weights(shape.k, shape.n).is_some_and(|gemm| {
+            && RuntimeGemmShape::for_bfp16_weights_with_format(
+                shape.k,
+                shape.n,
+                self.activation_format,
+            )
+            .is_some_and(|gemm| {
                 self.shape_policy
                     .bounds
                     .as_ref()
@@ -1697,6 +1895,10 @@ pub extern "C" fn supports_bfp16_weight_shape(k: usize, n: usize) -> bool {
 
 pub extern "C" fn supports_q2_weight_shape(k: usize, n: usize) -> bool {
     runtime().is_some_and(|r| r.allows_q2(Shape { k, n }))
+}
+
+pub extern "C" fn supports_q4v3_weight_shape(k: usize, n: usize) -> bool {
+    runtime().is_some_and(|r| r.allows_q4v3(Shape { k, n }))
 }
 
 pub extern "C" fn default_q8_placement() -> bool {
@@ -1768,15 +1970,149 @@ pub unsafe extern "C" fn run_swiglu(down: *const sys::ggml_tensor) -> c_int {
     finish(&mut runtime, result)
 }
 
+pub extern "C" fn min_model_elems() -> u64 {
+    if std::env::var("GGML_XDNA_FORCE").as_deref() == Ok("1") {
+        return 0;
+    }
+    if let Ok(val) = std::env::var("GGML_XDNA_MIN_MODEL_ELEMS") {
+        if let Ok(n) = val.parse::<u64>() {
+            return n;
+        }
+    }
+    let selection = std::env::var_os("GGML_XDNA_KERNEL_DIR").unwrap_or_else(|| "auto".into());
+    if selection != "auto" {
+        return 0;
+    }
+    DEFAULT_MIN_MODEL_ELEMS
+}
+
+pub unsafe extern "C" fn gpu_pack_prepare(
+    first_node: *const c_void,
+    out: *mut XdnaGpuPackInfo,
+) -> bool {
+    if first_node.is_null() || out.is_null() {
+        return false;
+    }
+    if std::env::var("GGML_XDNA_GPU_PACK").as_deref() == Ok("0") {
+        return false;
+    }
+    let Some(mut runtime) = runtime() else {
+        return false;
+    };
+    if runtime.failed || runtime.universal.is_none() {
+        return false;
+    }
+    let act_fmt_ver = match runtime.activation_format {
+        ActivationFormat::Bfp16 => Q4_XDNA2_ACTIVATION_FP_VERSION,
+        ActivationFormat::Bfp16RowSlice => Q4_XDNA2_ACTIVATION_FP_ROW_SLICE_VERSION,
+        _ => return false,
+    };
+    let Some(op) = Operation::get(first_node.cast(), &runtime) else {
+        return false;
+    };
+    if runtime.load(op.shape).is_err() {
+        return false;
+    }
+    let row_sliced = runtime.activation_format.slices() > 1;
+    let activation_tile_bytes = runtime.activation_format.tile_bytes();
+    let slice_bytes = runtime.activation_format.slice_bytes();
+    let active = runtime.active.as_ref().unwrap();
+    let scratch_bytes = active.scratch.binding().2;
+    let usable_scratch = scratch_bytes.saturating_sub(SCRATCH_STATUS_TRAILER_BYTES);
+    let Some(activation_bytes) = (op.shape.k / Q4_XDNA2_TILE_K).checked_mul(activation_tile_bytes)
+    else {
+        return false;
+    };
+    let scratch_extent = activation_bytes + slice_bytes;
+    let token_tiles = active.kernel.token_tiles_per_block();
+    let group_stride = if row_sliced {
+        slice_bytes + activation_bytes * token_tiles
+    } else {
+        scratch_extent * token_tiles
+    };
+    let plane_stride = if row_sliced {
+        (activation_bytes / runtime.activation_format.slices()) * token_tiles
+    } else {
+        0
+    };
+    let batch_blocks = if row_sliced {
+        ((usable_scratch / group_stride) * token_tiles)
+            .min(MAX_RUNTIME_GEMM_BLOCKS)
+            .max(token_tiles)
+    } else {
+        (usable_scratch / scratch_extent).min(MAX_RUNTIME_GEMM_BLOCKS)
+    };
+    let total_blocks = op.tokens / Q4_XDNA2_TILE_M;
+    if total_blocks > batch_blocks
+        || total_blocks.div_ceil(token_tiles) * group_stride > usable_scratch
+    {
+        return false;
+    }
+    let prev_id = (*out).scratch_id;
+    let dmabuf_fd = if prev_id != active.scratch_id {
+        match active.scratch.export_dmabuf_fd() {
+            Ok(fd) => fd.into_raw_fd(),
+            Err(_) => return false,
+        }
+    } else {
+        -1
+    };
+    let watchdog_mode = match runtime.watchdog {
+        Watchdog::Off => 0,
+        Watchdog::Sampled => 1,
+        Watchdog::Full => 2,
+    };
+    *out = XdnaGpuPackInfo {
+        scratch_dmabuf_fd: dmabuf_fd,
+        activation_format: act_fmt_ver,
+        scratch_id: active.scratch_id,
+        scratch_bytes: scratch_bytes as u64,
+        token_tiles: token_tiles as u32,
+        batch_blocks: batch_blocks as u32,
+        slice_bytes: slice_bytes as u32,
+        group_stride: group_stride as u32,
+        plane_stride: plane_stride as u32,
+        status_offset: usable_scratch as u32,
+        watchdog_mode,
+        _pad: 0,
+    };
+    true
+}
+
+pub unsafe extern "C" fn run_group_prepacked(
+    nodes: *const *const sys::ggml_tensor,
+    count: usize,
+    gpu_watchdog: bool,
+) -> c_int {
+    if nodes.is_null() || !(1..=3).contains(&count) {
+        return 0;
+    }
+    unsafe {
+        run_projections_ex(
+            std::slice::from_raw_parts(nodes, count),
+            false,
+            true,
+            gpu_watchdog,
+        )
+    }
+}
+
 pub unsafe extern "C" fn run(node: *const c_void) -> c_int {
-    unsafe { run_projections(&[node.cast()], false) }
+    unsafe { run_projections_ex(&[node.cast()], false, false, false) }
 }
 
 pub unsafe extern "C" fn run_group(nodes: *const *const sys::ggml_tensor, count: usize) -> c_int {
     if nodes.is_null() || !(2..=3).contains(&count) {
         return 0;
     }
-    unsafe { run_projections(std::slice::from_raw_parts(nodes, count), false) }
+    unsafe {
+        run_projections_ex(
+            std::slice::from_raw_parts(nodes, count),
+            false,
+            false,
+            false,
+        )
+    }
 }
 
 pub unsafe extern "C" fn run_rms_group(
@@ -1786,10 +2122,15 @@ pub unsafe extern "C" fn run_rms_group(
     if nodes.is_null() || !(1..=3).contains(&count) {
         return 0;
     }
-    unsafe { run_projections(std::slice::from_raw_parts(nodes, count), true) }
+    unsafe { run_projections_ex(std::slice::from_raw_parts(nodes, count), true, false, false) }
 }
 
-unsafe fn run_projections(nodes: &[*const sys::ggml_tensor], fuse_rms: bool) -> c_int {
+unsafe fn run_projections_ex(
+    nodes: &[*const sys::ggml_tensor],
+    fuse_rms: bool,
+    prepacked: bool,
+    gpu_watchdog: bool,
+) -> c_int {
     let Some(mut runtime) = runtime() else {
         return 0;
     };
@@ -1824,7 +2165,7 @@ unsafe fn run_projections(nodes: &[*const sys::ggml_tensor], fuse_rms: bool) -> 
     } else {
         None
     };
-    let result = runtime.run(&ops, rms);
+    let result = runtime.run(&ops, rms, prepacked, gpu_watchdog);
     finish(&mut runtime, result)
 }
 

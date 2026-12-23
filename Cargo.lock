@@ -301,7 +301,10 @@ name = "interop-bench"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "half",
  "libc",
+ "q4-xdna2-abi",
+ "rayon",
  "serde_json",
  "xdna-driver",
 ]

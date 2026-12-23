@@ -23,7 +23,11 @@ pub const Q4_XDNA2_ACTIVATION_TILE_BYTES: usize = 5120;
 pub const Q4_XDNA2_ACTIVATION_TILE_VERSION: u32 = 2;
 /// Blocked floating-point activation streams for the native matrix kernels.
 pub const Q4_XDNA2_ACTIVATION_FP_VERSION: u32 = 3;
+/// Row-sliced (4x16-row) BFP16 activation stream for 4-channel ShimDMA ingress.
+pub const Q4_XDNA2_ACTIVATION_FP_ROW_SLICE_VERSION: u32 = 4;
 pub const Q4_XDNA2_ACTIVATION_BFP16_BYTES: usize = 4608;
+pub const Q4_XDNA2_ACTIVATION_ROW16_BFP16_BYTES: usize = 1152;
+pub const Q4_XDNA2_ACTIVATION_ROW_SLICES: usize = 4;
 pub const Q4_XDNA2_ACTIVATION_BF16_BYTES: usize = 8192;
 
 /// A BFP16 row inside an 8x8 activation microtile.
@@ -77,6 +81,12 @@ pub struct Q4Xdna2Bfp16ActivationTile {
     pub blocks: [Q4Xdna2Bfp16Block; 512],
 }
 
+/// One 16-row x 64-K slice of a BFP16 activation tile (ABI v4, 1,152 bytes).
+#[repr(C)]
+pub struct Q4Xdna2Bfp16Row16Tile {
+    pub blocks: [Q4Xdna2Bfp16Block; 128],
+}
+
 /// One tile in the native four-strip weight order:
 /// [16-row strip][8-column K block][8-row half-strip][row within half-strip].
 /// Super-tiles use the same N-major, K-minor order as Q4_XDNA2.
@@ -123,6 +133,133 @@ const _: () = assert!(offset_of!(Q2Xdna2Tile, factors) == 1280);
 pub const XDNA2_WEIGHT_MODE_Q4: u32 = 0;
 pub const XDNA2_WEIGHT_MODE_BFP16: u32 = 1;
 pub const XDNA2_WEIGHT_MODE_Q2: u32 = 2;
+pub const XDNA2_WEIGHT_MODE_Q4_V3: u32 = 3;
+
+/// Compact `Q4_XDNA2` v3 super-block geometry (64 rows x 256 columns, exact 4.500 bpw).
+pub const Q4_XDNA2_V3_TILE_K: usize = 256;
+pub const Q4_XDNA2_V3_HEADER_BYTES: usize = 1024;
+pub const Q4_XDNA2_V3_QWEIGHTS_BYTES: usize = 8192;
+pub const Q4_XDNA2_V3_SUPERBLOCK_BYTES: usize = 9216;
+pub const Q4_XDNA2_V3_CHUNK_BYTES: usize = 1024;
+/// Equivalent bytes per 64x64 K-tile (`9216 / 4 = 2304`, exact 4.500 bpw).
+pub const Q4_XDNA2_V3_TILE_BYTES: usize = 2304;
+
+/// Compact 64x256 `Q4_XDNA2` v3 super-block for `Q4_K` weights (9,216 bytes, 256-byte aligned,
+/// exact 4.500 bits/weight = 0% overhead vs GGUF `Q4_K`).
+///
+/// Layout:
+/// - `factors` (offset 0, 256 B): per-row FP16 `(d, dmin)` packed as `d | (dmin << 16)`.
+/// - `sc_lo` (offset 256, 256 B): per-row low 4 bits of all 8 `sc[0..7]` (`nibble g = sc[g] & 0xF`).
+/// - `m_lo` (offset 512, 256 B): per-row low 4 bits of all 8 `m[0..7]` (`nibble g = m[g] & 0xF`).
+/// - `hi_bits` (offset 768, 256 B): per-row high 2 bits of `sc[0..7]` in bits `0..15` (`2*g..2*g+2`)
+///   and `m[0..7]` in bits `16..31` (`16+2*g..16+2*g+2`).
+/// - `qweights` (offset 1024, 8192 B): 4 consecutive 64x64 K-quarters (`q = 0..4`), each identical
+///   in layout to `Q4Xdna2Tile::qweights` (64 inner 8x8 micro-blocks, 2,048 B per quarter).
+#[repr(C, align(256))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q4Xdna2SuperBlock {
+    pub factors: [u32; Q4_XDNA2_TILE_N],
+    pub sc_lo: [u32; Q4_XDNA2_TILE_N],
+    pub m_lo: [u32; Q4_XDNA2_TILE_N],
+    pub hi_bits: [u32; Q4_XDNA2_TILE_N],
+    pub qweights: [u8; Q4_XDNA2_V3_QWEIGHTS_BYTES],
+}
+
+impl Q4Xdna2SuperBlock {
+    pub const fn zeroed() -> Self {
+        Self {
+            factors: [0u32; Q4_XDNA2_TILE_N],
+            sc_lo: [0u32; Q4_XDNA2_TILE_N],
+            m_lo: [0u32; Q4_XDNA2_TILE_N],
+            hi_bits: [0u32; Q4_XDNA2_TILE_N],
+            qweights: [0u8; Q4_XDNA2_V3_QWEIGHTS_BYTES],
+        }
+    }
+
+    #[inline]
+    pub fn set_row_params(&mut self, local_n: usize, d: u16, dmin: u16, sc: &[u8; 8], m: &[u8; 8]) {
+        debug_assert!(local_n < Q4_XDNA2_TILE_N);
+        self.factors[local_n] = (u32::from(d) | (u32::from(dmin) << 16)).to_le();
+        let mut sc_lo_w = 0u32;
+        let mut m_lo_w = 0u32;
+        let mut hi_w = 0u32;
+        for g in 0..8 {
+            debug_assert!(sc[g] < 64 && m[g] < 64);
+            sc_lo_w |= u32::from(sc[g] & 0x0F) << (g * 4);
+            m_lo_w |= u32::from(m[g] & 0x0F) << (g * 4);
+            hi_w |= u32::from(sc[g] >> 4) << (g * 2);
+            hi_w |= u32::from(m[g] >> 4) << (16 + g * 2);
+        }
+        self.sc_lo[local_n] = sc_lo_w.to_le();
+        self.m_lo[local_n] = m_lo_w.to_le();
+        self.hi_bits[local_n] = hi_w.to_le();
+    }
+
+    #[inline]
+    pub fn row_factors_bits(&self, local_n: usize) -> (u16, u16) {
+        let f = u32::from_le(self.factors[local_n]);
+        (f as u16, (f >> 16) as u16)
+    }
+
+    #[inline]
+    pub fn row_group_multipliers(&self, local_n: usize, g: usize) -> (u8, u8) {
+        debug_assert!(local_n < Q4_XDNA2_TILE_N && g < 8);
+        let sc_lo = u32::from_le(self.sc_lo[local_n]);
+        let m_lo = u32::from_le(self.m_lo[local_n]);
+        let hi = u32::from_le(self.hi_bits[local_n]);
+        let sc = ((sc_lo >> (g * 4)) & 0x0F) | (((hi >> (g * 2)) & 0x03) << 4);
+        let m = ((m_lo >> (g * 4)) & 0x0F) | (((hi >> (16 + g * 2)) & 0x03) << 4);
+        (sc as u8, m as u8)
+    }
+
+    #[inline]
+    pub fn set_q(&mut self, local_n: usize, local_k: usize, q: u8) {
+        debug_assert!(local_n < Q4_XDNA2_TILE_N && local_k < Q4_XDNA2_V3_TILE_K && q < 16);
+        let quarter = local_k / Q4_XDNA2_TILE_K;
+        let q_k = local_k % Q4_XDNA2_TILE_K;
+        let byte_idx = quarter * Q4_XDNA2_QWEIGHTS_BYTES + qweight_byte_offset(local_n, q_k);
+        let q = q & 0x0F;
+        if (q_k & 1) == 0 {
+            self.qweights[byte_idx] = (self.qweights[byte_idx] & 0xF0) | q;
+        } else {
+            self.qweights[byte_idx] = (self.qweights[byte_idx] & 0x0F) | (q << 4);
+        }
+    }
+
+    #[inline]
+    pub fn get_q(&self, local_n: usize, local_k: usize) -> u8 {
+        debug_assert!(local_n < Q4_XDNA2_TILE_N && local_k < Q4_XDNA2_V3_TILE_K);
+        let quarter = local_k / Q4_XDNA2_TILE_K;
+        let q_k = local_k % Q4_XDNA2_TILE_K;
+        let byte_idx = quarter * Q4_XDNA2_QWEIGHTS_BYTES + qweight_byte_offset(local_n, q_k);
+        let b = self.qweights[byte_idx];
+        if (q_k & 1) == 0 {
+            b & 0x0F
+        } else {
+            (b >> 4) & 0x0F
+        }
+    }
+
+    #[inline]
+    pub fn dequantize_elem(&self, local_n: usize, local_k: usize) -> f32 {
+        let q = self.get_q(local_n, local_k) as f32;
+        let (d_bits, dmin_bits) = self.row_factors_bits(local_n);
+        let (sc, m) = self.row_group_multipliers(local_n, local_k / Q4_XDNA2_GROUP_SIZE);
+        let scale = f16::from_bits(d_bits).to_f32() * f32::from(sc);
+        let min = f16::from_bits(dmin_bits).to_f32() * f32::from(m);
+        q * scale - min
+    }
+}
+
+const _: () = {
+    assert!(size_of::<Q4Xdna2SuperBlock>() == Q4_XDNA2_V3_SUPERBLOCK_BYTES);
+    assert!(align_of::<Q4Xdna2SuperBlock>() == Q4_XDNA2_TILE_ALIGN);
+    assert!(offset_of!(Q4Xdna2SuperBlock, factors) == 0);
+    assert!(offset_of!(Q4Xdna2SuperBlock, sc_lo) == 256);
+    assert!(offset_of!(Q4Xdna2SuperBlock, m_lo) == 512);
+    assert!(offset_of!(Q4Xdna2SuperBlock, hi_bits) == 768);
+    assert!(offset_of!(Q4Xdna2SuperBlock, qweights) == 1024);
+};
 
 impl Bfp16Xdna2Tile {
     pub const fn block_index(row: usize, k_block: usize) -> usize {
@@ -136,6 +273,7 @@ pub struct Q4Xdna2Bf16ActivationTile {
 }
 
 const _: () = assert!(size_of::<Q4Xdna2Bfp16ActivationTile>() == Q4_XDNA2_ACTIVATION_BFP16_BYTES);
+const _: () = assert!(size_of::<Q4Xdna2Bfp16Row16Tile>() == Q4_XDNA2_ACTIVATION_ROW16_BFP16_BYTES);
 const _: () = assert!(size_of::<Bfp16Xdna2Tile>() == BFP16_XDNA2_TILE_BYTES);
 const _: () = assert!(size_of::<Q4Xdna2Bf16ActivationTile>() == Q4_XDNA2_ACTIVATION_BF16_BYTES);
 
@@ -143,6 +281,7 @@ const _: () = assert!(size_of::<Q4Xdna2Bf16ActivationTile>() == Q4_XDNA2_ACTIVAT
 pub enum ActivationFormat {
     Q8_1,
     Bfp16,
+    Bfp16RowSlice,
     Bf16,
 }
 
@@ -150,8 +289,22 @@ impl ActivationFormat {
     pub const fn tile_bytes(self) -> usize {
         match self {
             Self::Q8_1 => Q4_XDNA2_ACTIVATION_TILE_BYTES,
-            Self::Bfp16 => Q4_XDNA2_ACTIVATION_BFP16_BYTES,
+            Self::Bfp16 | Self::Bfp16RowSlice => Q4_XDNA2_ACTIVATION_BFP16_BYTES,
             Self::Bf16 => Q4_XDNA2_ACTIVATION_BF16_BYTES,
+        }
+    }
+
+    pub const fn slices(self) -> usize {
+        match self {
+            Self::Bfp16RowSlice => Q4_XDNA2_ACTIVATION_ROW_SLICES,
+            _ => 1,
+        }
+    }
+
+    pub const fn slice_bytes(self) -> usize {
+        match self {
+            Self::Bfp16RowSlice => Q4_XDNA2_ACTIVATION_ROW16_BFP16_BYTES,
+            _ => self.tile_bytes(),
         }
     }
 }
@@ -199,6 +352,8 @@ pub const XDNA_VK_FLAG_NPU_MAPPABLE: u32 = 1 << 1;
 /// Flag bit 2: tensor weights are repacked into `BFP16_XDNA2` super-tiles.
 pub const XDNA_VK_FLAG_BFP16_XDNA2: u32 = 1 << 2;
 pub const XDNA_VK_FLAG_Q2_XDNA2: u32 = 1 << 3;
+/// Flag bit 4: tensor weights are repacked into compact `Q4_XDNA2` v3 super-blocks (4.500 bpw).
+pub const XDNA_VK_FLAG_Q4_XDNA2_V3: u32 = 1 << 4;
 
 /// DMA payload for one 64-token by 64-activation block. Metadata is stored as
 /// binary16-rounded Q8_1 scales and scaled sums, widened to FP32 for AIE.
@@ -361,6 +516,36 @@ pub struct XdnaVkSlabExport {
     pub byte_size: u64,
     pub syncobj_handle: u32,
     pub flags: u32,
+}
+
+/// C ABI descriptor returned by `ggml_xdna_gpu_pack_prepare` so `ggml-vulkan`
+/// can pack BFP16 activations directly into `libggml-xdna`'s shared scratch BO.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct XdnaGpuPackInfo {
+    /// Exported `dma-buf` fd for the NPU scratch BO (`-1` if caller's `scratch_id` already matches).
+    pub scratch_dmabuf_fd: i32,
+    /// `Q4_XDNA2_ACTIVATION_FP_VERSION` (3) or `Q4_XDNA2_ACTIVATION_FP_ROW_SLICE_VERSION` (4).
+    pub activation_format: u32,
+    /// Monotonic identifier of the current NPU scratch BO.
+    pub scratch_id: u64,
+    /// Total byte size of the NPU scratch BO (including the 64-byte status trailer).
+    pub scratch_bytes: u64,
+    /// Number of 64-token tiles per NPU weight-reuse group (`4` or `8`).
+    pub token_tiles: u32,
+    /// Maximum number of 64-token blocks handled in one prepacked batch.
+    pub batch_blocks: u32,
+    /// Control header size per group in bytes (`1152` for v4, `4608` for v3).
+    pub slice_bytes: u32,
+    /// Stride in bytes between consecutive token-tile groups.
+    pub group_stride: u32,
+    /// Stride in bytes between consecutive row-slice planes (ABI v4; `0` for v3).
+    pub plane_stride: u32,
+    /// Byte offset of the 4-byte atomic nonfinite status word inside the scratch BO.
+    pub status_offset: u32,
+    /// Watchdog mode (`0` = off, `1` = sampled, `2` = full).
+    pub watchdog_mode: u32,
+    pub _pad: u32,
 }
 
 impl XdnaVkSlabExport {

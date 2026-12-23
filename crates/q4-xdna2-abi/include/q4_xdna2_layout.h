@@ -48,7 +48,16 @@
  */
 #define Q4_XDNA2_ACTIVATION_FP_VERSION 3
 
+/**
+ * Row-sliced (4x16-row) BFP16 activation stream for 4-channel ShimDMA ingress.
+ */
+#define Q4_XDNA2_ACTIVATION_FP_ROW_SLICE_VERSION 4
+
 #define Q4_XDNA2_ACTIVATION_BFP16_BYTES 4608
+
+#define Q4_XDNA2_ACTIVATION_ROW16_BFP16_BYTES 1152
+
+#define Q4_XDNA2_ACTIVATION_ROW_SLICES 4
 
 #define Q4_XDNA2_ACTIVATION_BF16_BYTES 8192
 
@@ -64,6 +73,26 @@
 #define XDNA2_WEIGHT_MODE_BFP16 1
 
 #define XDNA2_WEIGHT_MODE_Q2 2
+
+#define XDNA2_WEIGHT_MODE_Q4_V3 3
+
+/**
+ * Compact `Q4_XDNA2` v3 super-block geometry (64 rows x 256 columns, exact 4.500 bpw).
+ */
+#define Q4_XDNA2_V3_TILE_K 256
+
+#define Q4_XDNA2_V3_HEADER_BYTES 1024
+
+#define Q4_XDNA2_V3_QWEIGHTS_BYTES 8192
+
+#define Q4_XDNA2_V3_SUPERBLOCK_BYTES 9216
+
+#define Q4_XDNA2_V3_CHUNK_BYTES 1024
+
+/**
+ * Equivalent bytes per 64x64 K-tile (`9216 / 4 = 2304`, exact 4.500 bpw).
+ */
+#define Q4_XDNA2_V3_TILE_BYTES 2304
 
 /**
  * Version of the runtime-shaped GEMM instruction template and control block.
@@ -166,6 +195,11 @@
 
 #define XDNA_VK_FLAG_Q2_XDNA2 (1 << 3)
 
+/**
+ * Flag bit 4: tensor weights are repacked into compact `Q4_XDNA2` v3 super-blocks (4.500 bpw).
+ */
+#define XDNA_VK_FLAG_Q4_XDNA2_V3 (1 << 4)
+
 #define Q4_XDNA2_ACTIVATION_ROW_BYTES 80
 
 /**
@@ -246,6 +280,27 @@ typedef struct Q4_XDNA2_ALIGNED(256) q2_xdna2_tile_t {
     uint32_t factors[64];
 } q2_xdna2_tile_t;
 
+/**
+ * Compact 64x256 `Q4_XDNA2` v3 super-block for `Q4_K` weights (9,216 bytes, 256-byte aligned,
+ * exact 4.500 bits/weight = 0% overhead vs GGUF `Q4_K`).
+ *
+ * Layout:
+ * - `factors` (offset 0, 256 B): per-row FP16 `(d, dmin)` packed as `d | (dmin << 16)`.
+ * - `sc_lo` (offset 256, 256 B): per-row low 4 bits of all 8 `sc[0..7]` (`nibble g = sc[g] & 0xF`).
+ * - `m_lo` (offset 512, 256 B): per-row low 4 bits of all 8 `m[0..7]` (`nibble g = m[g] & 0xF`).
+ * - `hi_bits` (offset 768, 256 B): per-row high 2 bits of `sc[0..7]` in bits `0..15` (`2*g..2*g+2`)
+ *   and `m[0..7]` in bits `16..31` (`16+2*g..16+2*g+2`).
+ * - `qweights` (offset 1024, 8192 B): 4 consecutive 64x64 K-quarters (`q = 0..4`), each identical
+ *   in layout to `Q4Xdna2Tile::qweights` (64 inner 8x8 micro-blocks, 2,048 B per quarter).
+ */
+typedef struct Q4_XDNA2_ALIGNED(256) q4_xdna2_superblock_t {
+    uint32_t factors[Q4_XDNA2_TILE_N];
+    uint32_t sc_lo[Q4_XDNA2_TILE_N];
+    uint32_t m_lo[Q4_XDNA2_TILE_N];
+    uint32_t hi_bits[Q4_XDNA2_TILE_N];
+    uint8_t qweights[Q4_XDNA2_V3_QWEIGHTS_BYTES];
+} q4_xdna2_superblock_t;
+
 typedef struct q4_xdna2_bf16_activation_tile_t {
     uint16_t values[Q4_XDNA2_ACTIVATION_TILE_VALUES];
 } q4_xdna2_bf16_activation_tile_t;
@@ -273,6 +328,58 @@ typedef struct xdna_vk_slab_export_t {
     uint32_t flags;
 } xdna_vk_slab_export_t;
 
+/**
+ * C ABI descriptor returned by `ggml_xdna_gpu_pack_prepare` so `ggml-vulkan`
+ * can pack BFP16 activations directly into `libggml-xdna`'s shared scratch BO.
+ */
+typedef struct xdna_gpu_pack_info_t {
+    /**
+     * Exported `dma-buf` fd for the NPU scratch BO (`-1` if caller's `scratch_id` already matches).
+     */
+    int32_t scratch_dmabuf_fd;
+    /**
+     * `Q4_XDNA2_ACTIVATION_FP_VERSION` (3) or `Q4_XDNA2_ACTIVATION_FP_ROW_SLICE_VERSION` (4).
+     */
+    uint32_t activation_format;
+    /**
+     * Monotonic identifier of the current NPU scratch BO.
+     */
+    uint64_t scratch_id;
+    /**
+     * Total byte size of the NPU scratch BO (including the 64-byte status trailer).
+     */
+    uint64_t scratch_bytes;
+    /**
+     * Number of 64-token tiles per NPU weight-reuse group (`4` or `8`).
+     */
+    uint32_t token_tiles;
+    /**
+     * Maximum number of 64-token blocks handled in one prepacked batch.
+     */
+    uint32_t batch_blocks;
+    /**
+     * Control header size per group in bytes (`1152` for v4, `4608` for v3).
+     */
+    uint32_t slice_bytes;
+    /**
+     * Stride in bytes between consecutive token-tile groups.
+     */
+    uint32_t group_stride;
+    /**
+     * Stride in bytes between consecutive row-slice planes (ABI v4; `0` for v3).
+     */
+    uint32_t plane_stride;
+    /**
+     * Byte offset of the 4-byte atomic nonfinite status word inside the scratch BO.
+     */
+    uint32_t status_offset;
+    /**
+     * Watchdog mode (`0` = off, `1` = sampled, `2` = full).
+     */
+    uint32_t watchdog_mode;
+    uint32_t _pad;
+} xdna_gpu_pack_info_t;
+
 
 #ifdef __cplusplus
 extern "C" {
@@ -294,6 +401,9 @@ static_assert(alignof(q4_xdna2_tile_t) == Q4_XDNA2_TILE_ALIGN, "q4_xdna2_tile_t 
 static_assert(offsetof(q4_xdna2_tile_t, qweights) == 0, "qweights offset mismatch");
 static_assert(offsetof(q4_xdna2_tile_t, scales) == 2048, "scales offset mismatch");
 static_assert(offsetof(q4_xdna2_tile_t, mins) == 2304, "mins offset mismatch");
+static_assert(sizeof(q4_xdna2_superblock_t) == Q4_XDNA2_V3_SUPERBLOCK_BYTES, "q4_xdna2_superblock_t size mismatch");
+static_assert(alignof(q4_xdna2_superblock_t) == Q4_XDNA2_TILE_ALIGN, "q4_xdna2_superblock_t alignment mismatch");
+static_assert(offsetof(q4_xdna2_superblock_t, qweights) == Q4_XDNA2_V3_HEADER_BYTES, "q4v3 qweights offset mismatch");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(q4_xdna2_tile_t) == Q4_XDNA2_TILE_BYTES, "q4_xdna2_tile_t size mismatch");
 _Static_assert(_Alignof(q4_xdna2_tile_t) == Q4_XDNA2_TILE_ALIGN, "q4_xdna2_tile_t alignment mismatch");

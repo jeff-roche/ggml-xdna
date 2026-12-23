@@ -27,12 +27,21 @@ include = [
     "BFP16_XDNA2_TILE_BYTES",
     "Q2Xdna2Tile",
     "Q2_XDNA2_TILE_BYTES",
+    "Q4Xdna2SuperBlock",
+    "Q4_XDNA2_V3_TILE_K",
+    "Q4_XDNA2_V3_HEADER_BYTES",
+    "Q4_XDNA2_V3_QWEIGHTS_BYTES",
+    "Q4_XDNA2_V3_SUPERBLOCK_BYTES",
+    "Q4_XDNA2_V3_CHUNK_BYTES",
+    "Q4_XDNA2_V3_TILE_BYTES",
     "XDNA2_WEIGHT_MODE_Q4",
     "XDNA2_WEIGHT_MODE_BFP16",
     "XDNA2_WEIGHT_MODE_Q2",
+    "XDNA2_WEIGHT_MODE_Q4_V3",
     "Q4Xdna2Bf16ActivationTile",
     "Q4Xdna2GemmControl",
     "XdnaVkSlabExport",
+    "XdnaGpuPackInfo",
     "Q4_XDNA2_TILE_N",
     "Q4_XDNA2_TILE_K",
     "Q4_XDNA2_TILE_M",
@@ -40,7 +49,10 @@ include = [
     "Q4_XDNA2_ACTIVATION_TILE_BYTES",
     "Q4_XDNA2_ACTIVATION_TILE_VERSION",
     "Q4_XDNA2_ACTIVATION_FP_VERSION",
+    "Q4_XDNA2_ACTIVATION_FP_ROW_SLICE_VERSION",
     "Q4_XDNA2_ACTIVATION_BFP16_BYTES",
+    "Q4_XDNA2_ACTIVATION_ROW16_BFP16_BYTES",
+    "Q4_XDNA2_ACTIVATION_ROW_SLICES",
     "Q4_XDNA2_ACTIVATION_BF16_BYTES",
     "Q4_XDNA2_GEMM_RUNTIME_VERSION",
     "Q4_XDNA2_GEMM_CONTROL_BYTES",
@@ -68,6 +80,7 @@ include = [
     "XDNA_VK_FLAG_NPU_MAPPABLE",
     "XDNA_VK_FLAG_BFP16_XDNA2",
     "XDNA_VK_FLAG_Q2_XDNA2",
+    "XDNA_VK_FLAG_Q4_XDNA2_V3",
 ]
 
 [export.rename]
@@ -78,6 +91,8 @@ include = [
 "Q4Xdna2Bfp16ActivationTile" = "q4_xdna2_bfp16_activation_tile_t"
 "Bfp16Xdna2Tile" = "bfp16_xdna2_tile_t"
 "Q2Xdna2Tile" = "q2_xdna2_tile_t"
+"Q4Xdna2SuperBlock" = "q4_xdna2_superblock_t"
 "Q4Xdna2Bf16ActivationTile" = "q4_xdna2_bf16_activation_tile_t"
 "Q4Xdna2GemmControl" = "q4_xdna2_gemm_control_t"
 "XdnaVkSlabExport" = "xdna_vk_slab_export_t"
+"XdnaGpuPackInfo" = "xdna_gpu_pack_info_t"
