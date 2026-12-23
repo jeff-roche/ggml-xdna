@@ -10,7 +10,7 @@
 - **Stage 2 (G20B & G20C — Compact `Q4_XDNA2` v3 `Q4Xdna2SuperBlock`, exact `4.500 bpw`):**
   - Defined `Q4Xdna2SuperBlock` (`9,216 B` per `64×256` super-block, 256-byte aligned, **0% byte overhead vs. GGUF `Q4_K`**) in [`crates/q4-xdna2-abi/src/lib.rs`](../crates/q4-xdna2-abi/src/lib.rs) and exported `q4_xdna2_superblock_t` via `cbindgen`.
   - Implemented zero-duplication streaming repacker & byte-exact range unpacker in [`crates/xdna-repack/src/q4v3.rs`](../crates/xdna-repack/src/q4v3.rs) (`max_err = 0.0`, byte-exact GGUF `Q4_K` round-trip).
-  - Compiled `q4v3-4x8-v4-m512` AIE2P kernel (`9 × 1,024 B` weight chunks per super-block, `HalfFactor` decoded once per 4 K-tiles, `.text = 8,688 B`, `depth = 4` weight FIFO). Standalone `5120×17408 M=512` reached **9.283 TOPS** (**99.44%** of WP-19 `q4` baseline, passing G20B `>= 99%`) with cosine `0.999996` and 0 TDRs.
+  - Compiled `q4v3-4x8-v4-m512` AIE2P kernel (`9 × 1,024 B` weight chunks per super-block, `HalfFactor` decoded once per 4 K-tiles, `.text = 8,672 B`, `depth = 4` weight FIFO). Standalone `5120×17408 M=512` reached **9.283 TOPS** (**99.44%** of WP-19 `q4` baseline, passing G20B `>= 99%`) with cosine `0.999996` and 0 TDRs.
   - Added coalesced 128-byte unit-stride Vulkan shaders `mul_mat_vec_q4v3_xdna2.comp` (`M=1`, 64 rows/WG, 2 `mb_n` blocks/wave) and 4-token-tiled `mul_mat_q4v3_xdna2.comp` (`M>1`).
   - **G20C Passed on all 4 models:** `tg128` within **`-0.79%` to `-2.66%`** of same-build stock Vulkan (clearing the `-3.0%` target), PRIME footprint reduced **-10.4% to -12.5%**, `pp2048` up to **+34.90%** over stock, Gemma 20-chunk PPL exact match (**`185.8600`**), `3,013/3,013` `MUL_MAT` and `1,728/1,728` `MUL_MAT_ID` passed.
 
@@ -21,6 +21,31 @@
 | Gemma 4 E2B `Q4_K_M` | 25.406 tok/s | 23.797 tok/s | -6.33% | Trigger Stage 2 |
 | Ornith-1.5-9B `Q4_K_M` | 7.455 tok/s | 6.838 tok/s | -8.28% | Trigger Stage 2 |
 | Phi-4 14B `Q4_K_M` | 4.491 tok/s | 4.152 tok/s | -7.55% (-7.16% on `tg64`) | Trigger Stage 2 |
+
+## Compiler & Resource Audit (`q4v3-4x8-v4-m512`, 4×8 Array)
+
+Audited from compiled 32-core ELFs (`elf-size.log`, `elf-disassembly.log`), placed tile memory map (`input_with_addresses.mlir`), and transaction binary (`q4_xdna2_gemm_runtime.insts.bin`) under `~/.cache/ggml-xdna/kernels/q4v3-4x8-v4-m512/`.
+
+| Metric | `q4v3-4x8-v4-m512` | Hardware Limit / Gate |
+| :--- | ---: | :--- |
+| Activation ABI / slices | `v4` / `4 × 1,152 B` (`Tile(0,2,4,6,0)`) | 4 channels |
+| `token_tiles` (`M_group`) | `8` (`512` tokens/weight pass) | 1 weight pass for `-ub 512` |
+| Weight FIFO / super-block stream | `depth = 4` × `1,024 B` (`9 × 1,024 B` / `64×256`) | Fits DM & MemTile |
+| DMA template size / ops | `3,952 B` / `120` ops | Shim task-group depth 1 |
+| Core DM data extent (all 32 cores) | **`55,424 B`** (`54.13 KiB`; `2,048 B` stack + `50,048 B` buffers + `3,328 B` alignment gaps) | `<= 65,536 B` (64 KiB DM; **`10,112 B` / `9.88 KiB` headroom**) |
+| Core `.text` (all 32 cores) | **`8,672 B`** (`0x21e0`, `8.47 KiB`, `52.9%` of PM) | `<= 16,384 B` (16 KiB PM) |
+| MemTile extent (odd cols `1,3,5,7`) | **`459,776 B`** (`449.00 KiB`; `69,632 B` payload across 8 banks: `4 × 16,384 B` out + `4 × 1,024 B` wt) | `<= 524,288 B` (512 KiB; **`64,512 B` / `63.00 KiB` headroom**) |
+| MemTile extent (even cols `0,2,4,6`) | **`394,368 B`** (`385.13 KiB`; `71,936 B` payload across 7 banks: `4 × 16,384 B` out + `4,096 B` wt + `2 × 1,152 B` act) | `<= 524,288 B` (512 KiB; **`129,920 B` / `126.88 KiB` headroom**) |
+| Configured worker stack (`q4_xdna2_array.py:314`) | **`2,048 B`** (`0x00000..0x00800`, `sp = 0x70000`) | Tightened from `3,072 B` (`q4`) |
+| Worst-case call-chain stack frame | **`768 B`** (`_main_init` `64 B` → `main` `128 B` → `q4v3_xdna2_decode_header` `576 B`; `704 B` from `main`) | **`1,280 B` (`62.5%`) headroom** (`37.5%` utilization) |
+| Hot-loop (`q4_xdna2_gemm_stream_16x64`) stack/acc spills | **`0`** (`0` stack pointer accesses) | `0` spills |
+
+Per-function static stack frames in `elfs_main_core_0_2.elf` (`elf-disassembly.log`; every function's max negative `[sp, #-off]` matches its `paddxm [sp]` allocation with `0` positive offsets):
+- `_main_init`: **`64 B`** (`0x40`) → calls `main`
+- `main`: **`128 B`** (`0x80`) → calls leaf kernels only
+- `q4v3_xdna2_decode_header`: **`576 B`** (`0x240`, leaf — worst-case total **`768 B`**)
+- `q4v3_xdna2_prepare_half`: **`64 B`** (`0x40`, leaf — total `256 B`)
+- `q4_xdna2_gemm_{zero,stream,finalize,emit}_16x64`: **`0 B`** (leaf — total `192 B`)
 
 ## Stage 2 (G20B) Standalone 4×8 NPU Throughput (`q4v3-4x8-v4-m512`)
 
