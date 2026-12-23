@@ -842,16 +842,17 @@ extern "C" void q4_xdna2_gemm_stream_16x64(
         c[0] = __builtin_nanf("");
         return;
     }
-#ifdef Q4_XDNA2_ROW_SLICED_ACTIVATIONS
-    const auto * activation = a;
-#else
+#ifndef Q4_XDNA2_ROW_SLICED_ACTIVATIONS
     constexpr unsigned row_bytes = Q4_XDNA2_ACTIVATION_BFP16_BYTES / Q4_XDNA2_TILE_M;
-    const auto * activation = a + row * row_bytes;
 #endif
     const auto * bytes = reinterpret_cast<const uint8_t *>(workspace);
     for (unsigned nb = 0; nb < 8; nb += FpStripCount) {
         const auto * weights = reinterpret_cast<const FpWeight *>(bytes + nb * FpStripBytes);
-        fp_update_strip<16>(activation, weights, c + nb * 64);
+#ifdef Q4_XDNA2_ROW_SLICED_ACTIVATIONS
+        fp_update_strip<16>(a, weights, c + nb * 64);
+#else
+        fp_update_strip<16>(a + row * row_bytes, weights, c + nb * 64);
+#endif
     }
 }
 
@@ -880,16 +881,17 @@ extern "C" void bfp16_xdna2_gemm_stream_16x64(
 ) {
     constexpr unsigned block_bytes = aie::block_vector<bfp16ebs8, 64>::memory_bytes();
     constexpr unsigned strip_bytes = 2 * 8 * block_bytes;
-#ifdef Q4_XDNA2_ROW_SLICED_ACTIVATIONS
-    const auto * activation = a;
-#else
+#ifndef Q4_XDNA2_ROW_SLICED_ACTIVATIONS
     constexpr unsigned row_bytes = Q4_XDNA2_ACTIVATION_BFP16_BYTES / Q4_XDNA2_TILE_M;
-    const auto * activation = a + row * row_bytes;
 #endif
     static_assert(4 * strip_bytes == BFP16_XDNA2_TILE_BYTES);
     for (unsigned nb = 0; nb < 8; nb += 2) {
         const auto * weights = reinterpret_cast<const FpWeight *>(w + nb / 2 * strip_bytes);
-        fp_update_strip<16>(activation, weights, c + nb * 64);
+#ifdef Q4_XDNA2_ROW_SLICED_ACTIVATIONS
+        fp_update_strip<16>(a, weights, c + nb * 64);
+#else
+        fp_update_strip<16>(a + row * row_bytes, weights, c + nb * 64);
+#endif
     }
 }
 #endif
