@@ -197,7 +197,8 @@ impl Artifact {
 }
 
 const SCRATCH_STATUS_TRAILER_BYTES: usize = 64;
-const DEFAULT_MIN_MODEL_ELEMS: u64 = 2_500_000_000;
+const DEFAULT_MIN_MODEL_ELEMS: u64 = 1_000_000_000;
+const LEGACY_MIN_MODEL_ELEMS: u64 = 2_500_000_000;
 static NEXT_SCRATCH_ID: AtomicU64 = AtomicU64::new(1);
 
 struct ActiveKernel {
@@ -2108,20 +2109,67 @@ pub unsafe extern "C" fn run_swiglu(down: *const sys::ggml_tensor) -> c_int {
     finish(&mut runtime, result)
 }
 
-pub extern "C" fn min_model_elems() -> u64 {
-    if std::env::var("GGML_XDNA_FORCE").as_deref() == Ok("1") {
+fn has_v4_m512_catalog(candidates: &[PathBuf]) -> bool {
+    const V4_M512_CATALOGS: [&str; 2] = ["q4v3-4x8-v4-m512", "bfp16-4x8-v4-m512"];
+    candidates.iter().any(|path| {
+        let root = if path.ends_with("kernels") {
+            Some(path.as_path())
+        } else {
+            path.parent()
+        };
+        root.is_some_and(|root| {
+            V4_M512_CATALOGS
+                .iter()
+                .any(|name| root.join(name).join("catalog.json").is_file())
+        })
+    })
+}
+
+fn resolve_min_model_elems(
+    force: bool,
+    override_val: Option<&str>,
+    selection: &std::ffi::OsStr,
+    gpu_pack_disabled: bool,
+    has_v4_m512: bool,
+) -> u64 {
+    if force {
         return 0;
     }
-    if let Ok(val) = std::env::var("GGML_XDNA_MIN_MODEL_ELEMS") {
+    if let Some(val) = override_val {
         if let Ok(n) = val.parse::<u64>() {
             return n;
         }
     }
-    let selection = std::env::var_os("GGML_XDNA_KERNEL_DIR").unwrap_or_else(|| "auto".into());
     if selection != "auto" {
         return 0;
     }
-    DEFAULT_MIN_MODEL_ELEMS
+    if !gpu_pack_disabled && has_v4_m512 {
+        DEFAULT_MIN_MODEL_ELEMS
+    } else {
+        LEGACY_MIN_MODEL_ELEMS
+    }
+}
+
+pub extern "C" fn min_model_elems() -> u64 {
+    let force = std::env::var("GGML_XDNA_FORCE").as_deref() == Ok("1");
+    let override_val = std::env::var("GGML_XDNA_MIN_MODEL_ELEMS").ok();
+    let selection = std::env::var_os("GGML_XDNA_KERNEL_DIR").unwrap_or_else(|| "auto".into());
+    let gpu_pack_disabled = std::env::var("GGML_XDNA_GPU_PACK").as_deref() == Ok("0");
+    let has_v4_m512 = selection == "auto"
+        && !force
+        && override_val
+            .as_deref()
+            .and_then(|v| v.parse::<u64>().ok())
+            .is_none()
+        && !gpu_pack_disabled
+        && has_v4_m512_catalog(&xdna_driver::catalog::candidates(&selection));
+    resolve_min_model_elems(
+        force,
+        override_val.as_deref(),
+        &selection,
+        gpu_pack_disabled,
+        has_v4_m512,
+    )
 }
 
 pub unsafe extern "C" fn gpu_pack_prepare(
@@ -2452,6 +2500,62 @@ mod shape_policy_tests {
         assert!(!policy.allows(unlisted));
         policy.min_weight_elems = 0;
         assert!(policy.allows(listed));
+    }
+
+    #[test]
+    fn min_model_elems_policy_lowers_cutoff_only_for_v4_m512_gpu_pack() {
+        let auto = std::ffi::OsStr::new("auto");
+        let explicit = std::ffi::OsStr::new("/tmp/custom-catalog");
+        // WP-20/21 v4-m512 + GPU pack admits 2B-4B dense models (Gemma 4 E2B = 1.30B, E4B = 2.82B).
+        assert_eq!(
+            resolve_min_model_elems(false, None, auto, false, true),
+            1_000_000_000
+        );
+        // Legacy M256 catalogs or disabled GPU pack preserve the 2.5B floor.
+        assert_eq!(
+            resolve_min_model_elems(false, None, auto, false, false),
+            2_500_000_000
+        );
+        assert_eq!(
+            resolve_min_model_elems(false, None, auto, true, true),
+            2_500_000_000
+        );
+        // Explicit overrides and explicit catalog paths bypass the auto floor.
+        assert_eq!(
+            resolve_min_model_elems(true, Some("500"), auto, true, false),
+            0
+        );
+        assert_eq!(
+            resolve_min_model_elems(false, Some("500000000"), auto, false, true),
+            500_000_000
+        );
+        assert_eq!(
+            resolve_min_model_elems(false, Some("not-a-number"), auto, false, true),
+            1_000_000_000
+        );
+        assert_eq!(
+            resolve_min_model_elems(false, None, explicit, false, false),
+            0
+        );
+    }
+
+    #[test]
+    fn has_v4_m512_catalog_detects_wp20_21_manifests() {
+        let base =
+            std::env::temp_dir().join(format!("ggml-xdna-issue4-test-{}", std::process::id()));
+        let kernels = base.join("kernels");
+        let legacy = kernels.join("xdna2-m256-4x8-bfp16");
+        let q4v3 = kernels.join("q4v3-4x8-v4-m512");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("catalog.json"), "{}").unwrap();
+        assert!(!has_v4_m512_catalog(&[legacy.clone(), kernels.clone()]));
+
+        std::fs::create_dir_all(&q4v3).unwrap();
+        std::fs::write(q4v3.join("catalog.json"), "{}").unwrap();
+        assert!(has_v4_m512_catalog(std::slice::from_ref(&legacy)));
+        assert!(has_v4_m512_catalog(std::slice::from_ref(&kernels)));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 
