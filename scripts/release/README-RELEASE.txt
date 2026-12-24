@@ -5,7 +5,7 @@ For a user-only install, run PREFIX="$HOME/.local" ./install.sh instead.
 Check the system installation: /usr/local/bin/xdna-ctl doctor
 Run: /usr/local/bin/llama-cli -dev Vulkan0 -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0 -m model.gguf
 
-List and launch local GGUF files with xdna-ctl model --help.
+List, benchmark, and launch local GGUF files with xdna-ctl model --help (or xdna-ctl bench --help).
 To enable Bash completion, add this to ~/.bashrc:
     source <(xdna-ctl completions bash)
 

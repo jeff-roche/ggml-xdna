@@ -1,3 +1,4 @@
+mod bench;
 mod models;
 mod update;
 
@@ -17,7 +18,8 @@ Usage: xdna-ctl <command>
   status                                       Show NPU status
   doctor                                       Check the installation
   set-power-mode <default|performance|turbo>   Change the NPU power mode
-  model --help                                 List, inspect, or launch local GGUF models
+  model --help                                 List, inspect, benchmark, or launch local GGUF models
+  bench <model> [options]                      Benchmark a model (alias for 'model bench')
   completions bash                             Print the Bash completion script
   update [--check]                             Update xdna-ctl or check for a newer release
   --version                                    Show this executable's release version";
@@ -35,6 +37,7 @@ enum Action<'a> {
     Doctor,
     SetPowerMode(PowerMode),
     Model(models::Action<'a>),
+    Bench(bench::CommandAction<'a>),
     BashCompletions,
     Update { check_only: bool },
     Version,
@@ -58,6 +61,7 @@ fn parse(args: &[OsString]) -> Result<Action<'_>, &'static str> {
             _ => Err("Unknown power mode."),
         },
         [arg, rest @ ..] if arg == "model" => models::parse(rest).map(Action::Model),
+        [arg, rest @ ..] if arg == "bench" => bench::parse(rest).map(Action::Bench),
         [arg, shell] if arg == "completions" && shell == "bash" => Ok(Action::BashCompletions),
         _ => Err("Invalid arguments."),
     }
@@ -371,6 +375,7 @@ fn main() -> ExitCode {
         }
         Ok(Action::SetPowerMode(mode)) => set_power_mode(mode).map_err(Into::into),
         Ok(Action::Model(action)) => models::execute(action).map_err(Into::into),
+        Ok(Action::Bench(action)) => bench::execute(action).map_err(Into::into),
         Ok(Action::Update { check_only }) => update::run(RELEASE_VERSION, check_only),
         Ok(Action::Version) => {
             println!("xdna-ctl {RELEASE_VERSION}");
@@ -418,6 +423,21 @@ mod tests {
         assert_eq!(
             parse(&["update".into(), "--check".into()]),
             Ok(Action::Update { check_only: true })
+        );
+        assert_eq!(
+            parse(&["bench".into(), "--help".into()]),
+            Ok(Action::Bench(bench::CommandAction::Help))
+        );
+        assert_eq!(
+            parse(&["bench".into(), "model.gguf".into(), "--compare".into()]),
+            Ok(Action::Bench(bench::CommandAction::Run(bench::Options {
+                model: OsStr::new("model.gguf"),
+                compare: true,
+                energy: false,
+                trace: false,
+                format: bench::OutputFormat::Auto,
+                extra_args: vec![],
+            })))
         );
     }
 
