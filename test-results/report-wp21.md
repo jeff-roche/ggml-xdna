@@ -40,3 +40,12 @@
 | **Phi-4 14B `Q4_K_M`** | `q4v3-4x8-v4-m512` | 131.68 | **198.17** | **+50.49%** | 127.67 | **190.76** | **+49.41%** | 30.6W → 26.9W | 0 |
 | **Gemma 4 E2B `Q4_K_M`** | Forced `q4v3-4x8-v4-m512` | 1924.7 | **2221.0** | **+15.39%** | 1964.7 | **2270.3** | **+15.55%** | — | 0 |
 | **Gemma 4 E2B `Q4_K_M`** | `auto` bypass | 1924.7 | 1939.5 | +0.77% | 1964.7 | 1972.5 | +0.40% | — (`tg128 -0.06%`) | 0 |
+| **Qwen2.5-32B-Instruct `Q4_K_M`** *(Issue #3)* | `q4v3-4x8-v4-m512` | 57.98 | **82.03** | **+41.49%** | 57.18 | **93.24** | **+63.08%** | 31.4W → 27.3W (`pp2048` **-46.61%** J/tok) | 0 |
+
+### Full-Scale 32B Dense `Q4_K_M` Validation (`Qwen2.5-32B-Instruct`, Issue #3)
+
+- **Build & Evidence:** `ggml-xdna` `1aa8f3e`, `llama.cpp` `38a69b8d7`, guarded same-build pair at `-b 512 -ub 512` (`~/.cache/ggml-xdna/benchmarks/qwen2.5-32b-wp21-1798044207/`, full tables in [`docs/benchmarks/qwen2.5-32b-instruct.md`](../docs/benchmarks/qwen2.5-32b-instruct.md#wp-21-retest-q4v3-4x8-v4-m512--gpu-packwatchdog--depth-2)).
+- **Throughput & PPT Energy:** `pp512` `57.977 → 82.032 tok/s` (**`+41.49%`**, `0.5530 → 0.3299 J/tok`, **`-40.34%`**), `pp2048` `57.177 → 93.242 tok/s` (**`+63.08%`**, `0.5484 → 0.2928 J/tok`, **`-46.61%`**), `tg128` `2.056 → 2.036 tok/s` (**`-0.93%`**, `13.7377 → 13.7499 J/tok`, `+0.09%`).
+- **PRIME & Memory Guards:** Model buffer size identical to stock (`18,508.35 MiB`); peak PRIME + reserves dropped from `15.540 GiB` (WP-10/11 v2) to **`14.026 GiB`** (`13.933 GiB` import window, **`-1.514 GiB` / `-9.74%`**); `min MemAvailable = 21,120,636 KiB` (`20.14 GiB`), `peak swap growth = 19,676 KiB` (`19.2 MiB`), `286` / `1,144` / `0` NPU dispatches (`pp512` / `pp2048` / `tg128`), `0` TDRs/fallbacks/reloads.
+- **CPU Overhead Profile (`pp512`):** `223` bursts (`63` depth-2 sibling pairs, `286` projections), `0.000 ms` CPU packing, `0.000 ms` CPU flush, `0.000 ms` CPU watchdog, `24.444 ms` total CPU overhead vs. `2,960.877 ms` native time (`0.82%`).
+- **Exact Greedy Parity (`512`-token WikiText-2 + 2 decode steps):** All `152,064` FP32 logits finite; exact greedy token match **`553, 21315, 75923`**; matched-input cosines **`0.999876612` / `0.999958197` / `0.999954224`**.
