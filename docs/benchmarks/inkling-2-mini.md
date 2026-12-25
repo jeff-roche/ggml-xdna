@@ -1,4 +1,6 @@
-# Inkling-2-Mini (26.4B Physical / 48 Looped Layers) — WP-25 Dual-4×4 Benchmark Report
+---
+title: Inkling-2-Mini (26.4B Physical / 48 Looped Layers) — WP-25 Dual-4×4 Benchmark Report
+---
 
 **Model:** `Inkling-2-Mini-UD-Q4_K_XL.gguf` (`16.41 GiB`, `26.07B` physical parameters, `inkling2_loop` architecture)
 **Topology:** 24 physical layers (`hidden = 2304 = 9 × 256`, `loop.count = 3` on middle layers `6..17` → **48 effective layers**), `Q8_0` 2D attention weights (`0.623B` physical / `1.246B` looped effective), 128 `NVFP4`/`Q8_0` routed experts (`top-8`, `expert_inter = 1152`)
