@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
-destination=${1:?Usage: bash scripts/fetch-kernels.sh DESTINATION [wp08-m256-runtime|bfp16-4x8]}
-catalog=${2:-xdna2-m256-4x8-bfp16}
+destination=${1:?Usage: bash scripts/fetch-kernels.sh DESTINATION [q4v3-4x8-v4-m512|q4-4x8-v4-m512|bfp16-4x8-v4-m512|wp08-m256-runtime|bfp16-4x8]}
+catalog=${2:-q4v3-4x8-v4-m512}
 case "$catalog" in
+    q4v3-4x8-v4-m512|q4-4x8-v4-m512|bfp16-4x8-v4-m512) archived=$catalog ;;
     wp08-m256-runtime|xdna2-m256-4x8-bfp16) archived=xdna2-m256-4x8-bfp16 ;;
     bfp16-4x8) archived=bfp16-4x8 ;;
     *) echo "Unknown release catalog: $catalog" >&2; exit 2 ;;
@@ -17,6 +18,16 @@ if [[ -n ${XDNA_KERNEL_ARCHIVE:-} ]]; then
     source="$work"
 elif [[ -f "$repo/assets/kernels/$catalog/catalog.json" ]]; then
     source="$repo/assets/kernels/$catalog"
+elif [[ $catalog == *-4x8-v4-m512 ]]; then
+    if [[ -z ${XDNA_BUILD_KERNELS:-} ]] && curl --fail --silent --location \
+        "https://github.com/jeff-roche/ggml-xdna/releases/download/kernels-$archived/$archived.tar.gz" \
+        -o "$work/catalog.tar.gz"; then
+        tar -xzf "$work/catalog.tar.gz" -C "$work" -- "${files[@]}"
+        source="$work"
+    else
+        bash "$repo/scripts/build-v4-catalogs.sh" "$work" "$catalog"
+        source="$work/$catalog"
+    fi
 elif [[ $catalog == bfp16-4x8 ]]; then
     bash "$repo/scripts/build-bfp16-catalog.sh" "$work"
     source="$work/$catalog"

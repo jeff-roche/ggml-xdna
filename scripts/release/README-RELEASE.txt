@@ -5,7 +5,8 @@ For a user-only install, run PREFIX="$HOME/.local" ./install.sh instead.
 Check the system installation: /usr/local/bin/xdna-ctl doctor
 Run: /usr/local/bin/llama-cli -dev Vulkan0 -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0 -m model.gguf
 
-List, benchmark, and launch local GGUF files with xdna-ctl model --help (or xdna-ctl bench --help).
+List, benchmark, and launch local GGUF files with xdna-ctl model --help or xdna-ctl bench --help:
+    xdna-ctl bench model.gguf --compare --energy --trace
 To enable Bash completion, add this to ~/.bashrc:
     source <(xdna-ctl completions bash)
 
@@ -14,9 +15,10 @@ Update just xdna-ctl system-wide: sudo -- /usr/local/bin/xdna-ctl update
 For a user-only install, run xdna-ctl update without sudo.
 Install a new release archive to upgrade llama.cpp, libraries, or kernels.
 
-The loader selects wp08-m256-runtime for eligible Q4_K/Q4_0 dense weights and
-bfp16-4x8 for dominant Q8_0 dense models. MoE models default to Vulkan.
-xdna-ctl doctor verifies both bundled catalogs. No environment settings are needed.
+The loader selects q4v3-4x8-v4-m512 for eligible Q4_K dense weights,
+q4-4x8-v4-m512 for Q4_0, and bfp16-4x8-v4-m512 for dominant Q8_0 dense models.
+MoE models default to Vulkan. xdna-ctl doctor verifies all three bundled
+catalogs. No environment settings are needed.
 An explicit GGML_XDNA_KERNEL_DIR selects another catalog; an empty value disables
 NPU dispatch. Q2 and unified experimental catalogs are built separately from source.
 The host must provide glibc 2.39 or newer, the Vulkan loader, Mesa RADV,

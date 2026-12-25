@@ -5,6 +5,23 @@ description: Same-build Vulkan versus hybrid results for 15 dense models.
 
 AMD Ryzen AI 7 PRO 350 with Radeon 860M (RADV), using the same build for each pair at `-b 512 -ub 512`. Energy is estimated from AMDGPU hwmon PPT. Percent changes are relative to stock Vulkan. Select a model for the exact GGUF, workload results, dispatch and memory telemetry, and numerical checks.
 
+## v0.9.0 (`WP-19`–`21`) retest highlights
+
+With four-channel row-sliced `v4-m512` catalogs, compact `Q4_XDNA2` v3 (`4.500 bpw`), GPU activation packing/watchdog, and queue-depth-2 sibling pipelining, retested models gain **+23% to +105%** prefill speed while holding `tg128` within **`-0.79%` to `-2.66%`** of stock Vulkan:
+
+| Model | Catalog | `pp512` Δ | `pp2048` Δ | `pp2048` PPT J/tok Δ | `tg128` Δ | Peak PRIME (GiB) | Evidence |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Qwen3-14B `Q8_0` | `bfp16-4x8-v4-m512` | **+105.24%** | **+100.52%** | **-52.3%** | — | 13.797 | [WP-21](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp21.md) |
+| [Qwen2.5-32B-Instruct](../models/qwen2.5-32b-instruct/) `Q4_K_M` | `q4v3-4x8-v4-m512` | **+41.49%** | **+63.08%** | **-46.61%** | **-0.93%** | 14.026 | [WP-21](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp21.md) |
+| [Phi-4 14B](../models/phi-4-14b/) `Q4_K_M` | `q4v3-4x8-v4-m512` | **+50.49%** | **+49.41%** | — | **-1.09%** *(WP-20)* | 5.557 | [WP-20](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp20.md) · [WP-21](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp21.md) |
+| Ornith-1.5-9B `Q4_K_M` | `q4v3-4x8-v4-m512` | **+51.59%** | **+52.13%** | — | **-2.66%** *(WP-20)* | 3.442 | [WP-20](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp20.md) · [WP-21](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp21.md) |
+| [Gemma 4 E4B](../models/gemma-4-e4b-it/) `Q4_K_M` | `q4v3-4x8-v4-m512` | **+25.56%** *(warm)* | **+22.96%** *(cold)* | **-33.23%** | **-2.54%** | 1.601 | [WP-21](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp21.md) |
+| [Gemma 4 E2B](../models/gemma-4-e2b-it/) `Q4_K_M` | `q4v3-4x8-v4-m512` | **+14.76%** *(warm)* | **+2.66%** *(cold)* | **-13.53%** | **+0.01%** | 1.279 | [WP-21](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp21.md) |
+
+Run [`xdna-ctl bench <model> --compare --energy --trace`](../../guides/benchmarking/) to reproduce these comparisons on your own system.
+
+## Earlier 15-model v0.8.0 (`WP-10`–`13`) banked baseline
+
 | Model | Evidence | `pp2048` throughput Δ | `pp2048` PPT J/token Δ | `tg128` throughput Δ | Peak PRIME + reserves (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: |
 | [Gemma 4 E2B](../models/gemma-4-e2b-it/) | WP-10/11 | -13.58% | +4.91% | -7.31% | 1.358 |
@@ -51,6 +68,6 @@ Fine-grained MoE experts remain on Vulkan. WP-12 did not meet the indexed decode
 
 These are separate from the banked matrix above.
 
-- **Qwen3-14B Q8_0, auto `bfp16-4x8` vs. stock:** **+15.92%** `pp2048` throughput (**164.529 vs. 141.936 tok/s**) and **14.65% less** PPT energy (**0.1684 vs. 0.1973 J/token**). Decode retained **92.11%** (**2.381 vs. 2.585 tok/s**). Peak PRIME plus reserves was **13.797 GiB**. [WP-17](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp17.md#g17d--load-time-selection-and-model-comparisons)
-- **Nemotron-3.5-Bolt-E4B Q4_0, WP-08:** prefill cosine was **0.999939053** at the default cutoff; decode-step cosines were **0.999908747 / 0.999778152**. Greedy IDs matched exactly: `691, 6984, 528`. [WP-15](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp15.md#bolt-e4b-quality-with-the-existing-wp-08-catalog)
-- **Standalone 4×8 NPU probes:** peak throughput in the measured shape grid was **6.738 TOPS** for BFP16, **5.234 TOPS** for WP-08 Q4, and **3.475 TOPS** for Q2. Q4 keeps its established path and standalone BFP16 passed the Q8_0 model promotion gate. Q2 is opt-in because neither measured model improved `pp2048` throughput or energy. [WP-16](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp16.md#g16a--standalone-m512-and-q4_1) · [WP-17](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp17.md#g17b--standalone-array)
+- **Qwen3-14B Q8_0, auto `bfp16-4x8-v4-m512` vs. stock (WP-21):** **+105.24%** `pp512` (**308.87 vs. 150.49 tok/s**) and **+100.52%** `pp2048` (**293.72 vs. 146.48 tok/s**) with **-52.3%** PPT J/token (`27.9W → 26.7W`) and `-99.27%` CPU native overhead. [WP-21](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp21.md) (Earlier v0.8.0 `bfp16-4x8`: **+15.92%** `pp2048`, **-14.65%** J/token, **13.797 GiB** PRIME in [WP-17](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp17.md#g17d--load-time-selection-and-model-comparisons).)
+- **Nemotron-3.5-Bolt-E4B Q4_0:** prefill cosine was **0.999939053** at the default cutoff; decode-step cosines were **0.999908747 / 0.999778152**. Greedy IDs matched exactly: `691, 6984, 528`. [WP-15](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp15.md#bolt-e4b-quality-with-the-existing-wp-08-catalog) In v0.9.0, `Q4_0` models auto-select `q4-4x8-v4-m512`.
+- **Standalone 4×8 NPU probes (`M=512`):** peak throughput reached **12.179 TOPS** for `bfp16-4x8-v4-m512`, **9.335 TOPS** for `q4-4x8-v4-m512`, and **9.283 TOPS** for `q4v3-4x8-v4-m512` (vs. 6.738 / 5.234 TOPS in v0.8.0; `q2-4x8` remains opt-in at 3.475 TOPS). [WP-19](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp19.md) · [WP-20](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp20.md)

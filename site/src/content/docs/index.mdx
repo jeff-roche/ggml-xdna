@@ -7,48 +7,46 @@ hero:
 
 import { Badge, Card, CardGrid } from '@astrojs/starlight/components';
 
-<Badge text="v0.8.0" variant="tip" /> Native offload automatically selects a catalog when the model loads. MoE models default to Vulkan.
+<Badge text="v0.9.0" variant="tip" /> Automatic `v4-m512` catalog selection for dense `Q4_K`, `Q4_0`, and `Q8_0` models down to 1.0B eligible elements, with compact `Q4_XDNA2` v3 decode parity (`-0.79%` to `-2.66%` `tg128`) and GPU activation packing. MoE models default to Vulkan.
 
 ## Recommended models
 
-**Start with standard `Q4_K_M` or `Q8_0`.** The picks below use standard `Q4_K_M` unless otherwise marked. Mixed `UD-*` and `IQ4_*` files can contain different tensor formats and should be benchmarked separately.
+**Start with standard `Q4_K_M`, `Q4_0`, or `Q8_0`.** Mixed `UD-*` and `IQ4_*` files can contain different tensor formats and should be benchmarked separately with [`xdna-ctl bench`](./guides/benchmarking/).
 
-**Use hybrid for long prompts**, such as document Q&A and large code context. The gains below are for processing a 2,048-token prompt (`pp2048`) versus stock Vulkan from the same build. These picks generated tokens more slowly in the decode benchmark, so use stock Vulkan if you mostly send short prompts or care more about generation speed. MoE models use stock Vulkan by default.
+**WP-20/21 (`v0.9.0`)** accelerates both short (`pp512`) and long (`pp2048`) prompts while closing the `Q4_K` decode gap to within `-0.79%`–`-2.66%` of same-build stock Vulkan on Radeon 860M.
 
 <CardGrid>
-  <Card title="Qwen3 14B Q8_0 — standalone BFP16" icon="rocket">
-    `pp2048`: **+15.92%** throughput and **14.65% less** PPT J/token. Decode retained **92.11%** of stock throughput in WP-17.
+  <Card title="Qwen3 14B Q8_0 — standalone BFP16 v4-m512" icon="rocket">
+    `pp512`: **+105.24%** · `pp2048`: **+100.52%** throughput and **-52.3%** PPT J/token in WP-21 (`bfp16-4x8-v4-m512`).
   </Card>
-  <Card title="Qwen3 14B — start here" icon="rocket">
-    A smaller starting point than the 24B–32B picks. `pp2048`: **+5.76%** throughput and **-12.20%** PPT J/token.
+  <Card title="Qwen2.5-32B-Instruct Q4_K_M" icon="rocket">
+    `pp512`: **+41.49%** · `pp2048`: **+63.08%** throughput, **-46.61%** PPT J/token, and **-0.93%** `tg128` (`14.026 GiB` PRIME).
   </Card>
-  <Card title="Mistral Small 3.2 24B — faster long prompts" icon="rocket">
-    `pp2048`: **+14.29%** throughput and **-21.00%** PPT J/token.
+  <Card title="Phi-4 14B Q4_K_M" icon="rocket">
+    `pp512`: **+50.49%** · `pp2048`: **+49.41%** throughput in WP-21, with **-1.09%** `tg128` (`5.557 GiB` PRIME).
   </Card>
-  <Card title="Phi-4 14B — lower prompt energy" icon="rocket">
-    `pp2048`: **+3.60%** throughput and **-35.19%** PPT J/token.
+  <Card title="Ornith-1.5-9B Q4_K_M" icon="rocket">
+    `pp512`: **+51.59%** · `pp2048`: **+52.13%** throughput in WP-21, with **-2.66%** `tg128` (`3.442 GiB` PRIME).
   </Card>
-  <Card title="Devstral Small 2 24B — coding" icon="rocket">
-    `pp2048`: **+8.48%** throughput and **-32.92%** PPT J/token.
+  <Card title="Gemma 4 E4B Q4_K_M" icon="rocket">
+    `pp2048`: **+22.96%** (cold) / **+24.03%** (warmed) throughput, **-33.23%** PPT J/token, and **-2.54%** `tg128`.
   </Card>
-  <Card title="Muse-Glimmer 30B" icon="rocket">
-    `pp2048`: **+14.95%** throughput and **-20.30%** PPT J/token.
-  </Card>
-  <Card title="Qwen2.5-32B-Instruct" icon="rocket">
-    `pp2048`: **+11.63%** throughput and **-16.54%** PPT J/token.
+  <Card title="Gemma 4 E2B Q4_K_M — 1.0B floor" icon="rocket">
+    Auto-enabled in v0.9.0: warmed `pp512` **+14.76%**, `pp2048` **+9.06%** (cold **+2.66%**, **-13.53%** J/tok), `tg128` within **-1.89%**.
   </Card>
 </CardGrid>
 
-See the [model selection guide](./guides/model-selection/) for quantization and MoE details, or the [full benchmark matrix](./benchmarks/dense-matrix/) for throughput, energy, and memory measurements.
+See the [model selection guide](./guides/model-selection/) for quantization and MoE details, the [benchmarking guide](./guides/benchmarking/) to test your own models with `xdna-ctl bench`, or the [full benchmark matrix](./benchmarks/dense-matrix/) for throughput, energy, and memory measurements.
 
 ## Install and run
 
 Download the verified Linux bundle from [Releases](https://github.com/jeff-roche/ggml-xdna/releases).
 
 ```sh
-tag=v0.8.0; bundle="ggml-xdna-$tag-linux-x86_64"; url="https://github.com/jeff-roche/ggml-xdna/releases/download/$tag"; curl -fLO "$url/$bundle.tar.gz" -fLO "$url/SHA256SUMS" && sha256sum -c SHA256SUMS
+tag=v0.9.0; bundle="ggml-xdna-$tag-linux-x86_64"; url="https://github.com/jeff-roche/ggml-xdna/releases/download/$tag"; curl -fLO "$url/$bundle.tar.gz" -fLO "$url/SHA256SUMS" && sha256sum -c SHA256SUMS
 tar -xzf "$bundle.tar.gz" && sudo env PREFIX=/usr/local "./$bundle/install.sh"
-/usr/local/bin/llama-cli -dev Vulkan0 -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0 -m model-Q4_K_M.gguf
+/usr/local/bin/xdna-ctl doctor
+/usr/local/bin/xdna-ctl bench model-Q4_K_M.gguf --compare --energy --trace
 ```
 
-Run [`xdna-ctl doctor`](./getting-started/installation/) to confirm the driver, GPU, and both kernel catalogs. Start with the [quickstart](./getting-started/quickstart/) or connect apps through [llama-server](./guides/integrations/).
+Run [`xdna-ctl doctor`](./getting-started/installation/) to confirm the driver, GPU, and all three bundled `v4-m512` kernel catalogs. Start with the [quickstart](./getting-started/quickstart/) or connect apps through [llama-server](./guides/integrations/).

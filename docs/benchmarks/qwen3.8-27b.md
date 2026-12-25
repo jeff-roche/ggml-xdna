@@ -21,3 +21,8 @@ title: Qwen3.8-27B
 | Hybrid | 16,413,658 | 26,176,432 | 0 | 3.095 | 1 / 0 / 0 / 0 |
 
 Guards passed. Both `pp2048` results were effectively tied in the single timed pair. The result applies to this Unsloth Dynamic quantization, whose tensor mix differs from a standard `Q4_K_M` GGUF. The banked result does not report a three-step greedy-token comparison.
+
+## WP-20 retest (`q4v3-4x8-v4-m512`)
+
+- Source: [WP-20 report](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp20.md) (`~/.cache/ggml-xdna/wp20-evidence/`), same-build stock Vulkan vs. hybrid on AMD Ryzen AI 7 PRO 350 / Radeon 860M (`-b 512 -ub 512`, `TURBO (4)`).
+- Compact `Q4_XDNA2` v3 cut peak PRIME from `3.095` to **`2.751 GiB`** (`-10.4%`) and brought `tg128` to **`2.423 vs. 2.442 tok/s` (`-0.79%`, `+0.40%` J/tok, 27.9W → 27.7W)** with `0` warnings. Because `UD-Q4_K_M` keeps most projections in non-`Q4_K` quantizations on Vulkan, `pp512` (`69.6 → 67.4 tok/s`, `-3.22%`) and `pp2048` (`69.9 → 67.8 tok/s`, `-2.94%`) remained near parity.

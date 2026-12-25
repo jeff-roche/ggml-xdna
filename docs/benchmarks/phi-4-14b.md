@@ -23,3 +23,15 @@ title: Phi-4 14B
 Guards passed. Of 101 Q4_K tensors (6,039,797,760 payload bytes), 100 were placed. The fix admitted all 40 square attention output projections, increasing `pp512` NPU calls from 59 to 99. The last layer's fused gate/up projection used `M=1` on Vulkan. The earlier WP-11 baseline lost 25.75% at `pp2048`; the baseline above uses the corrected build.
 
 WikiText-2 logits were finite; both modes selected `1461, 439, 330`. Matched-input cosine: `0.999969599`, `0.999979858`, `0.999986018`.
+
+## WP-20 / WP-21 retest (`q4v3-4x8-v4-m512` + GPU pack/watchdog + depth 2)
+
+- Sources: [WP-20 report](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp20.md) (`~/.cache/ggml-xdna/wp20-evidence/`) and [WP-21 report](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp21.md) (`~/.cache/ggml-xdna/wp21-evidence/`), same-build stock Vulkan vs. hybrid on AMD Ryzen AI 7 PRO 350 / Radeon 860M (`-b 512 -ub 512`, `TURBO (4)`).
+
+| Phase | Workload | Stock tok/s | Hybrid tok/s | Throughput Δ | Notes |
+| --- | --- | ---: | ---: | ---: | --- |
+| WP-20 (`q4v3-4x8-v4-m512`) | `pp512` | 125.5 | 173.6 | +38.32% | Peak PRIME **5.557 GiB** (-11.0% vs. v2), 0 warnings |
+| WP-20 (`q4v3-4x8-v4-m512`) | `pp2048` | 124.5 | 167.9 | +34.90% | 0 warnings |
+| WP-20 (`q4v3-4x8-v4-m512`) | `tg128` | 4.495 | 4.446 | **-1.09%** | Decode PPT 27.9W → 27.9W (+1.16% J/tok) |
+| WP-21 (+ GPU pack/watchdog + d=2) | `pp512` | 131.68 | **198.17** | **+50.49%** | CPU native overhead **-98.94%** (2,702.8 ms → 28.75 ms) |
+| WP-21 (+ GPU pack/watchdog + d=2) | `pp2048` | 127.67 | **190.76** | **+49.41%** | PPT power 30.6W → 26.9W, 0 warnings |

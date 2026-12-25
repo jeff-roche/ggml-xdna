@@ -47,4 +47,4 @@ Add an OpenAI-compatible connection with base URL `http://127.0.0.1:8080/v1`, AP
 
 ## Why Ollama and LM Studio need a separate server
 
-The plugin depends on patches `0001`–`0008` in `ggml-vulkan`, including the single-copy `AMDXDNA_BO_SHARE` allocation and shared weight readers. Ollama and LM Studio ship their own runtimes and do not acquire those hooks by loading `libggml-xdna.so`. The bundled `llama-server` provides the patched runtime behind an OpenAI-compatible API.
+The plugin depends on patches `0001`–`0012` in `ggml-vulkan`, including the single-copy `AMDXDNA_BO_SHARE` allocation, `Q4_XDNA2` v3 / `BFP16_XDNA2` shared weight readers, GPU activation packing/watchdog shaders, and auto-catalog histogram selection. Ollama and LM Studio ship their own runtimes and do not acquire those hooks by loading `libggml-xdna.so`. The bundled `llama-server` provides the patched runtime behind an OpenAI-compatible API.
