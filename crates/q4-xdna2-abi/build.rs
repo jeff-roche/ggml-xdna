@@ -48,6 +48,10 @@ static_assert(offsetof(q4_xdna2_tile_t, mins) == 2304, "mins offset mismatch");
 static_assert(sizeof(q4_xdna2_superblock_t) == Q4_XDNA2_V3_SUPERBLOCK_BYTES, "q4_xdna2_superblock_t size mismatch");
 static_assert(alignof(q4_xdna2_superblock_t) == Q4_XDNA2_TILE_ALIGN, "q4_xdna2_superblock_t alignment mismatch");
 static_assert(offsetof(q4_xdna2_superblock_t, qweights) == Q4_XDNA2_V3_HEADER_BYTES, "q4v3 qweights offset mismatch");
+static_assert(sizeof(mxfp4_xdna2_superblock_t) == MXFP4_XDNA2_SUPERBLOCK_BYTES, "mxfp4_xdna2_superblock_t size mismatch");
+static_assert(alignof(mxfp4_xdna2_superblock_t) == Q4_XDNA2_TILE_ALIGN, "mxfp4_xdna2_superblock_t alignment mismatch");
+static_assert(offsetof(mxfp4_xdna2_superblock_t, scales) == 0, "mxfp4 scales offset mismatch");
+static_assert(offsetof(mxfp4_xdna2_superblock_t, qweights) == MXFP4_XDNA2_HEADER_BYTES, "mxfp4 qweights offset mismatch");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(q4_xdna2_tile_t) == Q4_XDNA2_TILE_BYTES, "q4_xdna2_tile_t size mismatch");
 _Static_assert(_Alignof(q4_xdna2_tile_t) == Q4_XDNA2_TILE_ALIGN, "q4_xdna2_tile_t alignment mismatch");

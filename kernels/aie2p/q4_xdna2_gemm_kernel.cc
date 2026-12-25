@@ -1028,6 +1028,77 @@ extern "C" void q4v3_xdna2_prepare_half(
 }
 #endif
 
+#ifdef MXFP4_XDNA2_NATIVE_WEIGHTS
+struct alignas(64) Mxfp4DecodedScales {
+    uint8_t scales[MXFP4_XDNA2_HEADER_BYTES];
+    uint32_t finite;
+    uint32_t _pad[15];
+};
+static_assert(sizeof(Mxfp4DecodedScales) == (128 + 16) * sizeof(uint32_t));
+
+extern "C" void mxfp4_xdna2_decode_scales(const uint8_t * hdr_512, uint32_t * meta_words) {
+    auto * meta = reinterpret_cast<Mxfp4DecodedScales *>(meta_words);
+    auto max_e = aie::zeros<uint8, 64>();
+    const auto two = aie::broadcast<uint8, 64>(2);
+    #pragma clang loop unroll(full)
+    for (unsigned i = 0; i < MXFP4_XDNA2_HEADER_BYTES; i += 64) {
+        const auto e = aie::load_v<64>(hdr_512 + i);
+        max_e = aie::max(max_e, e);
+        aie::store_v(meta->scales + i, aie::add(e, two));
+    }
+    meta->finite = (aie::reduce_max(max_e) < 253) ? 1u : 0u;
+}
+
+// Branchless 64-lane E2M1 -> 8 * kvalues_mxfp4[q] in int8:
+// mag in 0..7 -> {0, 8, 16, 24, 32, 48, 64, 96}, negated when q >= 8.
+static inline aie::vector<int8, 64> mxfp4_decode_mantissa_x8(const aie::vector<int8, 64> & q) {
+    const auto mag = aie::bit_and(int8{7}, q);
+    const auto s2 = aie::add(mag, mag);
+    const auto s4 = aie::add(s2, s2);
+    const auto a = aie::add(s4, s4);
+    const auto b = aie::sub(aie::add(a, a), int8{32});
+    const auto c = aie::select(a, b, aie::gt(mag, int8{4}));
+    const auto d = aie::select(c, int8{96}, aie::eq(mag, int8{7}));
+    return aie::select(d, aie::neg(d), aie::gt(q, int8{7}));
+}
+
+extern "C" void mxfp4_xdna2_prepare_strip_pair(
+    const uint32_t * meta_words, const uint8_t * qw_512, uint32_t * workspace,
+    int32_t quarter, int32_t pair
+) {
+    const auto * meta = reinterpret_cast<const Mxfp4DecodedScales *>(meta_words);
+    if (pair == 0) {
+        workspace[FpWeightTileBytes / sizeof(uint32_t)] = meta->finite;
+    }
+    if (!meta->finite) {
+        return;
+    }
+    const unsigned g_base = static_cast<unsigned>(quarter) * 2;
+    const unsigned nb_base = static_cast<unsigned>(pair) * 2;
+    auto * bytes = reinterpret_cast<uint8_t *>(workspace);
+    auto * weights = reinterpret_cast<FpWeight *>(bytes + nb_base * FpStripBytes);
+    #pragma clang loop unroll(full)
+    for (unsigned strip = 0; strip < FpStripCount; ++strip) {
+        const unsigned cur_nb = nb_base + strip;
+        aie::block_vector_output_buffer_stream<FpWeight, 64> packed(weights);
+        packed.seek(strip);
+        #pragma clang loop unroll(full)
+        for (unsigned group = 0; group < 2; ++group) {
+            v8int8 exp8;
+            __builtin_memcpy(&exp8, meta->scales + (g_base + group) * 64 + cur_nb * 8, 8);
+            #pragma clang loop unroll(full)
+            for (unsigned kb = 0; kb < 4; ++kb) {
+                const auto * src = qw_512 + (strip * 8 + group * 4 + kb) * 32;
+                const auto q = aie::load_v<64>(reinterpret_cast<const uint4 *>(src)).unpack().cast_to<int8>();
+                const auto mant = mxfp4_decode_mantissa_x8(q);
+                const v64bfp16ebs8 blk{mant.to_native(), exp8};
+                packed.push_seek(aie::block_vector<FpWeight, 64>(blk), 1);
+            }
+        }
+    }
+}
+#endif
+
 #ifdef XDNA2_UNIFIED_WEIGHTS
 constexpr unsigned WeightChunkBytes = 512;
 constexpr unsigned Q4WeightWords = Q4_XDNA2_TILE_BYTES / sizeof(uint32_t);

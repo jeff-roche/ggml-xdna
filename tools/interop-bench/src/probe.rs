@@ -4,14 +4,15 @@ use std::time::Instant;
 
 use half::f16;
 use q4_xdna2_abi::{
-    ActivationFormat, Bfp16Xdna2Tile, Q4Xdna2Bfp16Block, Q4Xdna2GemmControl, Q4Xdna2SuperBlock,
-    Q4Xdna2Tile, BFP16_XDNA2_TILE_BYTES, Q4_XDNA2_ACTIVATION_FP_ROW_SLICE_VERSION,
-    Q4_XDNA2_ACTIVATION_FP_VERSION, Q4_XDNA2_ACTIVATION_ROW_SLICES, Q4_XDNA2_TILE_BYTES,
-    Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_M, Q4_XDNA2_TILE_N, Q4_XDNA2_V3_TILE_BYTES, Q4_XDNA2_V3_TILE_K,
+    ActivationFormat, Bfp16Xdna2Tile, Mxfp4Xdna2SuperBlock, Q4Xdna2Bfp16Block, Q4Xdna2GemmControl,
+    Q4Xdna2SuperBlock, Q4Xdna2Tile, BFP16_XDNA2_TILE_BYTES, MXFP4_XDNA2_TILE_BYTES,
+    MXFP4_XDNA2_TILE_K, Q4_XDNA2_ACTIVATION_FP_ROW_SLICE_VERSION, Q4_XDNA2_ACTIVATION_FP_VERSION,
+    Q4_XDNA2_ACTIVATION_ROW_SLICES, Q4_XDNA2_TILE_BYTES, Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_M,
+    Q4_XDNA2_TILE_N, Q4_XDNA2_V3_TILE_BYTES, Q4_XDNA2_V3_TILE_K,
 };
 use rayon::prelude::*;
 use xdna_driver::gemm::{ArrayWeights, GemmHeap};
-use xdna_driver::{GemmKernel, RuntimeGemmShape, SharedBo, XdnaDevice};
+use xdna_driver::{DualGemmShape, GemmKernel, RuntimeGemmShape, SharedBo, XdnaDevice};
 
 fn pseudo_f32(seed: usize) -> f32 {
     let h = seed.wrapping_mul(2_654_435_761).wrapping_add(0x9e37_79b9) >> 16;
@@ -210,6 +211,43 @@ fn build_q4v3_weights(k: usize, n: usize, dst: &mut [u8]) -> Vec<f32> {
     w_unpacked
 }
 
+fn build_mxfp4_weights(k: usize, n: usize, dst: &mut [u8]) -> Vec<f32> {
+    let k_sbs = k / MXFP4_XDNA2_TILE_K;
+    let nt = n / Q4_XDNA2_TILE_N;
+    let sbs = unsafe {
+        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<Mxfp4Xdna2SuperBlock>(), nt * k_sbs)
+    };
+    let scales = [118u8, 121, 123, 125, 126, 127, 128, 129];
+    sbs.par_iter_mut().enumerate().for_each(|(si, sb)| {
+        let (tn, ksb) = (si / k_sbs, si % k_sbs);
+        *sb = Mxfp4Xdna2SuperBlock::zeroed();
+        for row in 0..Q4_XDNA2_TILE_N {
+            for g in 0..8 {
+                let e = scales[(tn * 3 + ksb * 5 + row + g * 7) % scales.len()];
+                sb.set_scale(row, g, e);
+            }
+            for lk in 0..MXFP4_XDNA2_TILE_K {
+                let q = ((tn * 13 + ksb * 7 + row * 11 + lk * 5) % 16) as u8;
+                sb.set_q(row, lk, q);
+            }
+        }
+    });
+    let mut w_unpacked = vec![0.0f32; n * k];
+    w_unpacked
+        .par_chunks_exact_mut(k)
+        .enumerate()
+        .for_each(|(row, out_row)| {
+            let (tn, ln) = (row / 64, row % 64);
+            for ksb in 0..k_sbs {
+                let sb = &sbs[tn * k_sbs + ksb];
+                for lk in 0..MXFP4_XDNA2_TILE_K {
+                    out_row[ksb * MXFP4_XDNA2_TILE_K + lk] = sb.dequantize_elem(ln, lk);
+                }
+            }
+        });
+    w_unpacked
+}
+
 fn cosine_sampled(out: &[f32], a_bfp: &[f32], w_bfp: &[f32], m: usize, k: usize, n: usize) -> f64 {
     // Check all rows on small shapes, or 16 strided rows spanning all 4 worker rows & token tiles.
     let step = if m * n <= 512 * 5120 { 1 } else { 4 };
@@ -257,9 +295,13 @@ pub fn run_array_probe(catalog_dir: &Path) -> Result<(), String> {
         other => return Err(format!("unsupported activation_tile_version {other}")),
     };
     let rt = &catalog["runtime_gemm"];
+    if rt["split_broadcast"].as_u64() == Some(2) {
+        return run_dual_array_probe(catalog_dir, &catalog, format);
+    }
     let weight_mode = match rt["weight_mode"].as_str() {
         None => ArrayWeights::Q4,
         Some("q4v3") => ArrayWeights::Q4V3,
+        Some("mxfp4") => ArrayWeights::Mxfp4,
         Some("bfp16") => ArrayWeights::Bfp16,
         Some(other) => return Err(format!("unsupported weight_mode {other}")),
     };
@@ -274,7 +316,7 @@ pub fn run_array_probe(catalog_dir: &Path) -> Result<(), String> {
         ArrayWeights::Q4 => {
             GemmKernel::with_array_heap_for_format(heap, 8, 8, &pdi, &insts, format)
         }
-        ArrayWeights::Bfp16 | ArrayWeights::Q4V3 => {
+        ArrayWeights::Bfp16 | ArrayWeights::Q4V3 | ArrayWeights::Mxfp4 => {
             GemmKernel::with_specialized_array_heap_for_format(
                 heap,
                 &pdi,
@@ -292,12 +334,22 @@ pub fn run_array_probe(catalog_dir: &Path) -> Result<(), String> {
         catalog_dir.display()
     );
 
-    let shapes = [
-        (1536usize, 1024usize),
-        (2560, 10240),
-        (5120, 5120),
-        (5120, 17408),
-    ];
+    let shapes = if weight_mode == ArrayWeights::Mxfp4 {
+        vec![
+            (1536usize, 1024usize),
+            (4096, 4096),
+            (4096, 14336),
+            (5120, 5120),
+            (5120, 17408),
+        ]
+    } else {
+        vec![
+            (1536usize, 1024usize),
+            (2560, 10240),
+            (5120, 5120),
+            (5120, 17408),
+        ]
+    };
     let ms = [64usize, 192, 256, 512];
 
     let max_k = 5120usize;
@@ -309,6 +361,9 @@ pub fn run_array_probe(catalog_dir: &Path) -> Result<(), String> {
         }
         ArrayWeights::Q4V3 => {
             RuntimeGemmShape::for_q4v3_weights_with_format(max_k, max_n, format).unwrap()
+        }
+        ArrayWeights::Mxfp4 => {
+            RuntimeGemmShape::for_mxfp4_weights_with_format(max_k, max_n, format).unwrap()
         }
         ArrayWeights::Q4 => RuntimeGemmShape::for_format(max_k, max_n, 8, format).unwrap(),
         _ => unreachable!(),
@@ -345,6 +400,9 @@ pub fn run_array_probe(catalog_dir: &Path) -> Result<(), String> {
             }
             ArrayWeights::Q4V3 => {
                 RuntimeGemmShape::for_q4v3_weights_with_format(k, n, format).unwrap()
+            }
+            ArrayWeights::Mxfp4 => {
+                RuntimeGemmShape::for_mxfp4_weights_with_format(k, n, format).unwrap()
             }
             ArrayWeights::Q4 => RuntimeGemmShape::for_format(k, n, 8, format).unwrap(),
             _ => unreachable!(),
@@ -453,12 +511,14 @@ pub fn run_array_probe(catalog_dir: &Path) -> Result<(), String> {
         let w_bytes = match weight_mode {
             ArrayWeights::Bfp16 => (k / 64) * (n / 64) * BFP16_XDNA2_TILE_BYTES,
             ArrayWeights::Q4V3 => (k / 64) * (n / 64) * Q4_XDNA2_V3_TILE_BYTES,
+            ArrayWeights::Mxfp4 => (k / 64) * (n / 64) * MXFP4_XDNA2_TILE_BYTES,
             ArrayWeights::Q4 => (k / 64) * (n / 64) * Q4_XDNA2_TILE_BYTES,
             _ => unreachable!(),
         };
         let w_ref = match weight_mode {
             ArrayWeights::Bfp16 => build_bfp16_weights(k, n, &mut w_bo.as_bytes_mut()[..w_bytes]),
             ArrayWeights::Q4V3 => build_q4v3_weights(k, n, &mut w_bo.as_bytes_mut()[..w_bytes]),
+            ArrayWeights::Mxfp4 => build_mxfp4_weights(k, n, &mut w_bo.as_bytes_mut()[..w_bytes]),
             ArrayWeights::Q4 => build_q4_weights(k, n, &mut w_bo.as_bytes_mut()[..w_bytes]),
             _ => unreachable!(),
         };
@@ -524,6 +584,7 @@ pub fn run_array_probe(catalog_dir: &Path) -> Result<(), String> {
             let w_bytes = match weight_mode {
                 ArrayWeights::Bfp16 => (k / 64) * (n / 64) * BFP16_XDNA2_TILE_BYTES,
                 ArrayWeights::Q4V3 => (k / 64) * (n / 64) * Q4_XDNA2_V3_TILE_BYTES,
+                ArrayWeights::Mxfp4 => (k / 64) * (n / 64) * MXFP4_XDNA2_TILE_BYTES,
                 ArrayWeights::Q4 => (k / 64) * (n / 64) * Q4_XDNA2_TILE_BYTES,
                 _ => unreachable!(),
             };
@@ -532,6 +593,9 @@ pub fn run_array_probe(catalog_dir: &Path) -> Result<(), String> {
                     build_bfp16_weights(k, n, &mut w_bo.as_bytes_mut()[..w_bytes])
                 }
                 ArrayWeights::Q4V3 => build_q4v3_weights(k, n, &mut w_bo.as_bytes_mut()[..w_bytes]),
+                ArrayWeights::Mxfp4 => {
+                    build_mxfp4_weights(k, n, &mut w_bo.as_bytes_mut()[..w_bytes])
+                }
                 ArrayWeights::Q4 => build_q4_weights(k, n, &mut w_bo.as_bytes_mut()[..w_bytes]),
                 _ => unreachable!(),
             };
@@ -560,6 +624,86 @@ pub fn run_array_probe(catalog_dir: &Path) -> Result<(), String> {
             }
         }
     }
+    if weight_mode == ArrayWeights::Mxfp4 {
+        println!("[Probe] Verifying MXFP4 E8M0 >= 253 NaN sentinel fallback...");
+        let (k, n, m) = (1536usize, 1024usize, 64usize);
+        let shape = RuntimeGemmShape::for_mxfp4_weights_with_format(k, n, format).unwrap();
+        let blocks = m / Q4_XDNA2_TILE_M;
+        let req_a = shape
+            .required_activation_bytes(blocks, token_tiles)
+            .unwrap();
+        let w_bytes = shape.weight_bytes();
+        let c_bytes = m * n * 4;
+        for bad_scale in [253u8, 255u8] {
+            let _ = build_mxfp4_weights(k, n, &mut w_bo.as_bytes_mut()[..w_bytes]);
+            let sbs = unsafe {
+                std::slice::from_raw_parts_mut(
+                    w_bo.as_bytes_mut()
+                        .as_mut_ptr()
+                        .cast::<Mxfp4Xdna2SuperBlock>(),
+                    (n / 64) * (k / MXFP4_XDNA2_TILE_K),
+                )
+            };
+            sbs[0].set_scale(3, 2, bad_scale);
+            w_bo.sync_prefix_to_device(w_bytes)
+                .map_err(|e| format!("sync sentinel w: {e}"))?;
+
+            let a_raw: Vec<f32> = (0..m * k).map(|i| pseudo_f32(i * 3 + 1)).collect();
+            let a_bytes = a_bo.as_bytes_mut();
+            a_bytes[..req_a].fill(0);
+            let mut ctrl = shape.control();
+            ctrl.reserved[0] = 0;
+            unsafe {
+                a_bytes
+                    .as_mut_ptr()
+                    .cast::<Q4Xdna2GemmControl>()
+                    .write(ctrl);
+            }
+            let payload_off = format.slice_bytes();
+            let plane_stride = shape.activation_plane_bytes(token_tiles);
+            pack_bfp16_v4(
+                &a_raw,
+                k,
+                1,
+                plane_stride,
+                &mut a_bytes[payload_off..payload_off + 4 * plane_stride],
+            );
+            a_bo.sync_prefix_to_device(req_a)
+                .map_err(|e| format!("sync sentinel a: {e}"))?;
+            let c_slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    c_bo.as_bytes_mut().as_mut_ptr().cast::<f32>(),
+                    m * n,
+                )
+            };
+            c_slice.fill(0.0);
+            c_bo.sync_prefix_to_device(c_bytes)
+                .map_err(|e| format!("sync sentinel c: {e}"))?;
+            unsafe {
+                kernel
+                    .dispatch_runtime_batch(
+                        &shape,
+                        blocks,
+                        (a_bo.binding().0, a_bo.binding().1, req_a),
+                        (w_bo.binding().0, w_bo.binding().1, w_bytes),
+                        (c_bo.binding().0, c_bo.binding().1, c_bytes),
+                    )
+                    .map_err(|e| format!("sentinel dispatch e={bad_scale}: {e}"))?;
+            }
+            c_bo.sync_from_device()
+                .map_err(|e| format!("sync sentinel out: {e}"))?;
+            let c_out = unsafe {
+                std::slice::from_raw_parts(c_bo.as_bytes().as_ptr().cast::<f32>(), m * n)
+            };
+            if !c_out[0].is_nan() {
+                return Err(format!(
+                    "MXFP4 sentinel failed for e={bad_scale}: c_out[0]={} (expected NaN)",
+                    c_out[0]
+                ));
+            }
+            println!("[Probe] MXFP4 sentinel PASS for e={bad_scale}: c_out[0]=NaN");
+        }
+    }
     println!("[Probe] PASS: all grid + 20 alternating/tail dispatches verified (cos >= 0.999999, 0 reloads, 0 TDRs)");
     Ok(())
 }
@@ -580,9 +724,13 @@ pub fn run_depth2_stress(catalog_dir: &Path, bursts: usize) -> Result<(), String
         other => return Err(format!("unsupported activation_tile_version {other}")),
     };
     let rt = &catalog["runtime_gemm"];
+    if rt["split_broadcast"].as_u64() == Some(2) {
+        return run_dual_array_probe(catalog_dir, &catalog, format);
+    }
     let weight_mode = match rt["weight_mode"].as_str() {
         None => ArrayWeights::Q4,
         Some("q4v3") => ArrayWeights::Q4V3,
+        Some("mxfp4") => ArrayWeights::Mxfp4,
         Some("bfp16") => ArrayWeights::Bfp16,
         Some(other) => return Err(format!("unsupported weight_mode {other}")),
     };
@@ -597,7 +745,7 @@ pub fn run_depth2_stress(catalog_dir: &Path, bursts: usize) -> Result<(), String
         ArrayWeights::Q4 => {
             GemmKernel::with_array_heap_for_format(heap, 8, 8, &pdi, &insts, format)
         }
-        ArrayWeights::Bfp16 | ArrayWeights::Q4V3 => {
+        ArrayWeights::Bfp16 | ArrayWeights::Q4V3 | ArrayWeights::Mxfp4 => {
             GemmKernel::with_specialized_array_heap_for_format(
                 heap,
                 &pdi,
@@ -621,6 +769,9 @@ pub fn run_depth2_stress(catalog_dir: &Path, bursts: usize) -> Result<(), String
             RuntimeGemmShape::for_bfp16_weights_with_format(k, n, format).unwrap()
         }
         ArrayWeights::Q4V3 => RuntimeGemmShape::for_q4v3_weights_with_format(k, n, format).unwrap(),
+        ArrayWeights::Mxfp4 => {
+            RuntimeGemmShape::for_mxfp4_weights_with_format(k, n, format).unwrap()
+        }
         ArrayWeights::Q4 => RuntimeGemmShape::for_format(k, n, 8, format).unwrap(),
         _ => unreachable!(),
     };
@@ -689,6 +840,7 @@ pub fn run_depth2_stress(catalog_dir: &Path, bursts: usize) -> Result<(), String
     let w_ref = match weight_mode {
         ArrayWeights::Bfp16 => build_bfp16_weights(k, shapes_n[1], w0.as_bytes_mut()),
         ArrayWeights::Q4V3 => build_q4v3_weights(k, shapes_n[1], w0.as_bytes_mut()),
+        ArrayWeights::Mxfp4 => build_mxfp4_weights(k, shapes_n[1], w0.as_bytes_mut()),
         ArrayWeights::Q4 => build_q4_weights(k, shapes_n[1], w0.as_bytes_mut()),
         _ => unreachable!(),
     };
@@ -797,6 +949,453 @@ pub fn run_depth2_stress(catalog_dir: &Path, bursts: usize) -> Result<(), String
     println!(
         "[G21B] PASS: {bursts} bursts ({} dispatches) in {total_s:.2}s (mean {stress_mean:.4} ms/pair, c0==c1 exact, cos={cos:.9}, 0 TDRs)",
         bursts * 2
+    );
+    Ok(())
+}
+
+fn run_dual_array_probe(
+    catalog_dir: &Path,
+    catalog: &serde_json::Value,
+    format: ActivationFormat,
+) -> Result<(), String> {
+    let rt = &catalog["runtime_gemm"];
+    let weight_mode = match rt["weight_mode"].as_str() {
+        None => ArrayWeights::Q4,
+        Some("q4v3") => ArrayWeights::Q4V3,
+        Some("mxfp4") => ArrayWeights::Mxfp4,
+        Some("bfp16") => ArrayWeights::Bfp16,
+        Some(other) => return Err(format!("unsupported weight_mode {other}")),
+    };
+    let pdi = std::fs::read(catalog_dir.join(rt["pdi"].as_str().ok_or("missing pdi")?))
+        .map_err(|e| format!("read pdi: {e}"))?;
+    let insts = std::fs::read(catalog_dir.join(rt["insts"].as_str().ok_or("missing insts")?))
+        .map_err(|e| format!("read insts: {e}"))?;
+
+    let device = Arc::new(XdnaDevice::open_default().map_err(|e| format!("open xdna: {e}"))?);
+    let heap = Arc::new(GemmHeap::new(&device).map_err(|e| format!("GemmHeap: {e}"))?);
+    let mut kernel =
+        GemmKernel::with_specialized_array_heap_split(heap, &pdi, &insts, format, weight_mode, 2)
+            .map_err(|e| format!("Dual GemmKernel init: {e}"))?;
+    let token_tiles = kernel.token_tiles_per_block();
+    println!(
+        "[Dual-4x4 Probe] catalog={} format={format:?} weights={weight_mode:?} token_tiles={token_tiles}",
+        catalog_dir.display()
+    );
+
+    let w_mode_u32 = weight_mode.reference_mode();
+    let k_align_256 = matches!(weight_mode, ArrayWeights::Q4V3 | ArrayWeights::Mxfp4);
+    let mode1_shapes: Vec<(usize, usize)> = vec![
+        (2304, 2304),
+        (if k_align_256 { 1024 } else { 1152 }, 2304),
+        (2048, 768),
+        (4096, 2304),
+        (5120, 17408),
+    ];
+
+    let max_k = 5120usize;
+    let max_n = 17408usize;
+    let max_m = 512usize;
+    let max_shape = DualGemmShape::single(max_k, max_n, format, w_mode_u32).unwrap();
+    let max_a_bytes = max_shape
+        .required_activation_bytes(max_m / Q4_XDNA2_TILE_M, token_tiles)
+        .unwrap();
+    let max_w_bytes = max_shape.weight_bytes_left + max_shape.weight_bytes_right;
+    let max_c_bytes = max_m * max_n * 4;
+
+    let mut a_bo = SharedBo::new(&device, max_a_bytes).map_err(|e| format!("a_bo: {e}"))?;
+    let mut w_bo = SharedBo::new(&device, max_w_bytes).map_err(|e| format!("w_bo: {e}"))?;
+    let c_bo = SharedBo::new(&device, max_c_bytes).map_err(|e| format!("c_bo: {e}"))?;
+    let mut w2_bo = SharedBo::new(&device, 2048 * 1024 * 2).map_err(|e| format!("w2_bo: {e}"))?;
+    let c2_bo = SharedBo::new(&device, max_m * 1024 * 4).map_err(|e| format!("c2_bo: {e}"))?;
+
+    let build_w = |k: usize, n: usize, dst: &mut [u8]| match weight_mode {
+        ArrayWeights::Bfp16 => build_bfp16_weights(k, n, dst),
+        ArrayWeights::Q4V3 => build_q4v3_weights(k, n, dst),
+        ArrayWeights::Mxfp4 => build_mxfp4_weights(k, n, dst),
+        ArrayWeights::Q4 => build_q4_weights(k, n, dst),
+        _ => unreachable!(),
+    };
+    let pack_a = |bo: &mut SharedBo,
+                  shape: &DualGemmShape,
+                  a_raw: &[f32],
+                  m: usize,
+                  k: usize|
+     -> Result<usize, String> {
+        let blocks = m / Q4_XDNA2_TILE_M;
+        let req_a = shape
+            .required_activation_bytes(blocks, token_tiles)
+            .unwrap();
+        let group_stride = shape.activation_group_stride(token_tiles);
+        let plane_stride = shape.activation_plane_bytes(token_tiles);
+        let bytes = bo.as_bytes_mut();
+        bytes[..req_a].fill(0);
+        for (g, local) in (0..blocks).step_by(token_tiles).enumerate() {
+            let tiles = (blocks - local).min(token_tiles);
+            let mut ctrl = shape.control();
+            ctrl.reserved[0] = (tiles - 1) as u32;
+            let g_base = g * group_stride;
+            unsafe {
+                bytes[g_base..]
+                    .as_mut_ptr()
+                    .cast::<Q4Xdna2GemmControl>()
+                    .write(ctrl);
+            }
+            let rows_slice = &a_raw[local * 64 * k..(local + tiles) * 64 * k];
+            let payload_off = g_base + format.slice_bytes();
+            pack_bfp16_v4(
+                rows_slice,
+                k,
+                tiles,
+                plane_stride,
+                &mut bytes[payload_off..payload_off + 4 * plane_stride],
+            );
+        }
+        bo.sync_prefix_to_device(req_a)
+            .map_err(|e| format!("sync a: {e}"))?;
+        Ok(req_a)
+    };
+    let quant_a_ref = |a_raw: &[f32]| -> Vec<f32> {
+        let mut a_bfp = vec![0.0f32; a_raw.len()];
+        for (dst, chunk) in a_bfp
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(a_raw.as_chunks::<8>().0)
+        {
+            let blk = Q4Xdna2Bfp16Block::pack(chunk).unwrap();
+            dst.copy_from_slice(&unpack_bfp16_block(&blk));
+        }
+        a_bfp
+    };
+
+    // Mode 1 (odd-256) & Mode 3 (wide 512-aligned) verification + throughput
+    for &(k, n) in &mode1_shapes {
+        let shape = DualGemmShape::single(k, n, format, w_mode_u32)
+            .ok_or_else(|| format!("DualGemmShape::single({k}, {n}) failed"))?;
+        let total_w = shape.weight_bytes_left + shape.weight_bytes_right;
+        let w_ref = build_w(k, n, &mut w_bo.as_bytes_mut()[..total_w]);
+        w_bo.sync_prefix_to_device(total_w)
+            .map_err(|e| format!("w sync: {e}"))?;
+
+        let ms: &[usize] = if n == 17408 {
+            &[64, 512]
+        } else {
+            &[64, 192, 512]
+        };
+        for &m in ms {
+            let blocks = m / Q4_XDNA2_TILE_M;
+            let a_raw: Vec<f32> = (0..m * k).map(|i| pseudo_f32(i * 3 + 1)).collect();
+            let a_bfp = quant_a_ref(&a_raw);
+            let req_a = pack_a(&mut a_bo, &shape, &a_raw, m, k)?;
+            let out_bytes = m * n * 4;
+            let left_row_bytes = shape.left_output_row_bytes();
+            let a_bind = (a_bo.binding().0, a_bo.binding().1, req_a);
+            let w_l = (w_bo.binding().0, w_bo.binding().1, shape.weight_bytes_left);
+            let w_r = (
+                w_bo.binding().0,
+                w_bo.binding().1 + shape.weight_bytes_left as u64,
+                shape.weight_bytes_right,
+            );
+            let c_l = (c_bo.binding().0, c_bo.binding().1, out_bytes);
+            let c_r = (
+                c_bo.binding().0,
+                c_bo.binding().1 + left_row_bytes as u64,
+                out_bytes - left_row_bytes,
+            );
+
+            // Warmup + verify
+            unsafe {
+                kernel
+                    .dispatch_dual_batch_with_overlap(
+                        &shape,
+                        blocks,
+                        a_bind,
+                        w_l,
+                        c_l,
+                        w_r,
+                        c_r,
+                        || {},
+                    )
+                    .map_err(|e| format!("Mode1/3 dispatch {k}x{n} M={m}: {e}"))?;
+            }
+            c_bo.sync_from_device()
+                .map_err(|e| format!("c sync: {e}"))?;
+            let out = unsafe {
+                std::slice::from_raw_parts(c_bo.as_bytes().as_ptr().cast::<f32>(), m * n)
+            };
+            if out.iter().any(|v| !v.is_finite()) {
+                return Err(format!("nonfinite output on {k}x{n} M={m}"));
+            }
+            let cos = cosine_sampled(out, &a_bfp, &w_ref, m, k, n);
+            if cos < 0.99999 {
+                return Err(format!("cosine {cos:.9} < 0.99999 on {k}x{n} M={m}"));
+            }
+
+            let iters = if m == 512 && n >= 17408 { 20 } else { 30 };
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                unsafe {
+                    kernel
+                        .dispatch_dual_batch_with_overlap(
+                            &shape,
+                            blocks,
+                            a_bind,
+                            w_l,
+                            c_l,
+                            w_r,
+                            c_r,
+                            || {},
+                        )
+                        .map_err(|e| format!("bench dispatch {k}x{n} M={m}: {e}"))?;
+                }
+            }
+            let ms_avg = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+            let tops = (2.0 * m as f64 * k as f64 * n as f64) / (ms_avg * 1e9);
+            let tag = if n % 512 == 0 { "Mode3" } else { "Mode1" };
+            println!(
+                "  [{tag}] K={k:4} N={n:5} M={m:3} (ns_L={}, ns_R={}): {ms_avg:7.3} ms | {tops:6.3} TOPS | cos={cos:.9}",
+                shape.ns_left, shape.ns_right
+            );
+        }
+    }
+
+    // Mode 2: Spatial Dual-Sibling (2 x 2048x512 in 1 EXEC_CMD, plus asymmetric 2048x1024 || 2048x512)
+    for &(k, n_l, n_r, m) in &[
+        (2048usize, 512usize, 512usize, 512usize),
+        (2048, 512, 512, 64),
+        (2048, 1024, 512, 512),
+    ] {
+        let pair_shape = DualGemmShape::pair(k, n_l, n_r, format, w_mode_u32)
+            .ok_or_else(|| format!("DualGemmShape::pair({k}, {n_l}, {n_r}) failed"))?;
+        let blocks = m / Q4_XDNA2_TILE_M;
+        let a_raw: Vec<f32> = (0..m * k).map(|i| pseudo_f32(i * 5 + 3)).collect();
+        let a_bfp = quant_a_ref(&a_raw);
+        let req_a = pack_a(&mut a_bo, &pair_shape, &a_raw, m, k)?;
+
+        let w_l_ref = build_w(
+            k,
+            n_l,
+            &mut w_bo.as_bytes_mut()[..pair_shape.weight_bytes_left],
+        );
+        let w_r_ref = build_w(
+            k,
+            n_r,
+            &mut w2_bo.as_bytes_mut()[..pair_shape.weight_bytes_right],
+        );
+        w_bo.sync_prefix_to_device(pair_shape.weight_bytes_left)
+            .map_err(|e| format!("w_l sync: {e}"))?;
+        w2_bo
+            .sync_prefix_to_device(pair_shape.weight_bytes_right)
+            .map_err(|e| format!("w_r sync: {e}"))?;
+
+        let a_bind = (a_bo.binding().0, a_bo.binding().1, req_a);
+        let w_l = (
+            w_bo.binding().0,
+            w_bo.binding().1,
+            pair_shape.weight_bytes_left,
+        );
+        let w_r = (
+            w2_bo.binding().0,
+            w2_bo.binding().1,
+            pair_shape.weight_bytes_right,
+        );
+        let c_l = (c_bo.binding().0, c_bo.binding().1, m * n_l * 4);
+        let c_r = (c2_bo.binding().0, c2_bo.binding().1, m * n_r * 4);
+
+        unsafe {
+            kernel
+                .dispatch_dual_batch_with_overlap(
+                    &pair_shape,
+                    blocks,
+                    a_bind,
+                    w_l,
+                    c_l,
+                    w_r,
+                    c_r,
+                    || {},
+                )
+                .map_err(|e| format!("Mode2 dispatch {k}x({n_l}||{n_r}) M={m}: {e}"))?;
+        }
+        c_bo.sync_from_device()
+            .map_err(|e| format!("c_l sync: {e}"))?;
+        c2_bo
+            .sync_from_device()
+            .map_err(|e| format!("c_r sync: {e}"))?;
+        let out_l =
+            unsafe { std::slice::from_raw_parts(c_bo.as_bytes().as_ptr().cast::<f32>(), m * n_l) };
+        let out_r =
+            unsafe { std::slice::from_raw_parts(c2_bo.as_bytes().as_ptr().cast::<f32>(), m * n_r) };
+        if out_l.iter().any(|v| !v.is_finite()) || out_r.iter().any(|v| !v.is_finite()) {
+            return Err(format!("nonfinite output on Mode2 {k}x({n_l}||{n_r})"));
+        }
+        let cos_l = cosine_sampled(out_l, &a_bfp, &w_l_ref, m, k, n_l);
+        let cos_r = cosine_sampled(out_r, &a_bfp, &w_r_ref, m, k, n_r);
+        if cos_l < 0.99999 || cos_r < 0.99999 {
+            return Err(format!("Mode2 cosine failed: L={cos_l:.9} R={cos_r:.9}"));
+        }
+        let iters = 40;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            unsafe {
+                kernel
+                    .dispatch_dual_batch_with_overlap(
+                        &pair_shape,
+                        blocks,
+                        a_bind,
+                        w_l,
+                        c_l,
+                        w_r,
+                        c_r,
+                        || {},
+                    )
+                    .map_err(|e| format!("Mode2 bench: {e}"))?;
+            }
+        }
+        let ms_pair = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+        let tops = (2.0 * m as f64 * k as f64 * (n_l + n_r) as f64) / (ms_pair * 1e9);
+
+        // Compare against 2x sequential single-matrix dispatches for 2048x512
+        let mut seq_note = String::new();
+        if n_l == 512 && n_r == 512 {
+            let s_single = DualGemmShape::single(k, 512, format, w_mode_u32).unwrap();
+            let req_s = pack_a(&mut a_bo, &s_single, &a_raw, m, k)?;
+            let a_s = (a_bo.binding().0, a_bo.binding().1, req_s);
+            let wl_s = (
+                w_bo.binding().0,
+                w_bo.binding().1,
+                s_single.weight_bytes_left,
+            );
+            let wr_s = (
+                w_bo.binding().0,
+                w_bo.binding().1 + s_single.weight_bytes_left as u64,
+                s_single.weight_bytes_right,
+            );
+            let cl_s = (c_bo.binding().0, c_bo.binding().1, m * 512 * 4);
+            let cr_s = (
+                c_bo.binding().0,
+                c_bo.binding().1 + s_single.left_output_row_bytes() as u64,
+                m * 512 * 4 - s_single.left_output_row_bytes(),
+            );
+            let ts = Instant::now();
+            for _ in 0..iters {
+                unsafe {
+                    kernel
+                        .dispatch_dual_batch_with_overlap(
+                            &s_single,
+                            blocks,
+                            a_s,
+                            wl_s,
+                            cl_s,
+                            wr_s,
+                            cr_s,
+                            || {},
+                        )
+                        .map_err(|e| format!("seq bench 0: {e}"))?;
+                    kernel
+                        .dispatch_dual_batch_with_overlap(
+                            &s_single,
+                            blocks,
+                            a_s,
+                            wl_s,
+                            cl_s,
+                            wr_s,
+                            cr_s,
+                            || {},
+                        )
+                        .map_err(|e| format!("seq bench 1: {e}"))?;
+                }
+            }
+            let ms_seq = ts.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+            let speedup = (ms_seq / ms_pair - 1.0) * 100.0;
+            seq_note = format!(" | vs 2x seq {ms_seq:.3} ms ({speedup:+.1}%)");
+        }
+        println!(
+            "  [Mode2] K={k:4} N={n_l}||{n_r:<4} M={m:3} (ns_L={}, ns_R={}): {ms_pair:7.3} ms | {tops:6.3} TOPS | cos_L={cos_l:.9} cos_R={cos_r:.9}{seq_note}",
+            pair_shape.ns_left, pair_shape.ns_right
+        );
+    }
+
+    // 500 alternating dispatches across Mode 1 (2304x2304), Mode 2 (2048x512||512), Mode 3 (2048x2048)
+    let s1 = DualGemmShape::single(2304, 2304, format, w_mode_u32).unwrap();
+    let s2 = DualGemmShape::pair(2048, 512, 512, format, w_mode_u32).unwrap();
+    let s3 = DualGemmShape::single(2048, 2048, format, w_mode_u32).unwrap();
+    let blocks = 512 / Q4_XDNA2_TILE_M;
+    let a_raw_big: Vec<f32> = (0..512 * 2304).map(|i| pseudo_f32(i + 7)).collect();
+    let mut a1 = SharedBo::new(
+        &device,
+        s1.required_activation_bytes(blocks, token_tiles).unwrap(),
+    )
+    .unwrap();
+    let mut a2 = SharedBo::new(
+        &device,
+        s2.required_activation_bytes(blocks, token_tiles).unwrap(),
+    )
+    .unwrap();
+    let mut a3 = SharedBo::new(
+        &device,
+        s3.required_activation_bytes(blocks, token_tiles).unwrap(),
+    )
+    .unwrap();
+    let req1 = pack_a(&mut a1, &s1, &a_raw_big, 512, 2304)?;
+    let req2 = pack_a(&mut a2, &s2, &a_raw_big[..512 * 2048], 512, 2048)?;
+    let req3 = pack_a(&mut a3, &s3, &a_raw_big[..512 * 2048], 512, 2048)?;
+    let t_stress = Instant::now();
+    for iter in 0..500usize {
+        match iter % 3 {
+            0 => {
+                let a = (a1.binding().0, a1.binding().1, req1);
+                let wl = (w_bo.binding().0, w_bo.binding().1, s1.weight_bytes_left);
+                let wr = (
+                    w_bo.binding().0,
+                    w_bo.binding().1 + s1.weight_bytes_left as u64,
+                    s1.weight_bytes_right,
+                );
+                let cl = (c_bo.binding().0, c_bo.binding().1, 512 * 2304 * 4);
+                let cr = (
+                    c_bo.binding().0,
+                    c_bo.binding().1 + s1.left_output_row_bytes() as u64,
+                    512 * 2304 * 4 - s1.left_output_row_bytes(),
+                );
+                unsafe {
+                    kernel.dispatch_dual_batch_with_overlap(&s1, blocks, a, wl, cl, wr, cr, || {})
+                }
+                .map_err(|e| format!("stress iter={iter} mode1: {e}"))?;
+            }
+            1 => {
+                let a = (a2.binding().0, a2.binding().1, req2);
+                let wl = (w_bo.binding().0, w_bo.binding().1, s2.weight_bytes_left);
+                let wr = (w2_bo.binding().0, w2_bo.binding().1, s2.weight_bytes_right);
+                let cl = (c_bo.binding().0, c_bo.binding().1, 512 * 512 * 4);
+                let cr = (c2_bo.binding().0, c2_bo.binding().1, 512 * 512 * 4);
+                unsafe {
+                    kernel.dispatch_dual_batch_with_overlap(&s2, blocks, a, wl, cl, wr, cr, || {})
+                }
+                .map_err(|e| format!("stress iter={iter} mode2: {e}"))?;
+            }
+            _ => {
+                let a = (a3.binding().0, a3.binding().1, req3);
+                let wl = (w_bo.binding().0, w_bo.binding().1, s3.weight_bytes_left);
+                let wr = (
+                    w_bo.binding().0,
+                    w_bo.binding().1 + s3.weight_bytes_left as u64,
+                    s3.weight_bytes_right,
+                );
+                let cl = (c_bo.binding().0, c_bo.binding().1, 512 * 2048 * 4);
+                let cr = (
+                    c_bo.binding().0,
+                    c_bo.binding().1 + s3.left_output_row_bytes() as u64,
+                    512 * 2048 * 4 - s3.left_output_row_bytes(),
+                );
+                unsafe {
+                    kernel.dispatch_dual_batch_with_overlap(&s3, blocks, a, wl, cl, wr, cr, || {})
+                }
+                .map_err(|e| format!("stress iter={iter} mode3: {e}"))?;
+            }
+        }
+    }
+    println!(
+        "  [G25A Stress] PASS: 500 alternating Mode 1/2/3 dispatches in {:.2}s (0 TDRs, 0 hangs)",
+        t_stress.elapsed().as_secs_f64()
     );
     Ok(())
 }

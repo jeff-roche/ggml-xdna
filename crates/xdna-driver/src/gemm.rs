@@ -9,7 +9,7 @@ use q4_xdna2_abi::{
     Q4_XDNA2_SWIGLU_WIDTH, Q4_XDNA2_TILE_BYTES, Q4_XDNA2_TILE_K, Q4_XDNA2_TILE_M, Q4_XDNA2_TILE_N,
 };
 
-pub use crate::dma_patch::ArrayWeights;
+pub use crate::dma_patch::{ArrayWeights, DualGemmShape};
 use crate::dma_patch::{RuntimeDma, RuntimeGemmShape};
 use crate::{sys, BoInfo, DrmSyncobj, MmapRegion, Result, XdnaDevice, XdnaError};
 
@@ -32,7 +32,23 @@ pub fn array_transaction_limits_for_weights(
     format: ActivationFormat,
     weights: ArrayWeights,
 ) -> Result<(usize, usize)> {
-    let dma = RuntimeDma::array_for_weights(instructions, columns, format, weights)?;
+    array_transaction_limits_for_weights_split(instructions, columns, format, weights, 1)
+}
+
+pub fn array_transaction_limits_for_weights_split(
+    instructions: &[u8],
+    columns: u32,
+    format: ActivationFormat,
+    weights: ArrayWeights,
+    split_broadcast: u32,
+) -> Result<(usize, usize)> {
+    let dma = RuntimeDma::array_for_weights_split(
+        instructions,
+        columns,
+        format,
+        weights,
+        split_broadcast,
+    )?;
     let tiles = dma.token_tiles_per_block();
     let ops = u32::from_le_bytes(instructions[8..12].try_into().unwrap()) as usize;
     Ok((tiles, ops * MAX_RUNTIME_GEMM_BLOCKS.div_ceil(tiles)))
@@ -324,6 +340,7 @@ impl Instructions {
 #[derive(Clone, Copy)]
 enum Dispatch<'a> {
     Projection(Option<(&'a RuntimeGemmShape, usize)>),
+    DualProjection(&'a DualGemmShape, usize),
     RmsNorm,
     SwiGlu,
 }
@@ -340,6 +357,10 @@ impl GemmKernel {
             Geometry::Runtime(dma) => dma.token_tiles_per_block(),
             Geometry::Fixed(..) => 1,
         }
+    }
+
+    pub fn is_dual_broadcast(&self) -> bool {
+        matches!(&self.geometry, Geometry::Runtime(dma) if dma.split_broadcast() == 2)
     }
 
     pub fn new(
@@ -488,7 +509,19 @@ impl GemmKernel {
         format: ActivationFormat,
         weights: ArrayWeights,
     ) -> Result<Self> {
-        let dma = RuntimeDma::array_for_weights(instructions, 8, format, weights)?;
+        Self::with_specialized_array_heap_split(heap, pdi, instructions, format, weights, 1)
+    }
+
+    pub fn with_specialized_array_heap_split(
+        heap: Arc<GemmHeap>,
+        pdi: &[u8],
+        instructions: &[u8],
+        format: ActivationFormat,
+        weights: ArrayWeights,
+        split_broadcast: u32,
+    ) -> Result<Self> {
+        let dma =
+            RuntimeDma::array_for_weights_split(instructions, 8, format, weights, split_broadcast)?;
         Self::configure(
             heap,
             Geometry::Runtime(dma),
@@ -523,12 +556,12 @@ impl GemmKernel {
             return Err(XdnaError::InvalidKernel("invalid GEMM artifact size"));
         }
         let (pdi_bo, _, _) = heap.load(pdi)?;
-        let max_blocks = match geometry {
-            Geometry::Runtime(_) => MAX_RUNTIME_GEMM_BLOCKS,
-            Geometry::Fixed(..) => 1,
+        let (max_blocks, main_bindings) = match &geometry {
+            Geometry::Runtime(dma) => (MAX_RUNTIME_GEMM_BLOCKS, dma.binding_count()),
+            Geometry::Fixed(..) => (1, 3),
         };
-        let instructions0 = Instructions::load(&heap, instructions, 3, max_blocks)?;
-        let instructions1 = Instructions::load(&heap, instructions, 3, max_blocks)?;
+        let instructions0 = Instructions::load(&heap, instructions, main_bindings, max_blocks)?;
+        let instructions1 = Instructions::load(&heap, instructions, main_bindings, max_blocks)?;
         let rmsnorm = rms_instructions
             .map(|data| Instructions::load(&heap, data, 3, 1))
             .transpose()?;
@@ -758,6 +791,97 @@ impl GemmKernel {
         unsafe { self.submit(&[activation, gate, output, up, down], Dispatch::SwiGlu) }
     }
 
+    /// Dispatch one Dual-`4×4` batch (Modes 1, 2, or 3) synchronously with host overlap.
+    ///
+    /// # Safety
+    /// All 5 bindings `[scratch, w_l, c_l, w_r, c_r]` must remain valid until return.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dispatch_dual_batch_with_overlap(
+        &mut self,
+        shape: &DualGemmShape,
+        blocks: usize,
+        a: Binding,
+        w_l: Binding,
+        c_l: Binding,
+        w_r: Binding,
+        c_r: Binding,
+        host_work: impl FnOnce(),
+    ) -> Result<()> {
+        let Geometry::Runtime(dma) = &self.geometry else {
+            return Err(XdnaError::InvalidKernel("runtime GEMM is not configured"));
+        };
+        if !dma.supports_dual(shape)
+            || !(1..=MAX_RUNTIME_GEMM_BLOCKS).contains(&blocks)
+            || shape
+                .required_activation_bytes(blocks, dma.token_tiles_per_block())
+                .is_none_or(|bytes| a.2 < bytes)
+            || w_l.2 < shape.weight_bytes_left
+            || w_r.2 < shape.weight_bytes_right
+            || c_l.2
+                < shape.output_stride_bytes_left * blocks.saturating_sub(1)
+                    + shape.left_output_row_bytes()
+            || c_r.2
+                < shape.output_stride_bytes_right * blocks.saturating_sub(1)
+                    + (shape.ns_right as usize * 256 * 4)
+        {
+            return Err(XdnaError::InvalidKernel("invalid Dual-4x4 GEMM bindings"));
+        }
+        unsafe {
+            self.submit_with_overlap(
+                &[a, w_l, c_l, w_r, c_r],
+                Dispatch::DualProjection(shape, blocks),
+                host_work,
+            )
+        }
+    }
+
+    /// Enqueue one Dual-`4×4` batch into command `slot` (`0..MAX_QUEUE_SLOTS`) without waiting.
+    ///
+    /// # Safety
+    /// All 5 bindings `[scratch, w_l, c_l, w_r, c_r]` must remain valid until `wait_slot` returns.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn submit_dual_batch_slot(
+        &mut self,
+        slot: usize,
+        shape: &DualGemmShape,
+        blocks: usize,
+        a: Binding,
+        w_l: Binding,
+        c_l: Binding,
+        w_r: Binding,
+        c_r: Binding,
+    ) -> Result<u64> {
+        if slot >= MAX_QUEUE_SLOTS {
+            return Err(XdnaError::InvalidKernel("invalid NPU command slot"));
+        }
+        let Geometry::Runtime(dma) = &self.geometry else {
+            return Err(XdnaError::InvalidKernel("runtime GEMM is not configured"));
+        };
+        if !dma.supports_dual(shape)
+            || !(1..=MAX_RUNTIME_GEMM_BLOCKS).contains(&blocks)
+            || shape
+                .required_activation_bytes(blocks, dma.token_tiles_per_block())
+                .is_none_or(|bytes| a.2 < bytes)
+            || w_l.2 < shape.weight_bytes_left
+            || w_r.2 < shape.weight_bytes_right
+            || c_l.2
+                < shape.output_stride_bytes_left * blocks.saturating_sub(1)
+                    + shape.left_output_row_bytes()
+            || c_r.2
+                < shape.output_stride_bytes_right * blocks.saturating_sub(1)
+                    + (shape.ns_right as usize * 256 * 4)
+        {
+            return Err(XdnaError::InvalidKernel("invalid Dual-4x4 GEMM bindings"));
+        }
+        unsafe {
+            self.enqueue_slot(
+                slot,
+                &[a, w_l, c_l, w_r, c_r],
+                Dispatch::DualProjection(shape, blocks),
+            )
+        }
+    }
+
     /// Enqueue one runtime batch into command `slot` (`0..MAX_QUEUE_SLOTS`) without waiting.
     /// Caller must later call [`Self::wait_slot`] with the returned timeline sequence number.
     ///
@@ -865,7 +989,9 @@ impl GemmKernel {
             .as_ref()
             .ok_or(XdnaError::InvalidKernel("hardware context is closed"))?;
         let instructions = match dispatch {
-            Dispatch::Projection(_) => Some(&self.slots[slot].instructions),
+            Dispatch::Projection(_) | Dispatch::DualProjection(..) => {
+                Some(&self.slots[slot].instructions)
+            }
             Dispatch::RmsNorm => self.rmsnorm.as_ref(),
             Dispatch::SwiGlu => self.swiglu.as_ref(),
         }
@@ -878,9 +1004,21 @@ impl GemmKernel {
                     shape.activation_group_stride(token_tiles),
                     0,
                     shape.output_bytes * token_tiles,
+                    0,
+                    0,
                 ],
             ),
-            _ => (1, [0; 3]),
+            Dispatch::DualProjection(shape, blocks) => (
+                blocks.div_ceil(token_tiles),
+                [
+                    shape.activation_group_stride(token_tiles),
+                    0,
+                    shape.output_stride_bytes_left * token_tiles,
+                    0,
+                    shape.output_stride_bytes_right * token_tiles,
+                ],
+            ),
+            _ => (1, [0; 5]),
         };
         let record_bytes = instructions.bytes as usize - TXN_HEADER_BYTES;
         let txn_bytes = TXN_HEADER_BYTES + record_bytes * groups;
@@ -888,33 +1026,57 @@ impl GemmKernel {
         let mut heap_map = self.heap.mapping()?;
         let scratch =
             &mut heap_map.as_mut_slice()[instructions.offset..instructions.offset + txn_bytes];
-        if let (Geometry::Runtime(dma), Dispatch::Projection(Some((shape, blocks)))) =
-            (&self.geometry, dispatch)
-        {
-            dma.patch(scratch, shape, token_tiles.min(blocks), 0);
-            scratch[8..12]
-                .copy_from_slice(&(instructions.operations * groups as u32).to_le_bytes());
-            scratch[12..16].copy_from_slice(&(txn_bytes as u32).to_le_bytes());
-            for group in 1..groups {
-                scratch.copy_within(
-                    TXN_HEADER_BYTES..instructions.bytes as usize,
-                    TXN_HEADER_BYTES + group * record_bytes,
-                );
+        match (&self.geometry, dispatch) {
+            (Geometry::Runtime(dma), Dispatch::Projection(Some((shape, blocks)))) => {
+                dma.patch(scratch, shape, token_tiles.min(blocks), 0);
+                scratch[8..12]
+                    .copy_from_slice(&(instructions.operations * groups as u32).to_le_bytes());
+                scratch[12..16].copy_from_slice(&(txn_bytes as u32).to_le_bytes());
+                for group in 1..groups {
+                    scratch.copy_within(
+                        TXN_HEADER_BYTES..instructions.bytes as usize,
+                        TXN_HEADER_BYTES + group * record_bytes,
+                    );
+                }
+                if groups > 1 && blocks % token_tiles != 0 {
+                    dma.patch(
+                        scratch,
+                        shape,
+                        blocks % token_tiles,
+                        (groups - 1) * record_bytes,
+                    );
+                }
             }
-            if groups > 1 && blocks % token_tiles != 0 {
-                dma.patch(
-                    scratch,
-                    shape,
-                    blocks % token_tiles,
-                    (groups - 1) * record_bytes,
-                );
+            (Geometry::Runtime(dma), Dispatch::DualProjection(shape, blocks)) => {
+                dma.patch_dual(scratch, shape, token_tiles.min(blocks), 0);
+                scratch[8..12]
+                    .copy_from_slice(&(instructions.operations * groups as u32).to_le_bytes());
+                scratch[12..16].copy_from_slice(&(txn_bytes as u32).to_le_bytes());
+                for group in 1..groups {
+                    scratch.copy_within(
+                        TXN_HEADER_BYTES..instructions.bytes as usize,
+                        TXN_HEADER_BYTES + group * record_bytes,
+                    );
+                }
+                if groups > 1 && blocks % token_tiles != 0 {
+                    dma.patch_dual(
+                        scratch,
+                        shape,
+                        blocks % token_tiles,
+                        (groups - 1) * record_bytes,
+                    );
+                }
             }
+            _ => {}
         }
         for patch in &instructions.patches {
             let (_, base, bytes) = bindings[patch.binding];
             let offset = match (&self.geometry, dispatch) {
                 (Geometry::Runtime(dma), Dispatch::Projection(Some((shape, _)))) => {
                     dma.binding_offset(shape, patch.binding, patch.addend)
+                }
+                (Geometry::Runtime(dma), Dispatch::DualProjection(shape, _)) => {
+                    dma.binding_offset_dual(shape, patch.binding, patch.addend)
                 }
                 _ => patch.addend,
             };

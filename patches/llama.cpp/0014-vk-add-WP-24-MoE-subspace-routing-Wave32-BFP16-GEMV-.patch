@@ -1,0 +1,559 @@
+From 6c5f3787e006198c9fa8bb3d66619b30ad57e80b Mon Sep 17 00:00:00 2001
+From: Jeff Roche <jwroche44@gmail.com>
+Date: Fri, 25 Dec 2026 15:07:00 -0500
+Subject: [PATCH 14/15] vk: add WP-24 MoE subspace routing, Wave32 BFP16 GEMV,
+ and unpinned compute staging
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |   4 +-
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 222 +++++++++++++++---
+ .../copy_check_finite_xdna2.comp              |  29 +++
+ .../mul_mat_vec_bfp16_xdna2.comp              |  91 ++++---
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   1 +
+ 5 files changed, 281 insertions(+), 66 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/copy_check_finite_xdna2.comp
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index f17c342da..67ea01e7a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -800,6 +800,7 @@ struct vk_device_struct {
+     std::array<vk_pipeline, 3> pipeline_mul_mat_mxfp4_xdna2;
+     std::array<vk_pipeline, 2> pipeline_pack_bfp16_xdna2;
+     vk_pipeline pipeline_check_finite_xdna2;
++    vk_pipeline pipeline_copy_check_finite_xdna2;
+     bool fp16;
+     bool bf16;
+     bool pipeline_robustness;
+@@ -1455,8 +1456,9 @@ struct ggml_backend_vk_context {
+     ggml_vk_garbage_collector gc;
+     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
+     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
+-    vk_buffer xdna_pack_scratch, xdna_watchdog_status;
++    vk_buffer xdna_pack_scratch, xdna_dst_staging, xdna_watchdog_status;
+     uint64_t xdna_pack_scratch_id = 0;
++    uint64_t xdna_dst_staging_id = 0;
+     vk::Fence fence, almost_ready_fence;
+     bool submit_pending {};
+     bool almost_ready_fence_pending {};
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 44ac5af86..7cda6ca57 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -38,9 +38,17 @@ static bool ggml_vk_xdna_dense_weight(const vk_device & device, const ggml_tenso
+         return false;
+     }
+     if (tensor->name[0] != '\0') {
+-        if (strstr(tensor->name, "token_embd") != nullptr ||
+-            strcmp(tensor->name, "output.weight") == 0 ||
+-            strcmp(tensor->name, "output") == 0) {
++        const char * name = tensor->name;
++        if (strstr(name, "token_embd") != nullptr ||
++            strstr(name, "_embd") != nullptr ||
++            strstr(name, "ple_") != nullptr ||
++            strstr(name, "_exps") != nullptr ||
++            strstr(name, "ffn_gate_inp") != nullptr ||
++            strstr(name, "indexer") != nullptr ||
++            strncmp(name, "v.", 2) == 0 ||
++            strncmp(name, "mm.", 3) == 0 ||
++            strcmp(name, "output.weight") == 0 ||
++            strcmp(name, "output") == 0) {
+             return false;
+         }
+     }
+@@ -5127,6 +5135,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             device, device->pipeline_check_finite_xdna2, "check_finite_xdna2",
+             check_finite_xdna2_len, check_finite_xdna2_data,
+             "main", 2, 4 * sizeof(uint32_t), {1, 1, 1}, {}, 1, false, true, force_wave32);
++        ggml_vk_create_pipeline(
++            device, device->pipeline_copy_check_finite_xdna2, "copy_check_finite_xdna2",
++            copy_check_finite_xdna2_len, copy_check_finite_xdna2_data,
++            "main", 3, 4 * sizeof(uint32_t), {1, 1, 1}, {}, 1, false, true, force_wave32);
+     }
+ 
+     for (auto &s : device->pipeline_solve_tri_f32) {
+@@ -16574,8 +16586,10 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+     ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
+     ggml_vk_destroy_buffer(ctx->sync_staging);
+     ggml_vk_destroy_buffer(ctx->xdna_pack_scratch);
++    ggml_vk_destroy_buffer(ctx->xdna_dst_staging);
+     ggml_vk_destroy_buffer(ctx->xdna_watchdog_status);
+     ctx->xdna_pack_scratch_id = 0;
++    ctx->xdna_dst_staging_id = 0;
+ 
+     ctx->prealloc_y_last_pipeline_used = nullptr;
+     ctx->prealloc_y_last_tensor_used = nullptr;
+@@ -16954,11 +16968,16 @@ static ggml_backend_buffer_t ggml_vk_alloc_buffer(ggml_backend_buffer_type_t buf
+ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+ #if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
+     auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(buft->context);
+-    // KV and graph arenas have no model metadata. Keep their original allocation path
+-    // if a native model also uses this device.
++    // KV and graph arenas have no model metadata. Keep non-weight compute arenas
++    // unpinned in fast cached RADV memory whenever GPU pack + dst staging is active
++    // (or when a model bypassed XDNA via MoE bypass).
+     if (ctx->device->xdna_moe_weight_buffers && !ctx->device->xdna_native_weight_buffers) {
+         return ggml_vk_alloc_buffer(buft, size, false, false);
+     }
++    const bool gpu_pack_enabled = !getenv("GGML_XDNA_GPU_PACK") || strcmp(getenv("GGML_XDNA_GPU_PACK"), "0") != 0;
++    if (gpu_pack_enabled && ctx->device->xdna_native_weight_buffers) {
++        return ggml_vk_alloc_buffer(buft, size, false, false);
++    }
+ #endif
+     return ggml_vk_alloc_buffer(buft, size, true);
+ }
+@@ -16998,16 +17017,40 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+     }
+ 
+     auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(buft->context);
++    auto alloc_local = [&](ggml_tensor ** list, int list_count) {
++        planner.iface.alloc_buffer = [](ggml_backend_buffer_type_t type, size_t bytes) {
++            auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(type->context);
++            return ggml_vk_alloc_buffer(&ctx->device->buffer_type, bytes, false, false);
++        };
++        return ggml_backend_buft_alloc_buffer_n(&planner, list, list_count);
++    };
++
+     std::array<uint64_t, 6> histogram = {};
+     const char * min_elems_env = getenv("GGML_XDNA_MIN_WEIGHT_ELEMS");
+-    const uint64_t min_elems = min_elems_env ? std::strtoull(min_elems_env, nullptr, 10) : 8388608;
++    const auto min_weight_elems_fn = reinterpret_cast<uint64_t (*)()>(ggml_vk_xdna_proc("ggml_xdna_min_weight_elems"));
++    const uint64_t min_elems = min_elems_env ? std::strtoull(min_elems_env, nullptr, 10)
++        : (min_weight_elems_fn ? min_weight_elems_fn() : 8388608);
++    const char * min_k_env = getenv("GGML_XDNA_MIN_WEIGHT_K");
++    const auto min_weight_k_fn = reinterpret_cast<uint64_t (*)()>(ggml_vk_xdna_proc("ggml_xdna_min_weight_k"));
++    const uint64_t min_k = min_k_env ? std::strtoull(min_k_env, nullptr, 10)
++        : (min_weight_k_fn ? min_weight_k_fn() : 64);
++    bool has_views = false;
++    bool has_compute_or_input = false;
+     for (int i = 0; i < count; ++i) {
+         ggml_tensor * tensor = tensors[i];
+-        if (tensor->view_src || tensor->data || tensor->buffer || tensor->op != GGML_OP_NONE ||
+-            (tensor->flags & GGML_TENSOR_FLAG_INPUT)) {
++        if (tensor->data || tensor->buffer) {
+             return ggml_backend_buft_alloc_buffer_n(&planner, tensors, count);
+         }
+-        if (!ggml_vk_xdna_dense_weight(ctx->device, tensor) || tensor->ne[0] % 64 != 0 ||
++        if ((tensor->op != GGML_OP_NONE && !tensor->view_src) ||
++            (tensor->flags & GGML_TENSOR_FLAG_INPUT)) {
++            has_compute_or_input = true;
++        }
++        if (tensor->view_src) {
++            has_views = true;
++            continue;
++        }
++        if (!ggml_vk_xdna_dense_weight(ctx->device, tensor) ||
++            (uint64_t) tensor->ne[0] < min_k || tensor->ne[0] % 64 != 0 ||
+             tensor->ne[1] % 512 != 0 || !ggml_is_contiguous(tensor)) {
+             continue;
+         }
+@@ -17024,19 +17067,23 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+             default: histogram[3] += elements; break;
+         }
+     }
++    if (has_compute_or_input) {
++        return ggml_backend_buft_alloc_buffer_n(&planner, tensors, count);
++    }
++    if (has_views) {
++        // KV-cache and recurrent state contexts contain storage tensors plus
++        // stream views with no compute/input ops; keep them unpinned in RADV UMA.
++        return alloc_local(tensors, count);
++    }
+ 
+     const auto min_model_elems_fn = reinterpret_cast<uint64_t (*)()>(ggml_vk_xdna_proc("ggml_xdna_min_model_elems"));
+     const uint64_t total_eligible = histogram[0] + histogram[1] + histogram[2] + histogram[4] + histogram[5];
+-    if (min_model_elems_fn && total_eligible < min_model_elems_fn()) {
+-        if (getenv("GGML_XDNA_TRACE")) {
++    if (total_eligible == 0 || (min_model_elems_fn && total_eligible < min_model_elems_fn())) {
++        if (getenv("GGML_XDNA_TRACE") && total_eligible > 0) {
+             GGML_LOG_INFO("ggml_vulkan: XDNA auto-bypass small model (%llu < %llu eligible elements)\n",
+                 (unsigned long long) total_eligible, (unsigned long long) min_model_elems_fn());
+         }
+-        planner.iface.alloc_buffer = [](ggml_backend_buffer_type_t type, size_t bytes) {
+-            auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(type->context);
+-            return ggml_vk_alloc_buffer(&ctx->device->buffer_type, bytes, false);
+-        };
+-        return ggml_backend_buft_alloc_buffer_n(&planner, tensors, count);
++        return alloc_local(tensors, count);
+     }
+ 
+     const auto begin_v2 = reinterpret_cast<bool (*)(const uint64_t *, size_t)>(ggml_vk_xdna_proc("ggml_xdna_begin_catalog_v2"));
+@@ -17057,11 +17104,7 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+         }
+     }
+     if (!started) {
+-        planner.iface.alloc_buffer = [](ggml_backend_buffer_type_t type, size_t bytes) {
+-            auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(type->context);
+-            return ggml_vk_alloc_buffer(&ctx->device->buffer_type, bytes, false);
+-        };
+-        return ggml_backend_buft_alloc_buffer_n(&planner, tensors, count);
++        return alloc_local(tensors, count);
+     }
+     struct catalog_lease {
+         void (*release)();
+@@ -17099,11 +17142,7 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+         }
+     }
+     if (buffers[0] || shared.empty()) {
+-        planner.iface.alloc_buffer = [](ggml_backend_buffer_type_t type, size_t bytes) {
+-            auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(type->context);
+-            return ggml_vk_alloc_buffer(&ctx->device->buffer_type, bytes, false);
+-        };
+-        buffers[1] = ggml_backend_buft_alloc_buffer_n(&planner, local.data(), static_cast<int>(local.size()));
++        buffers[1] = alloc_local(local.data(), static_cast<int>(local.size()));
+         if (buffers[1]) {
+             return buffers[0] ? ggml_backend_multi_buffer_alloc_buffer(buffers, 2) : buffers[1];
+         }
+@@ -19172,12 +19211,21 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+     const auto supports_swiglu = xdna_enabled ?
+         reinterpret_cast<bool (*)()>(ggml_vk_xdna_proc("ggml_xdna_prefill_supports_swiglu")) : nullptr;
+     const bool swiglu_enabled = supports_swiglu && supports_swiglu();
++    auto const &xdna_input_ok = [](const ggml_tensor * input) {
++        if (!input->view_src) {
++            return true;
++        }
++        return input->op == GGML_OP_RESHAPE && input->view_offs == 0 && input->type == input->view_src->type;
++    };
+     auto const &xdna_projection = [&](const ggml_tensor * node) {
+         return (node->flags & GGML_TENSOR_FLAG_COMPUTE) && node->op == GGML_OP_MUL_MAT &&
+-            node->ne[1] >= Q4_XDNA2_TILE_M && !node->view_src && !node->src[1]->view_src &&
++            node->ne[1] >= Q4_XDNA2_TILE_M && !node->view_src && xdna_input_ok(node->src[1]) &&
+             node->src[0]->op == GGML_OP_NONE &&
+-            ggml_vk_is_q4_xdna2_eligible(ctx->device, node->src[0]) &&
+-            supports_shape(node->src[0]->ne[0], node->src[0]->ne[1]);
++            (ggml_vk_should_repack_q4v3_xdna2(ctx->device, node->src[0]) ||
++             ggml_vk_should_repack_mxfp4_xdna2(ctx->device, node->src[0]) ||
++             ggml_vk_should_repack_bfp16_xdna2(ctx->device, node->src[0]) ||
++             ggml_vk_should_repack_q2_xdna2(ctx->device, node->src[0]) ||
++             ggml_vk_should_repack_q4_xdna2(ctx->device, node->src[0]));
+     };
+ #endif
+ 
+@@ -19611,7 +19659,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+     // Replace the graph with the new order.
+     GGML_ASSERT((int) new_order.size() == graph->n_nodes);
+ #if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
+-    if (supports_shape && params && !swiglu_enabled) {
++    if (xdna_enabled && params && !swiglu_enabled) {
+         for (int i = 0; i < graph->n_nodes; ++i) {
+             const auto * first = new_order[i];
+             if (!xdna_projection(first)) {
+@@ -19749,6 +19797,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+             };
+             int start = 0;
+             bool split = false;
++            bool xdna_wd_armed = false;
++            uint32_t xdna_wd_mode = 0;
+             auto eligible = [&](const ggml_tensor * node) {
+                 return (node->flags & GGML_TENSOR_FLAG_COMPUTE) && node->op == GGML_OP_MUL_MAT &&
+                     node->ne[1] >= Q4_XDNA2_TILE_M &&
+@@ -19817,6 +19867,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 }
+                 xdna_gpu_pack_info_t pack_info {};
+                 pack_info.scratch_id = ctx->xdna_pack_scratch_id;
++                pack_info.dst_id = ctx->xdna_dst_staging_id;
+                 const bool can_gpu_pack = gpu_pack_prepare && prefill_prepacked &&
+                     (node->src[1]->type == GGML_TYPE_F32 || node->src[1]->type == GGML_TYPE_F16) &&
+                     gpu_pack_prepare(node, &pack_info);
+@@ -19829,7 +19880,39 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                     } else if (pack_info.scratch_dmabuf_fd >= 0) {
+                         close(pack_info.scratch_dmabuf_fd);
+                     }
+-                    gpu_pack_ok = (ctx->xdna_pack_scratch != nullptr);
++                    bool dst_ok = true;
++                    if (pack_info.dst_staged != 0) {
++                        if (pack_info.dst_id != ctx->xdna_dst_staging_id || !ctx->xdna_dst_staging) {
++                            ggml_vk_destroy_buffer(ctx->xdna_dst_staging);
++                            ctx->xdna_dst_staging = ggml_vk_import_xdna_dmabuf(ctx->device, pack_info.dst_dmabuf_fd, pack_info.dst_bytes);
++                            ctx->xdna_dst_staging_id = ctx->xdna_dst_staging ? pack_info.dst_id : 0;
++                        } else if (pack_info.dst_dmabuf_fd >= 0) {
++                            close(pack_info.dst_dmabuf_fd);
++                        }
++                        dst_ok = (ctx->xdna_dst_staging != nullptr);
++                        if (dst_ok) {
++                            size_t staged_used = 0;
++                            int capped_end = i;
++                            for (int k_idx = i; k_idx < end; ++k_idx) {
++                                const ggml_tensor * out_t = graph->nodes[k_idx];
++                                const size_t out_bytes = (size_t) out_t->ne[0] * (size_t) out_t->ne[1] * sizeof(float);
++                                const size_t aligned = (out_bytes + 255u) & ~size_t(255u);
++                                if (staged_used + aligned > pack_info.dst_bytes) {
++                                    break;
++                                }
++                                staged_used += aligned;
++                                capped_end = k_idx + 1;
++                            }
++                            if (capped_end == i) {
++                                dst_ok = false;
++                            } else {
++                                end = capped_end;
++                            }
++                        }
++                    } else if (pack_info.dst_dmabuf_fd >= 0) {
++                        close(pack_info.dst_dmabuf_fd);
++                    }
++                    gpu_pack_ok = (ctx->xdna_pack_scratch != nullptr) && dst_ok;
+                 }
+ 
+                 if (i > start) {
+@@ -19885,14 +19968,68 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                         { CEIL_DIV(K / 8u, 64u), 16u, blocks });
+                     ggml_backend_vk_synchronize(backend);
+ 
+-                    if (gpu_watchdog_allowed && pack_info.watchdog_mode != 0 && !ctx->xdna_watchdog_status) {
++                    const bool need_wd_buf = (pack_info.dst_staged != 0) || (gpu_watchdog_allowed && pack_info.watchdog_mode != 0);
++                    if (need_wd_buf && !ctx->xdna_watchdog_status) {
+                         ctx->xdna_watchdog_status = ggml_vk_create_buffer_check(ctx->device, 64,
+                             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+                     }
+-                    const bool use_gpu_wd = gpu_watchdog_allowed &&
+-                        (pack_info.watchdog_mode == 0 || (ctx->xdna_watchdog_status && ctx->xdna_watchdog_status->ptr));
++                    const bool use_gpu_wd = (pack_info.dst_staged != 0)
++                        ? (ctx->xdna_watchdog_status && ctx->xdna_watchdog_status->ptr)
++                        : (gpu_watchdog_allowed &&
++                            (pack_info.watchdog_mode == 0 || (ctx->xdna_watchdog_status && ctx->xdna_watchdog_status->ptr)));
+                     result = prefill_prepacked(graph->nodes + i, end - i, use_gpu_wd);
+-                    if (result == 1 && use_gpu_wd && pack_info.watchdog_mode != 0) {
++                    if (result == 1 && pack_info.dst_staged != 0) {
++                        const bool check_finite = gpu_watchdog_allowed && pack_info.watchdog_mode != 0;
++                        vk_context wd_ctx = ggml_vk_get_compute_ctx(ctx);
++                        const bool arm_now = check_finite && !xdna_wd_armed;
++                        if (arm_now) {
++                            wd_ctx->s->buffer->buf.fillBuffer(ctx->xdna_watchdog_status->buffer, 0, 4, 0);
++                            xdna_wd_armed = true;
++                            xdna_wd_mode = pack_info.watchdog_mode;
++                        }
++                        if (check_finite && inject_nan_test) {
++                            wd_ctx->s->buffer->buf.fillBuffer(ctx->xdna_dst_staging->buffer, 0, 4, 0x7fc00000u);
++                        }
++                        if (arm_now || (check_finite && inject_nan_test)) {
++                            vk::MemoryBarrier wd_clear{
++                                vk::AccessFlagBits::eTransferWrite,
++                                vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite
++                            };
++                            wd_ctx->s->buffer->buf.pipelineBarrier(
++                                vk::PipelineStageFlagBits::eTransfer,
++                                vk::PipelineStageFlagBits::eComputeShader,
++                                {}, wd_clear, {}, {});
++                        }
++                        vk_pipeline cp_pipe = ctx->device->pipeline_copy_check_finite_xdna2;
++                        const vk_subbuffer st_buf = { ctx->xdna_watchdog_status, 0, 64 };
++                        ggml_pipeline_request_descriptor_sets(ctx, cp_pipe, (uint32_t) (end - i));
++                        size_t staging_off = 0;
++                        for (int k_idx = i; k_idx < end; ++k_idx) {
++                            const ggml_tensor * out_t = graph->nodes[k_idx];
++                            const uint32_t out_N = (uint32_t) out_t->ne[0];
++                            const uint32_t out_M = (uint32_t) out_t->ne[1];
++                            const size_t out_bytes = (size_t) out_M * (size_t) out_N * sizeof(float);
++                            const vk_subbuffer src_stage = { ctx->xdna_dst_staging, staging_off, out_bytes };
++                            const vk_subbuffer out_buf = ggml_vk_tensor_subbuffer(ctx, out_t, true);
++                            const uint32_t count_vec4 = (out_M * out_N) >> 2u;
++                            struct { uint32_t count_vec4, check_finite, status_word, _pad; } cp_pc = {
++                                count_vec4, check_finite ? 1u : 0u, 0u, 0u
++                            };
++                            ggml_vk_dispatch_pipeline(ctx, wd_ctx, cp_pipe, { src_stage, out_buf, st_buf }, cp_pc,
++                                { CEIL_DIV(count_vec4, 256u), 1u, 1u });
++                            staging_off += (out_bytes + 255u) & ~size_t(255u);
++                        }
++                        // Keep copy + watchdog asynchronous in the GPU stream; status is read
++                        // after the final graph synchronize (eliminating a per-burst fence drain).
++                        vk::MemoryBarrier post_cp{
++                            vk::AccessFlagBits::eShaderWrite,
++                            vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eTransferRead
++                        };
++                        wd_ctx->s->buffer->buf.pipelineBarrier(
++                            vk::PipelineStageFlagBits::eComputeShader,
++                            vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
++                            {}, post_cp, {}, {});
++                    } else if (result == 1 && use_gpu_wd && pack_info.watchdog_mode != 0) {
+                         vk_context wd_ctx = ggml_vk_get_compute_ctx(ctx);
+                         wd_ctx->s->buffer->buf.fillBuffer(ctx->xdna_watchdog_status->buffer, 0, 4, 0);
+                         if (inject_nan_test) {
+@@ -19952,7 +20089,20 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 split = true;
+             }
+             if (split) {
+-                return start < graph->n_nodes ? gpu_range(start, graph->n_nodes, false) : GGML_STATUS_SUCCESS;
++                const auto status = start < graph->n_nodes ? gpu_range(start, graph->n_nodes, false) : GGML_STATUS_SUCCESS;
++                if (status != GGML_STATUS_SUCCESS) {
++                    return status;
++                }
++                if (xdna_wd_armed) {
++                    ggml_backend_vk_synchronize(backend);
++                    const uint32_t bad = *reinterpret_cast<const volatile uint32_t *>(ctx->xdna_watchdog_status->ptr);
++                    if (bad != 0u) {
++                        fprintf(stderr, "[ggml-xdna] WARN: GPU NaN/Inf watchdog triggered (mode=%u); falling back to Vulkan\n",
++                            xdna_wd_mode);
++                        return ggml_backend_vk_graph_compute_gpu(backend, graph);
++                    }
++                }
++                return GGML_STATUS_SUCCESS;
+             }
+         }
+     }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/copy_check_finite_xdna2.comp b/ggml/src/ggml-vulkan/vulkan-shaders/copy_check_finite_xdna2.comp
+new file mode 100644
+index 000000000..53a11975d
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/copy_check_finite_xdna2.comp
+@@ -0,0 +1,29 @@
++#version 450
++
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly buffer Src { uvec4 data_src[]; };
++layout(binding = 1) writeonly buffer Dst { uvec4 data_dst[]; };
++layout(binding = 2) buffer Status { uint status_data[]; };
++
++layout(push_constant) uniform PushConstants {
++    uint count_vec4;
++    uint check_finite;
++    uint status_word;
++    uint _pad;
++} p;
++
++void main() {
++    const uint idx = gl_GlobalInvocationID.x;
++    if (idx >= p.count_vec4) {
++        return;
++    }
++    const uvec4 v = data_src[idx];
++    data_dst[idx] = v;
++    if (p.check_finite != 0u) {
++        const uvec4 exp_mask = uvec4(0x7f800000u);
++        if (any(equal(v & exp_mask, exp_mask))) {
++            atomicOr(status_data[p.status_word], 1u);
++        }
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_bfp16_xdna2.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_bfp16_xdna2.comp
+index ead6b08a6..96496a5b2 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_bfp16_xdna2.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_bfp16_xdna2.comp
+@@ -1,8 +1,9 @@
+ #version 450
+ 
+ #extension GL_EXT_control_flow_attributes : require
++#extension GL_KHR_shader_subgroup_shuffle : require
+ 
+-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
++layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+ layout(binding = 0) readonly buffer A { uint data_a[]; };
+ layout(binding = 1) readonly buffer B { uint data_b[]; };
+ layout(binding = 2) writeonly buffer D { float data_d[]; };
+@@ -14,40 +15,72 @@ vec4 mantissas(uint v) {
+                 bitfieldExtract(int(v), 16, 8), bitfieldExtract(int(v), 24, 8));
+ }
+ 
++float bfp16_block_dot(uint word, uint shift, bool shift_32, vec4 x0, vec4 x1) {
++    const uint a = data_a[word];
++    const uint b = data_a[word + 1u];
++    const uint c = data_a[word + 2u];
++    const uint exponent = (a >> shift) & 255u;
++    const uint shift_next = shift + 8u;
++    const uint lo = shift_32 ? b : ((a >> shift_next) | (b << (32u - shift_next)));
++    const uint hi = shift_32 ? c : ((b >> shift_next) | (c << (32u - shift_next)));
++    const float scale = uintBitsToFloat(exponent << 23u) * (1.0 / 64.0);
++    return (dot(mantissas(lo), x0) + dot(mantissas(hi), x1)) * scale;
++}
++
+ void main() {
+-    const uint n = gl_GlobalInvocationID.x;
+-    if (n >= p.N) {
++    // 4 Wave32s per workgroup compute 32 output rows (two 16-row strips).
++    // Inside each Wave32: lane & 3 selects 4 consecutive rows (2 rows/thread = 8 rows/wave),
++    // lane >> 2 selects all 8 K-blocks (kb = 0..7) in parallel for coalesced 144-byte reads.
++    const uint wg_x = gl_WorkGroupID.x;
++    const uint token = gl_WorkGroupID.y;
++    const uint lane = gl_LocalInvocationID.x;
++    const uint wave = gl_LocalInvocationID.y;
++
++    const uint tn = wg_x >> 1u;
++    const uint strip = ((wg_x & 1u) << 1u) | (wave >> 1u);
++    const uint r_in_4 = lane & 3u;
++    const uint kb = lane >> 2u;
++    const uint r0 = ((wave & 1u) << 3u) | r_in_4;
++    const uint n0 = (tn << 6u) + (strip << 4u) + r0;
++    const uint n1 = n0 + 4u;
++    if (n0 >= p.N) {
+         return;
+     }
+-    const uint row = n & 63u;
+-    const uint token = gl_WorkGroupID.y;
++
+     const uint b_base = q4_xdna2_batch_offset(p.stride_b2, p.stride_b3) + token * p.stride_b;
+     const uint d_base = q4_xdna2_batch_offset(p.stride_d2, p.stride_d3) + token * p.stride_d;
+ 
+-    // A native super-tile stores eight K blocks for each 16-row strip.
+-    uint row_byte = ((n >> 6u) * p.kt * 512u + (row >> 4u) * 128u + (row & 15u)) * 9u;
+-    float sum = 0.0;
+-    for (uint tk = 0u; tk < p.kt; ++tk, row_byte += 4608u) {
+-        [[unroll]] for (uint kb = 0u; kb < 8u; ++kb) {
+-            const uint addr = row_byte + kb * (16u * 9u);
+-            const uint word = addr >> 2u;
+-            const uint shift = (addr & 3u) * 8u;
+-            const uint a = data_a[word];
+-            const uint b = data_a[word + 1u];
+-            const uint c = data_a[word + 2u];
+-            const uint exponent = (a >> shift) & 255u;
+-            // Skip the exponent byte when aligning the two groups of signed mantissas.
+-            const uint shift_next = shift + 8u;
+-            const uint lo = shift_next == 32u ? b : (a >> shift_next) | (b << (32u - shift_next));
+-            const uint hi = shift_next == 32u ? c : (b >> shift_next) | (c << (32u - shift_next));
+-            const float scale = uintBitsToFloat(exponent << 23u) * (1.0 / 64.0);
+-            const uint k = 64u * tk + 8u * kb;
+-            const vec4 x0 = vec4(q4_xdna2_load_activation(b_base, k), q4_xdna2_load_activation(b_base, k + 1u),
+-                                 q4_xdna2_load_activation(b_base, k + 2u), q4_xdna2_load_activation(b_base, k + 3u));
+-            const vec4 x1 = vec4(q4_xdna2_load_activation(b_base, k + 4u), q4_xdna2_load_activation(b_base, k + 5u),
+-                                 q4_xdna2_load_activation(b_base, k + 6u), q4_xdna2_load_activation(b_base, k + 7u));
+-            sum = fma(dot(mantissas(lo), x0) + dot(mantissas(hi), x1), scale, sum);
++    const uint shift = r_in_4 << 3u;
++    const bool shift_32 = (r_in_4 == 3u);
++    // Byte address of row r0 in (tn, tk=0, strip, kb); row r1 = r0 + 4 is exactly +36 bytes (+9 words).
++    const uint addr0_init = ((tn * p.kt * 512u + strip * 128u + kb * 16u + r0) * 9u);
++    uint word0 = addr0_init >> 2u;
++    const uint tile_word_stride = 1152u; // 4608 bytes / 4
++
++    float sum0 = 0.0;
++    float sum1 = 0.0;
++    uint k = kb << 3u;
++    for (uint tk = 0u; tk < p.kt; ++tk, word0 += tile_word_stride, k += 64u) {
++        const vec4 x0 = vec4(q4_xdna2_load_activation(b_base, k), q4_xdna2_load_activation(b_base, k + 1u),
++                             q4_xdna2_load_activation(b_base, k + 2u), q4_xdna2_load_activation(b_base, k + 3u));
++        const vec4 x1 = vec4(q4_xdna2_load_activation(b_base, k + 4u), q4_xdna2_load_activation(b_base, k + 5u),
++                             q4_xdna2_load_activation(b_base, k + 6u), q4_xdna2_load_activation(b_base, k + 7u));
++        sum0 += bfp16_block_dot(word0, shift, shift_32, x0, x1);
++        sum1 += bfp16_block_dot(word0 + 9u, shift, shift_32, x0, x1);
++    }
++
++    sum0 += subgroupShuffleXor(sum0, 4u);
++    sum0 += subgroupShuffleXor(sum0, 8u);
++    sum0 += subgroupShuffleXor(sum0, 16u);
++
++    sum1 += subgroupShuffleXor(sum1, 4u);
++    sum1 += subgroupShuffleXor(sum1, 8u);
++    sum1 += subgroupShuffleXor(sum1, 16u);
++
++    if (lane < 4u) {
++        data_d[d_base + n0] = sum0;
++        if (n1 < p.N) {
++            data_d[d_base + n1] = sum1;
+         }
+     }
+-    data_d[d_base + n] = sum;
+ }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 2fa325858..1ac7a031c 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -889,6 +889,7 @@ void process_shaders() {
+     string_to_spv("mul_mat_mxfp4_xdna2_f32_f32", "mul_mat_mxfp4_xdna2.comp", {});
+     string_to_spv("pack_bfp16_xdna2", "pack_bfp16_xdna2.comp", {});
+     string_to_spv("check_finite_xdna2", "check_finite_xdna2.comp", {});
++    string_to_spv("copy_check_finite_xdna2", "copy_check_finite_xdna2.comp", {});
+ 
+     for (auto transpose : {false, true}) {
+         for (auto unroll : {false, true}) {
+-- 
+2.98.0
+

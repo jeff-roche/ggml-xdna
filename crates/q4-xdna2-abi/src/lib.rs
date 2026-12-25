@@ -134,6 +134,114 @@ pub const XDNA2_WEIGHT_MODE_Q4: u32 = 0;
 pub const XDNA2_WEIGHT_MODE_BFP16: u32 = 1;
 pub const XDNA2_WEIGHT_MODE_Q2: u32 = 2;
 pub const XDNA2_WEIGHT_MODE_Q4_V3: u32 = 3;
+pub const XDNA2_WEIGHT_MODE_MXFP4: u32 = 4;
+
+/// Compact `MXFP4_XDNA2` super-block geometry (64 rows x 256 columns, exact 4.250 bpw).
+pub const MXFP4_XDNA2_TILE_K: usize = 256;
+pub const MXFP4_XDNA2_HEADER_BYTES: usize = 512;
+pub const MXFP4_XDNA2_QWEIGHTS_BYTES: usize = 8192;
+pub const MXFP4_XDNA2_SUPERBLOCK_BYTES: usize = 8704;
+pub const MXFP4_XDNA2_CHUNK_BYTES: usize = 512;
+/// Equivalent bytes per 64x64 K-tile (`8704 / 4 = 2176`, exact 4.250 bpw).
+pub const MXFP4_XDNA2_TILE_BYTES: usize = 2176;
+
+/// Doubled OCP E2M1 values (`kvalues_mxfp4` in `llama.cpp`).
+pub const MXFP4_KVALUES: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// Exact bit-level match to `ggml_e8m0_to_fp32_half(e)`: returns `0.5 * 2^(e - 127) = 2^(e - 128)`.
+#[inline]
+pub const fn mxfp4_e8m0_to_fp32_half(e: u8) -> f32 {
+    let bits = if e < 2 {
+        0x0020_0000u32 << e
+    } else {
+        ((e - 1) as u32) << 23
+    };
+    f32::from_bits(bits)
+}
+
+/// Zero-overhead 64x256 `MXFP4_XDNA2` super-block for `GGML_TYPE_MXFP4` weights (8,704 bytes,
+/// 256-byte aligned, exact 4.250 bits/weight = 0% overhead vs GGUF `MXFP4`).
+///
+/// Layout:
+/// - `scales` (offset 0, 512 B): 8 K-groups of 32 columns x 64 rows, stored group-major as
+///   `[quarter (0..4)][sub_group (0..2)][row (0..64)]` (`scales[group * 64 + local_n]`).
+/// - `qweights` (offset 512, 8,192 B): 4 consecutive 64x64 K-quarters (`2,048 B` each),
+///   using the exact same inner 8x8 micro-block nibble order as `Q4Xdna2SuperBlock::qweights`
+///   (low nibble = even `in_k`, high nibble = odd `in_k`, storing the raw 4-bit E2M1 code `0..15`).
+#[repr(C, align(256))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mxfp4Xdna2SuperBlock {
+    pub scales: [u8; MXFP4_XDNA2_HEADER_BYTES],
+    pub qweights: [u8; MXFP4_XDNA2_QWEIGHTS_BYTES],
+}
+
+impl Mxfp4Xdna2SuperBlock {
+    pub const fn zeroed() -> Self {
+        Self {
+            scales: [0u8; MXFP4_XDNA2_HEADER_BYTES],
+            qweights: [0u8; MXFP4_XDNA2_QWEIGHTS_BYTES],
+        }
+    }
+
+    #[inline]
+    pub const fn scale_index(local_n: usize, group: usize) -> usize {
+        group * Q4_XDNA2_TILE_N + local_n
+    }
+
+    #[inline]
+    pub fn set_scale(&mut self, local_n: usize, group: usize, e: u8) {
+        debug_assert!(local_n < Q4_XDNA2_TILE_N && group < 8);
+        self.scales[Self::scale_index(local_n, group)] = e;
+    }
+
+    #[inline]
+    pub fn get_scale(&self, local_n: usize, group: usize) -> u8 {
+        debug_assert!(local_n < Q4_XDNA2_TILE_N && group < 8);
+        self.scales[Self::scale_index(local_n, group)]
+    }
+
+    #[inline]
+    pub fn set_q(&mut self, local_n: usize, local_k: usize, q: u8) {
+        debug_assert!(local_n < Q4_XDNA2_TILE_N && local_k < MXFP4_XDNA2_TILE_K && q < 16);
+        let quarter = local_k / Q4_XDNA2_TILE_K;
+        let q_k = local_k % Q4_XDNA2_TILE_K;
+        let byte_idx = quarter * Q4_XDNA2_QWEIGHTS_BYTES + qweight_byte_offset(local_n, q_k);
+        let q = q & 0x0F;
+        if (q_k & 1) == 0 {
+            self.qweights[byte_idx] = (self.qweights[byte_idx] & 0xF0) | q;
+        } else {
+            self.qweights[byte_idx] = (self.qweights[byte_idx] & 0x0F) | (q << 4);
+        }
+    }
+
+    #[inline]
+    pub fn get_q(&self, local_n: usize, local_k: usize) -> u8 {
+        debug_assert!(local_n < Q4_XDNA2_TILE_N && local_k < MXFP4_XDNA2_TILE_K);
+        let quarter = local_k / Q4_XDNA2_TILE_K;
+        let q_k = local_k % Q4_XDNA2_TILE_K;
+        let byte_idx = quarter * Q4_XDNA2_QWEIGHTS_BYTES + qweight_byte_offset(local_n, q_k);
+        let b = self.qweights[byte_idx];
+        if (q_k & 1) == 0 {
+            b & 0x0F
+        } else {
+            (b >> 4) & 0x0F
+        }
+    }
+
+    #[inline]
+    pub fn dequantize_elem(&self, local_n: usize, local_k: usize) -> f32 {
+        let q = self.get_q(local_n, local_k) as usize;
+        let e = self.get_scale(local_n, local_k / Q4_XDNA2_GROUP_SIZE);
+        f32::from(MXFP4_KVALUES[q]) * mxfp4_e8m0_to_fp32_half(e)
+    }
+}
+
+const _: () = {
+    assert!(size_of::<Mxfp4Xdna2SuperBlock>() == MXFP4_XDNA2_SUPERBLOCK_BYTES);
+    assert!(align_of::<Mxfp4Xdna2SuperBlock>() == Q4_XDNA2_TILE_ALIGN);
+    assert!(offset_of!(Mxfp4Xdna2SuperBlock, scales) == 0);
+    assert!(offset_of!(Mxfp4Xdna2SuperBlock, qweights) == MXFP4_XDNA2_HEADER_BYTES);
+};
 
 /// Compact `Q4_XDNA2` v3 super-block geometry (64 rows x 256 columns, exact 4.500 bpw).
 pub const Q4_XDNA2_V3_TILE_K: usize = 256;
@@ -354,6 +462,8 @@ pub const XDNA_VK_FLAG_BFP16_XDNA2: u32 = 1 << 2;
 pub const XDNA_VK_FLAG_Q2_XDNA2: u32 = 1 << 3;
 /// Flag bit 4: tensor weights are repacked into compact `Q4_XDNA2` v3 super-blocks (4.500 bpw).
 pub const XDNA_VK_FLAG_Q4_XDNA2_V3: u32 = 1 << 4;
+/// Flag bit 5: tensor weights are repacked into `MXFP4_XDNA2` super-blocks (4.250 bpw).
+pub const XDNA_VK_FLAG_MXFP4_XDNA2: u32 = 1 << 5;
 
 /// DMA payload for one 64-token by 64-activation block. Metadata is stored as
 /// binary16-rounded Q8_1 scales and scaled sums, widened to FP32 for AIE.
@@ -375,6 +485,10 @@ pub struct Q4Xdna2ActivationRow {
 
 pub const Q4_XDNA2_ACTIVATION_ROW_BYTES: usize = 80;
 const _: () = assert!(size_of::<Q4Xdna2ActivationRow>() == Q4_XDNA2_ACTIVATION_ROW_BYTES);
+
+/// Control `reserved[]` word index for `n_tiles_right` (per-column N stripes on
+/// the right `4×4` half `cols 4..7` in WP-25 Dual-`4×4` PDIs; `0` defaults to `n_tiles`).
+pub const Q4_XDNA2_CONTROL_RESERVED_N_TILES_RIGHT: usize = 2;
 
 /// Shape header at the start of the runtime GEMM activation BO.
 #[repr(C)]
@@ -545,7 +659,15 @@ pub struct XdnaGpuPackInfo {
     pub status_offset: u32,
     /// Watchdog mode (`0` = off, `1` = sampled, `2` = full).
     pub watchdog_mode: u32,
+    /// Non-zero when NPU outputs are written to `dst_staging` instead of `node->dst`.
+    pub dst_staged: u32,
+    /// Exported `dma-buf` fd for the NPU output staging BO (`-1` if unused or `dst_id` matches).
+    pub dst_dmabuf_fd: i32,
     pub _pad: u32,
+    /// Monotonic identifier of the current NPU output staging BO (`0` if unused).
+    pub dst_id: u64,
+    /// Total byte size of the NPU output staging BO (`0` if unused).
+    pub dst_bytes: u64,
 }
 
 impl XdnaVkSlabExport {
@@ -723,6 +845,48 @@ mod tests {
             let q = ((i * 5 + 3) % 16) as f32;
             let got = tile.dequantize_elem(row, 32 + i);
             assert_eq!(got, q * eff_scale + eff_min, "Q4_K mismatch at i={i}");
+        }
+    }
+
+    #[test]
+    fn test_mxfp4_superblock_layout_and_exact_bfp16_equivalence() {
+        assert_eq!(size_of::<Mxfp4Xdna2SuperBlock>(), 8704);
+        assert_eq!(align_of::<Mxfp4Xdna2SuperBlock>(), 256);
+        assert_eq!(offset_of!(Mxfp4Xdna2SuperBlock, scales), 0);
+        assert_eq!(offset_of!(Mxfp4Xdna2SuperBlock, qweights), 512);
+
+        let mut sb = Mxfp4Xdna2SuperBlock::zeroed();
+        for e in 0u8..=254 {
+            let row = usize::from(e) % 64;
+            let group = (usize::from(e) / 64) % 8;
+            sb.set_scale(row, group, e);
+            for q in 0u8..16 {
+                let col = group * 32 + usize::from(q);
+                sb.set_q(row, col, q);
+                let got = sb.dequantize_elem(row, col);
+                let expected =
+                    f32::from(MXFP4_KVALUES[usize::from(q)]) * mxfp4_e8m0_to_fp32_half(e);
+                assert_eq!(got.to_bits(), expected.to_bits(), "e={e} q={q}");
+
+                // Verify bit-exact equivalence to AIE2P bfp16ebs8 (m = 8 * kvalue, exp = e + 2)
+                // for every valid exponent 0 <= e <= 252.
+                if e <= 252 {
+                    let mantissa = 8i8 * MXFP4_KVALUES[usize::from(q)];
+                    let exp_bfp16 = u32::from(e) + 2;
+                    let step = f32::from_bits(if exp_bfp16 >= 7 {
+                        (exp_bfp16 - 6) << 23
+                    } else {
+                        // 2^(exp_bfp16 - 133): exp_bfp16=2 -> 2^-131, exp_bfp16=6 -> 2^-127
+                        1u32 << (23 - (7 - exp_bfp16))
+                    });
+                    let bfp_val = f32::from(mantissa) * step;
+                    assert_eq!(
+                        bfp_val.to_bits(),
+                        expected.to_bits(),
+                        "bfp16ebs8 mismatch for e={e} q={q}: got={bfp_val} exp={expected}"
+                    );
+                }
+            }
         }
     }
 }

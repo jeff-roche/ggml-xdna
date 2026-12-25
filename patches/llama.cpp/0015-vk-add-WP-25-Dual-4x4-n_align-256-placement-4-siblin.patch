@@ -1,0 +1,165 @@
+From cbf60e49f5ba4e7f4cbfd011813091051a174782 Mon Sep 17 00:00:00 2001
+From: Jeff Roche <jwroche44@gmail.com>
+Date: Fri, 25 Dec 2026 15:53:59 -0500
+Subject: [PATCH 15/15] vk: add WP-25 Dual-4x4 n_align=256 placement, 4-sibling
+ burst, and 1-Wave32 BFP16 GEMV
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 32 ++++++++++++++-----
+ .../mul_mat_vec_bfp16_xdna2.comp              | 16 +++++-----
+ 2 files changed, 32 insertions(+), 16 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 7cda6ca57..752251d1a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -79,6 +79,12 @@ static ggml_vk_xdna_supports_shape_fn ggml_vk_xdna_shape_policy() {
+     const auto policy = ggml_vk_xdna_proc("ggml_xdna_prefill_supports_weight_shape");
+     return reinterpret_cast<ggml_vk_xdna_supports_shape_fn>(policy ? policy : ggml_vk_xdna_proc("ggml_xdna_prefill_supports_shape"));
+ }
++
++static uint64_t ggml_vk_xdna_weight_n_align() {
++    const auto fn = reinterpret_cast<uint64_t (*)()>(ggml_vk_xdna_proc("ggml_xdna_weight_n_align"));
++    const uint64_t align = fn ? fn() : 512u;
++    return align == 256u ? 256u : 512u;
++}
+ #endif
+ 
+ static bool ggml_vk_should_repack_q4_xdna2(const vk_device & device, const ggml_tensor * tensor) {
+@@ -137,7 +143,8 @@ static bool ggml_vk_should_repack_mxfp4_xdna2(const vk_device & device, const gg
+     if (force_mxfp4 && strcmp(force_mxfp4, "1") == 0) {
+         return true;
+     }
+-    if (tensor->ne[1] % 512 != 0) {
++    const uint64_t n_align = ggml_vk_xdna_weight_n_align();
++    if (tensor->ne[1] < 512 || (uint64_t) tensor->ne[1] % n_align != 0) {
+         return false;
+     }
+     const auto supports = reinterpret_cast<ggml_vk_xdna_supports_shape_fn>(
+@@ -161,7 +168,8 @@ static bool ggml_vk_should_repack_q4v3_xdna2(const vk_device & device, const ggm
+     if (force_v3 && strcmp(force_v3, "1") == 0) {
+         return true;
+     }
+-    if (tensor->ne[1] % 512 != 0) {
++    const uint64_t n_align = ggml_vk_xdna_weight_n_align();
++    if (tensor->ne[1] < 512 || (uint64_t) tensor->ne[1] % n_align != 0) {
+         return false;
+     }
+     const auto supports = reinterpret_cast<ggml_vk_xdna_supports_shape_fn>(
+@@ -197,8 +205,9 @@ static bool ggml_vk_should_repack_q2_xdna2(const vk_device & device, const ggml_
+ 
+ static bool ggml_vk_should_repack_bfp16_xdna2(const vk_device & device, const ggml_tensor * tensor) {
+ #ifdef __linux__
++    const uint64_t n_align = ggml_vk_xdna_weight_n_align();
+     if (!ggml_vk_xdna_dense_weight(device, tensor) || !ggml_is_contiguous(tensor) ||
+-        tensor->ne[0] % Q4_XDNA2_TILE_K != 0 || tensor->ne[1] % 512 != 0 ||
++        tensor->ne[0] % Q4_XDNA2_TILE_K != 0 || tensor->ne[1] < 512 || (uint64_t) tensor->ne[1] % n_align != 0 ||
+         ggml_vk_bfp16_xdna2_alloc_size(tensor) > device->properties.limits.maxStorageBufferRange) {
+         return false;
+     }
+@@ -9973,7 +9982,7 @@ static void ggml_vk_mul_mat_xdna2(ggml_backend_vk_context * ctx, vk_context & su
+         vk_pipeline pipeline = q2 ? ctx->device->pipeline_mul_mat_vec_q2_xdna2[input_type] :
+             affine ? ctx->device->pipeline_mul_mat_vec_bfp16_xdna2[input_type] :
+                      ctx->device->pipeline_mul_mat_vec_q4_xdna2[input_type];
+-        const uint32_t rows_per_wg = (q2 || affine) ? 32u : 64u;
++        const uint32_t rows_per_wg = q2 ? 32u : (affine ? 8u : 64u);
+         ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+             { a_buf, b_buf, d_buf }, pc, { CEIL_DIV(N, rows_per_wg), M, batches });
+@@ -17034,8 +17043,10 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+     const auto min_weight_k_fn = reinterpret_cast<uint64_t (*)()>(ggml_vk_xdna_proc("ggml_xdna_min_weight_k"));
+     const uint64_t min_k = min_k_env ? std::strtoull(min_k_env, nullptr, 10)
+         : (min_weight_k_fn ? min_weight_k_fn() : 64);
++    const uint64_t n_align = ggml_vk_xdna_weight_n_align();
+     bool has_views = false;
+     bool has_compute_or_input = false;
++    bool has_loop_tensors = false;
+     for (int i = 0; i < count; ++i) {
+         ggml_tensor * tensor = tensors[i];
+         if (tensor->data || tensor->buffer) {
+@@ -17049,9 +17060,13 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+             has_views = true;
+             continue;
+         }
++        if (tensor->name[0] != '\0' && strstr(tensor->name, ".loop_") != nullptr) {
++            has_loop_tensors = true;
++        }
+         if (!ggml_vk_xdna_dense_weight(ctx->device, tensor) ||
+             (uint64_t) tensor->ne[0] < min_k || tensor->ne[0] % 64 != 0 ||
+-            tensor->ne[1] % 512 != 0 || !ggml_is_contiguous(tensor)) {
++            tensor->ne[1] < 512 || (uint64_t) tensor->ne[1] % n_align != 0 ||
++            !ggml_is_contiguous(tensor)) {
+             continue;
+         }
+         const uint64_t elements = ggml_nelements(tensor);
+@@ -17078,7 +17093,8 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+ 
+     const auto min_model_elems_fn = reinterpret_cast<uint64_t (*)()>(ggml_vk_xdna_proc("ggml_xdna_min_model_elems"));
+     const uint64_t total_eligible = histogram[0] + histogram[1] + histogram[2] + histogram[4] + histogram[5];
+-    if (total_eligible == 0 || (min_model_elems_fn && total_eligible < min_model_elems_fn())) {
++    const uint64_t effective_eligible = has_loop_tensors ? total_eligible * 2u : total_eligible;
++    if (total_eligible == 0 || (min_model_elems_fn && effective_eligible < min_model_elems_fn())) {
+         if (getenv("GGML_XDNA_TRACE") && total_eligible > 0) {
+             GGML_LOG_INFO("ggml_vulkan: XDNA auto-bypass small model (%llu < %llu eligible elements)\n",
+                 (unsigned long long) total_eligible, (unsigned long long) min_model_elems_fn());
+@@ -19666,7 +19682,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 continue;
+             }
+             int end = i + 1;
+-            for (int j = end; j < std::min(i + 20, graph->n_nodes) && end - i < 3; ++j) {
++            for (int j = end; j < std::min(i + 24, graph->n_nodes) && end - i < 4; ++j) {
+                 const auto * candidate = new_order[j];
+                 if (candidate->src[1] != first->src[1] || !xdna_projection(candidate)) {
+                     continue;
+@@ -19860,7 +19876,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 }
+                 int end = i + 1;
+                 if (prefill_group || prefill_prepacked) {
+-                    while (end < graph->n_nodes && end - i < 3 &&
++                    while (end < graph->n_nodes && end - i < 4 &&
+                            graph->nodes[end]->src[1] == node->src[1] && eligible(graph->nodes[end])) {
+                         ++end;
+                     }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_bfp16_xdna2.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_bfp16_xdna2.comp
+index 96496a5b2..416488434 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_bfp16_xdna2.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_bfp16_xdna2.comp
+@@ -3,7 +3,7 @@
+ #extension GL_EXT_control_flow_attributes : require
+ #extension GL_KHR_shader_subgroup_shuffle : require
+ 
+-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
++layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+ layout(binding = 0) readonly buffer A { uint data_a[]; };
+ layout(binding = 1) readonly buffer B { uint data_b[]; };
+ layout(binding = 2) writeonly buffer D { float data_d[]; };
+@@ -28,19 +28,19 @@ float bfp16_block_dot(uint word, uint shift, bool shift_32, vec4 x0, vec4 x1) {
+ }
+ 
+ void main() {
+-    // 4 Wave32s per workgroup compute 32 output rows (two 16-row strips).
+-    // Inside each Wave32: lane & 3 selects 4 consecutive rows (2 rows/thread = 8 rows/wave),
+-    // lane >> 2 selects all 8 K-blocks (kb = 0..7) in parallel for coalesced 144-byte reads.
++    // 1 Wave32 per workgroup computes 8 output rows (half of a 16-row strip) so every
++    // N % 256 == 0 width launches an exact multiple of 32 workgroups (zero tail waves).
++    // Inside the Wave32: lane & 3 selects 4 consecutive rows (2 rows/thread = 8 rows/wave),
++    // lane >> 2 selects all 8 K-blocks (kb = 0..7) in parallel for coalesced reads.
+     const uint wg_x = gl_WorkGroupID.x;
+     const uint token = gl_WorkGroupID.y;
+     const uint lane = gl_LocalInvocationID.x;
+-    const uint wave = gl_LocalInvocationID.y;
+ 
+-    const uint tn = wg_x >> 1u;
+-    const uint strip = ((wg_x & 1u) << 1u) | (wave >> 1u);
++    const uint tn = wg_x >> 3u;
++    const uint strip = (wg_x >> 1u) & 3u;
+     const uint r_in_4 = lane & 3u;
+     const uint kb = lane >> 2u;
+-    const uint r0 = ((wave & 1u) << 3u) | r_in_4;
++    const uint r0 = ((wg_x & 1u) << 3u) | r_in_4;
+     const uint n0 = (tn << 6u) + (strip << 4u) + r0;
+     const uint n1 = n0 + 4u;
+     if (n0 >= p.N) {
+-- 
+2.98.0
+

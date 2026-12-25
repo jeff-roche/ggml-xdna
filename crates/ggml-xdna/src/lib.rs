@@ -40,7 +40,22 @@ static XDNA_GUID: sys::ggml_guid = [
 struct XdnaGlobalState {
     device: Option<Arc<XdnaDevice>>,
     min_prefill_tokens: i64,
+    min_prefill_tokens_explicit: bool,
     min_mac_threshold: i64,
+}
+
+pub(crate) const DEFAULT_MOE_MIN_PREFILL_TOKENS: i64 = 128;
+
+impl XdnaGlobalState {
+    pub(crate) fn effective_min_prefill_tokens(&self, is_moe_graph: bool) -> i64 {
+        if self.min_prefill_tokens_explicit {
+            self.min_prefill_tokens
+        } else if is_moe_graph {
+            self.min_prefill_tokens.max(DEFAULT_MOE_MIN_PREFILL_TOKENS)
+        } else {
+            self.min_prefill_tokens
+        }
+    }
 }
 
 unsafe impl Send for XdnaGlobalState {}
@@ -50,10 +65,11 @@ fn global_state() -> &'static XdnaGlobalState {
     static STATE: OnceLock<XdnaGlobalState> = OnceLock::new();
     STATE.get_or_init(|| {
         let device = XdnaDevice::open_default().ok().map(Arc::new);
-        let min_prefill_tokens = std::env::var("GGML_XDNA_MIN_TOKENS")
+        let parsed_min_tokens = std::env::var("GGML_XDNA_MIN_TOKENS")
             .ok()
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(32);
+            .and_then(|v| v.parse::<i64>().ok());
+        let min_prefill_tokens_explicit = parsed_min_tokens.is_some();
+        let min_prefill_tokens = parsed_min_tokens.unwrap_or(32);
         let min_mac_threshold = std::env::var("GGML_XDNA_MIN_MACS")
             .ok()
             .and_then(|v| v.parse::<i64>().ok())
@@ -61,6 +77,7 @@ fn global_state() -> &'static XdnaGlobalState {
         XdnaGlobalState {
             device,
             min_prefill_tokens,
+            min_prefill_tokens_explicit,
             min_mac_threshold,
         }
     })
@@ -417,6 +434,9 @@ unsafe extern "C" fn xdna_get_proc_address(
         b"ggml_xdna_prefill_supports_q4v3_weight_shape" => {
             native_prefill::supports_q4v3_weight_shape as *mut c_void
         }
+        b"ggml_xdna_prefill_supports_mxfp4_weight_shape" => {
+            native_prefill::supports_mxfp4_weight_shape as *mut c_void
+        }
         b"ggml_xdna_prefill_supports" => native_prefill::supports as *mut c_void,
         b"ggml_xdna_prefill_supports_shape" => native_prefill::supports_shape as *mut c_void,
         b"ggml_xdna_prefill_supports_bfp16_weight_shape" => {
@@ -432,6 +452,9 @@ unsafe extern "C" fn xdna_get_proc_address(
             native_prefill::run_group_prepacked as *mut c_void
         }
         b"ggml_xdna_min_model_elems" => native_prefill::min_model_elems as *mut c_void,
+        b"ggml_xdna_min_weight_elems" => native_prefill::min_weight_elems as *mut c_void,
+        b"ggml_xdna_min_weight_k" => native_prefill::min_weight_k as *mut c_void,
+        b"ggml_xdna_weight_n_align" => native_prefill::weight_n_align as *mut c_void,
         b"ggml_xdna_prefill_run_rms_group" => native_prefill::run_rms_group as *mut c_void,
         b"ggml_xdna_prefill_supports_rms_width" => {
             native_prefill::supports_rms_width as *mut c_void
@@ -492,5 +515,31 @@ pub extern "C" fn ggml_backend_score() -> c_int {
         1
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moe_min_prefill_tokens_defaults_to_128_and_honors_explicit_override() {
+        let default_state = XdnaGlobalState {
+            device: None,
+            min_prefill_tokens: 32,
+            min_prefill_tokens_explicit: false,
+            min_mac_threshold: 32768,
+        };
+        assert_eq!(default_state.effective_min_prefill_tokens(false), 32);
+        assert_eq!(default_state.effective_min_prefill_tokens(true), 128);
+
+        let override_state = XdnaGlobalState {
+            device: None,
+            min_prefill_tokens: 64,
+            min_prefill_tokens_explicit: true,
+            min_mac_threshold: 32768,
+        };
+        assert_eq!(override_state.effective_min_prefill_tokens(false), 64);
+        assert_eq!(override_state.effective_min_prefill_tokens(true), 64);
     }
 }
