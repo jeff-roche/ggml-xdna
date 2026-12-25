@@ -7,16 +7,16 @@ Use an AMD Ryzen AI system with a 4×8 XDNA 2 array, a Linux kernel with the in-
 
 ## System-wide install
 
-Download the [v0.8.0 Linux archive](https://github.com/jeff-roche/ggml-xdna/releases/download/v0.8.0/ggml-xdna-v0.8.0-linux-x86_64.tar.gz) and its [`SHA256SUMS`](https://github.com/jeff-roche/ggml-xdna/releases/download/v0.8.0/SHA256SUMS). From the download directory:
+Download the [v0.9.0 Linux archive](https://github.com/jeff-roche/ggml-xdna/releases/download/v0.9.0/ggml-xdna-v0.9.0-linux-x86_64.tar.gz) and its [`SHA256SUMS`](https://github.com/jeff-roche/ggml-xdna/releases/download/v0.9.0/SHA256SUMS). From the download directory:
 
 ```sh
 sha256sum -c SHA256SUMS
-tar -xf ggml-xdna-v0.8.0-linux-x86_64.tar.gz
-sudo env PREFIX=/usr/local ./ggml-xdna-v0.8.0-linux-x86_64/install.sh
+tar -xf ggml-xdna-v0.9.0-linux-x86_64.tar.gz
+sudo env PREFIX=/usr/local ./ggml-xdna-v0.9.0-linux-x86_64/install.sh
 /usr/local/bin/xdna-ctl doctor
 ```
 
-The installer verifies the internal payload and both catalog manifests. `xdna-ctl doctor` should report `wp08-m256-runtime (Q4_K/Q4_0)` and `bfp16-4x8 (Q8_0)` as SHA-256 verified, followed by `Auto-PDI readiness: ready for Q4_K/Q4_0 and Q8_0`. The executables find both under `share/ggml-xdna/kernels/` relative to their installation prefix.
+The installer verifies the internal payload and all three bundled catalog manifests. `xdna-ctl doctor` should report `q4v3-4x8-v4-m512 (Q4_K)`, `q4-4x8-v4-m512 (Q4_0)`, and `bfp16-4x8-v4-m512 (Q8_0)` as SHA-256 verified, followed by `Auto-PDI readiness: ready for Q4_K, Q4_0, and Q8_0`. The executables find all three under `share/ggml-xdna/kernels/` relative to their installation prefix.
 
 If you are switching from a user-only install, run its `"$HOME/.local/share/ggml-xdna/uninstall.sh"` first so an older copy does not take precedence on your `PATH`.
 

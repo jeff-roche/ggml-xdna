@@ -38,10 +38,10 @@ jobs:
           git config --system --add safe.directory "$GITHUB_WORKSPACE"
           git config --system --add safe.directory "$GITHUB_WORKSPACE/third_party/llama.cpp"
           bash scripts/check-patches.sh
-      - name: Verify both release catalogs and compile on glibc 2.39
+      - name: Verify release catalogs and compile on glibc 2.39
         run: |
-          for catalog in wp08-m256-runtime bfp16-4x8; do
-            bash scripts/fetch-kernels.sh "$RUNNER_TEMP/kernels/$catalog" "$catalog"
+          bash scripts/build-v4-catalogs.sh "$RUNNER_TEMP/kernels" q4v3-4x8-v4-m512 q4-4x8-v4-m512 bfp16-4x8-v4-m512
+          for catalog in q4v3-4x8-v4-m512 q4-4x8-v4-m512 bfp16-4x8-v4-m512; do
             (cd "$RUNNER_TEMP/kernels/$catalog" && sha256sum --check "$GITHUB_WORKSPACE/assets/kernels/$catalog/SHA256SUMS")
           done
           bash scripts/build-release.sh
@@ -61,7 +61,7 @@ jobs:
         if: github.ref_type == 'tag' && (github.event_name == 'push' || !inputs.dry_run)
         with:
           generate_release_notes: true
-          body_path: ${{ github.ref_name == 'v0.8.0' && 'docs/RELEASE-NOTES-v0.8.0.md' || '' }}
+          body_path: ${{ github.ref_name == 'v0.9.0' && 'docs/RELEASE-NOTES-v0.9.0.md' || (github.ref_name == 'v0.8.0' && 'docs/RELEASE-NOTES-v0.8.0.md' || '') }}
           fail_on_unmatched_files: true
           files: |
             dist/ggml-xdna-*.tar.gz

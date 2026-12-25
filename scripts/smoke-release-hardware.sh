@@ -28,7 +28,7 @@ clean=(env -i PATH="$PATH" HOME="$HOME")
 "${clean[@]}" "$prefix/bin/xdna-ctl" status | tee "$logs/status-before.log"
 grep -qx 'Power mode: TURBO (4)' "$logs/status-before.log"
 "${clean[@]}" "$prefix/bin/xdna-ctl" doctor | tee "$logs/doctor.log"
-grep -qx 'Auto-PDI readiness: ready for Q4_K/Q4_0 and Q8_0' "$logs/doctor.log"
+grep -qx 'Auto-PDI readiness: ready for Q4_K, Q4_0, and Q8_0' "$logs/doctor.log"
 
 compile_dispatch_trace "$logs/trace.so"
 
@@ -52,8 +52,12 @@ PY
     [[ $(realpath -e -- "$selected") == "$prefix/share/ggml-xdna/kernels/$catalog" ]]
 }
 
-smoke_model wp08-m256-runtime "$q4"
-smoke_model bfp16-4x8 "$q8"
+smoke_model q4v3-4x8-v4-m512 "$q4"
+smoke_model bfp16-4x8-v4-m512 "$q8"
+if [[ -n ${Q4_0_MODEL:-} ]]; then
+    [[ -f $Q4_0_MODEL ]] || { echo "Q4_0_MODEL not found: $Q4_0_MODEL" >&2; exit 2; }
+    smoke_model q4-4x8-v4-m512 "$Q4_0_MODEL"
+fi
 "${clean[@]}" "$prefix/bin/xdna-ctl" status | tee "$logs/status-after.log"
 grep -qx 'Power mode: TURBO (4)' "$logs/status-after.log"
 "$prefix/share/ggml-xdna/uninstall.sh"
