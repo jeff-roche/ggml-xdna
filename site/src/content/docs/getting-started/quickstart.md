@@ -12,9 +12,13 @@ xdna-ctl model list
 xdna-ctl model show Qwen_Qwen3-14B-Q4_K_M.gguf
 xdna-ctl model run Qwen_Qwen3-14B-Q4_K_M.gguf -- -p "Summarize this document."
 xdna-ctl model serve Qwen_Qwen3-14B-Q4_K_M.gguf -- --alias local-model
+xdna-ctl model bench Qwen_Qwen3-14B-Q4_K_M.gguf
+xdna-ctl bench Qwen_Qwen3-14B-Q4_K_M.gguf --compare --trace -- -r 1 --no-warmup
 ```
 
-Use a path shown by `model list`, an absolute path, or a path beginning with `./` or `../`. For split GGUFs, pass the first shard. `run` and `serve` use the bundled llama.cpp tools with Vulkan and the recommended prefill batch settings. The server binds to `127.0.0.1` unless you override it. Additional flags are passed through to the underlying executable.
+Use a path shown by `model list`, an absolute path, or a path beginning with `./` or `../`. For split GGUFs, pass the first shard. `run`, `serve`, and `bench` use the bundled llama.cpp tools with Vulkan and the recommended prefill batch settings (`-dev Vulkan0 -ngl 99 -b 512 -ub 512`). The server binds to `127.0.0.1` unless you override it. Additional flags are passed through to the underlying executable.
+
+`xdna-ctl model bench` (or the top-level `xdna-ctl bench` alias) defaults to `-p 512,2048 -n 128`. Add `--compare` to run matched same-build stock Vulkan vs. XDNA hybrid benchmarks with throughput and AMDGPU hwmon PPT `J/token` deltas, `--energy` to sample PPT power on a single run, `--trace` to report catalog selection, NPU dispatches/warnings, and peak PRIME / PSS memory, or `--markdown` / `--json` for report-ready output.
 
 For Bash autocomplete, add this line to `~/.bashrc`:
 

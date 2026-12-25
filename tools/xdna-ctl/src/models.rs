@@ -1,3 +1,4 @@
+use crate::bench;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -13,6 +14,7 @@ Usage: xdna-ctl model <command>
   show <model>                   Show a GGUF's path and size
   run <model> [llama-cli args]   Run a model with the bundled llama-cli
   serve <model> [server args]    Serve a model on localhost with llama-server
+  bench <model> [options]        Benchmark a model (or --compare stock vs. hybrid)
 
 Set GGML_XDNA_MODELS_DIR to choose the inventory (default: ~/.cache/ggml-xdna/models).
 A model is a path from the inventory list, an absolute path, or a path starting with ./ or ../.";
@@ -24,6 +26,7 @@ pub(crate) enum Action<'a> {
     Show(&'a OsStr),
     Run(&'a OsStr, &'a [OsString]),
     Serve(&'a OsStr, &'a [OsString]),
+    Bench(bench::CommandAction<'a>),
 }
 
 pub(crate) fn parse(args: &[OsString]) -> Result<Action<'_>, &'static str> {
@@ -37,6 +40,7 @@ pub(crate) fn parse(args: &[OsString]) -> Result<Action<'_>, &'static str> {
         [command, model] if command == "show" => Ok(Action::Show(model)),
         [command, model, args @ ..] if command == "run" => Ok(Action::Run(model, args)),
         [command, model, args @ ..] if command == "serve" => Ok(Action::Serve(model, args)),
+        [command, args @ ..] if command == "bench" => bench::parse(args).map(Action::Bench),
         _ => Err("Invalid model command. See 'xdna-ctl model --help'."),
     }
 }
@@ -64,7 +68,7 @@ fn model_path(model: &OsStr) -> io::Result<PathBuf> {
     Ok(inventory_dir()?.join(path))
 }
 
-fn model_file(model: &OsStr) -> io::Result<(PathBuf, u64)> {
+pub(crate) fn model_file(model: &OsStr) -> io::Result<(PathBuf, u64)> {
     let path = model_path(model)?;
     let meta = fs::metadata(&path).map_err(|err| {
         io::Error::new(err.kind(), format!("Cannot open {}: {err}", path.display()))
@@ -127,13 +131,17 @@ fn list(print0: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn launch(tool: &str, model: &OsStr, args: &[OsString]) -> io::Result<()> {
-    let (path, _) = model_file(model)?;
-    let executable = env::current_exe()
+pub(crate) fn resolve_tool(tool: &str) -> PathBuf {
+    env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(|dir| dir.join(tool)))
         .filter(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from(tool));
+        .unwrap_or_else(|| PathBuf::from(tool))
+}
+
+fn launch(tool: &str, model: &OsStr, args: &[OsString]) -> io::Result<()> {
+    let (path, _) = model_file(model)?;
+    let executable = resolve_tool(tool);
     let args = match args {
         [separator, rest @ ..] if separator == "--" => rest,
         _ => args,
@@ -184,6 +192,7 @@ pub(crate) fn execute(action: Action<'_>) -> io::Result<()> {
         }
         Action::Run(model, args) => launch("llama-cli", model, args),
         Action::Serve(model, args) => launch("llama-server", model, args),
+        Action::Bench(bench_action) => bench::execute(bench_action),
     }
 }
 
@@ -206,5 +215,32 @@ mod tests {
             Ok(Action::List { print0: true })
         );
         assert!(parse(&["serve".into()]).is_err());
+    }
+
+    #[test]
+    fn parses_model_bench_subcommand() {
+        let args = [
+            "bench".into(),
+            "gemma-4-E2B-it-Q4_K_M.gguf".into(),
+            "--compare".into(),
+            "--".into(),
+            "-r".into(),
+            "1".into(),
+        ];
+        assert_eq!(
+            parse(&args),
+            Ok(Action::Bench(bench::CommandAction::Run(bench::Options {
+                model: OsStr::new("gemma-4-E2B-it-Q4_K_M.gguf"),
+                compare: true,
+                energy: false,
+                trace: false,
+                format: bench::OutputFormat::Auto,
+                extra_args: vec![OsStr::new("-r"), OsStr::new("1")],
+            })))
+        );
+        assert_eq!(
+            parse(&["bench".into(), "--help".into()]),
+            Ok(Action::Bench(bench::CommandAction::Help))
+        );
     }
 }
