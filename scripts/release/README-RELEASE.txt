@@ -1,19 +1,20 @@
 ggml-xdna @VERSION@ for Linux x86_64
 
 Install to /usr/local from this verified, extracted release: sudo -- ./install.sh
+Upgrade an existing prefix in place: sudo env PREFIX=/usr/local ./install.sh --upgrade
 For a user-only install, run PREFIX="$HOME/.local" ./install.sh instead.
 Check the system installation: /usr/local/bin/xdna-ctl doctor
-Run: /usr/local/bin/llama-cli -dev Vulkan0 -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0 -m model.gguf
-
-List, benchmark, and launch local GGUF files with xdna-ctl model --help or xdna-ctl bench --help:
+Run, serve (--jinja default), or benchmark local GGUFs or Hugging Face repos:
+    xdna-ctl run model.gguf
+    xdna-ctl serve -hf <repo>[:quant]
     xdna-ctl bench model.gguf --compare --energy --trace
-To enable Bash completion, add this to ~/.bashrc:
-    source <(xdna-ctl completions bash)
+To enable shell completions (bash, zsh, or fish):
+    xdna-ctl completions <bash|zsh|fish>
 
-Check for a newer stable CLI: xdna-ctl update --check
-Update just xdna-ctl system-wide: sudo -- /usr/local/bin/xdna-ctl update
+Check for a newer stable release: xdna-ctl update --check
+Atomically upgrade the full bundle (binaries, libraries, kernels, receipt):
+    sudo -- /usr/local/bin/xdna-ctl update
 For a user-only install, run xdna-ctl update without sudo.
-Install a new release archive to upgrade llama.cpp, libraries, or kernels.
 
 The loader auto-selects bundled Dual-4x4 v4-m512 catalogs (n_align = 256,
 8-channel activation DMA) for Q4_K (q4v3-dual4x4-v4-m512), Q4_0
