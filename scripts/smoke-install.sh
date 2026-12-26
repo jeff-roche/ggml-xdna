@@ -25,9 +25,27 @@ done
 version=${name#ggml-xdna-}
 version=${version%-linux-x86_64.tar.gz}
 test "$("$prefix/bin/xdna-ctl" --version)" = "xdna-ctl $version"
+
+# Without --upgrade, reinstalling into an occupied prefix must fail cleanly.
+if PREFIX="$prefix" "$source/install.sh" 2>/dev/null; then
+    echo "Expected install.sh without --upgrade to refuse overwriting existing installation" >&2
+    exit 1
+fi
+
+# Simulate an obsolete catalog entry in the existing receipt and confirm --upgrade removes it cleanly.
+legacy_dir="$kernels/legacy-smoke-catalog"
+mkdir -p "$legacy_dir"
+printf 'obsolete\n' > "$legacy_dir/obsolete.bin"
+legacy_sum=$(cd "$prefix" && sha256sum "share/ggml-xdna/kernels/legacy-smoke-catalog/obsolete.bin")
+printf '%s\n' "$legacy_sum" >> "$prefix/share/ggml-xdna/installed-files.sha256"
+
+PREFIX="$prefix" "$source/install.sh" --upgrade
+test ! -e "$legacy_dir"
+(cd "$prefix" && sha256sum --check --status share/ggml-xdna/installed-files.sha256)
+test "$("$prefix/bin/xdna-ctl" --version)" = "xdna-ctl $version"
+
+# Uninstall must remove all binaries, libraries, catalogs, and empty directories.
 "$prefix/share/ggml-xdna/uninstall.sh"
 test ! -e "$prefix/bin/llama-cli"
 test ! -e "$prefix/lib/libggml-xdna.so"
-for catalog in q4v3-4x8-v4-m512 q4-4x8-v4-m512 bfp16-4x8-v4-m512 q4v3-dual4x4-v4-m512 q4-dual4x4-v4-m512 bfp16-dual4x4-v4-m512 mxfp4-dual4x4-v4-m512; do
-    test ! -e "$kernels/$catalog"
-done
+test ! -e "$prefix/share/ggml-xdna"

@@ -8,7 +8,81 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      vulkan: ${{ steps.filter.outputs.vulkan }}
+      kernels: ${{ steps.filter.outputs.kernels }}
+      smoke_install: ${{ steps.filter.outputs.smoke_install }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - name: Check whitespace and Vulkan patch series
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            git diff --check "origin/${{ github.base_ref }}...HEAD"
+          else
+            git diff --check HEAD^1 HEAD || true
+          fi
+          bash scripts/check-patches.sh
+      - id: filter
+        name: Detect affected CI jobs
+        run: |
+          rust=false
+          vulkan=false
+          kernels=false
+
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            base="origin/${{ github.base_ref }}"
+            changed=$(git diff --name-only "$base...HEAD")
+          else
+            before="${{ github.event.before }}"
+            if [[ -z "$before" || "$before" == "0000000000000000000000000000000000000000" ]]; then
+              rust=true
+              vulkan=true
+              kernels=true
+              changed=""
+            else
+              changed=$(git diff --name-only "$before..${{ github.sha }}" || { echo "__ALL__"; })
+            fi
+          fi
+
+          if [[ "$changed" == "__ALL__" ]]; then
+            rust=true
+            vulkan=true
+            kernels=true
+          elif [[ -n "$changed" ]]; then
+            echo "Changed files:"
+            echo "$changed"
+            while IFS= read -r file; do
+              [[ -n "$file" ]] || continue
+              if [[ "$file" =~ ^(Cargo\.(toml|lock)|crates/|tools/|assets/kernels/|\.github/workflows/ci\.yml)$ || "$file" =~ ^(crates/|tools/|assets/kernels/) ]]; then
+                rust=true
+              fi
+              if [[ "$file" =~ ^(Cargo\.(toml|lock)|scripts/(build-release|check-patches|package-release|smoke-install)\.sh|LICENSE-(MIT|APACHE)|\.github/workflows/ci\.yml)$ || "$file" =~ ^(crates/|tools/xdna-ctl/|patches/|third_party/llama\.cpp|scripts/release/|assets/kernels/) ]]; then
+                vulkan=true
+                kernels=true
+              fi
+              if [[ "$file" =~ ^(kernels/|assets/kernels/|scripts/build-v4-catalogs\.sh) ]]; then
+                kernels=true
+              fi
+            done <<< "$changed"
+          fi
+
+          {
+            echo "rust=$rust"
+            echo "vulkan=$vulkan"
+            echo "kernels=$kernels"
+            echo "smoke_install=$vulkan"
+          } >> "$GITHUB_OUTPUT"
+          echo "Selected jobs: rust=$rust vulkan=$vulkan kernels=$kernels smoke_install=$vulkan"
+
   rust:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -19,7 +93,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+
   vulkan:
+    needs: changes
+    if: needs.changes.outputs.vulkan == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -27,13 +104,18 @@ jobs:
           submodules: recursive
           fetch-depth: 0
       - run: |
-          git diff --check HEAD^1 HEAD
-          bash scripts/check-patches.sh
-      - run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build libclang-dev pkg-config libvulkan-dev glslc libssl-dev zlib1g-dev
       - run: rustup toolchain install stable --profile minimal
       - run: bash scripts/build-release.sh
+      - name: Archive Vulkan build outputs (preserving symlinks)
+        run: tar -cf "$RUNNER_TEMP/vulkan-build.tar" build/release-llama/bin target/release/libggml_xdna.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vulkan-build
+          path: ${{ runner.temp }}/vulkan-build.tar
+          retention-days: 1
+
   docs:
     runs-on: ubuntu-24.04
     steps:
@@ -45,7 +127,10 @@ jobs:
           cache-dependency-path: site/package-lock.json
       - run: npm ci && npm run build
         working-directory: site
+
   kernel-checksums:
+    needs: changes
+    if: needs.changes.outputs.kernels == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -56,4 +141,58 @@ jobs:
           bash scripts/build-v4-catalogs.sh "$RUNNER_TEMP/kernels" "${catalogs[@]}"
           for catalog in "${catalogs[@]}"; do
             (cd "$RUNNER_TEMP/kernels/$catalog" && sha256sum --check "$GITHUB_WORKSPACE/assets/kernels/$catalog/SHA256SUMS")
+          done
+      - name: Archive verified kernels
+        run: tar -C "$RUNNER_TEMP" -cf "$RUNNER_TEMP/kernels.tar" kernels
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-kernels
+          path: ${{ runner.temp }}/kernels.tar
+          retention-days: 1
+
+  smoke-install:
+    needs: [changes, vulkan, kernel-checksums]
+    if: needs.changes.outputs.smoke_install == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - run: sudo apt-get update && sudo apt-get install -y patchelf libclang-dev pkg-config libvulkan-dev glslc
+      - run: rustup toolchain install stable --profile minimal
+      - uses: actions/download-artifact@v4
+        with:
+          name: vulkan-build
+          path: ${{ runner.temp }}/artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-kernels
+          path: ${{ runner.temp }}/artifacts
+      - name: Package synthetic CI release and run smoke-install
+        run: |
+          tar -xf "$RUNNER_TEMP/artifacts/vulkan-build.tar"
+          tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/artifacts/kernels.tar"
+          XDNA_KERNEL_ROOT="$RUNNER_TEMP/kernels" bash scripts/package-release.sh v0.0.0-ci
+          (cd dist && sha256sum --check SHA256SUMS)
+          bash scripts/smoke-install.sh dist/ggml-xdna-v0.0.0-ci-linux-x86_64.tar.gz
+
+  ci-gate:
+    needs: [changes, rust, vulkan, docs, kernel-checksums, smoke-install]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify required CI results
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          RUST: ${{ needs.rust.result }}
+          VULKAN: ${{ needs.vulkan.result }}
+          DOCS: ${{ needs.docs.result }}
+          KERNELS: ${{ needs.kernel-checksums.result }}
+          SMOKE: ${{ needs.smoke-install.result }}
+        run: |
+          echo "Results: changes=$CHANGES rust=$RUST vulkan=$VULKAN docs=$DOCS kernels=$KERNELS smoke=$SMOKE"
+          [[ "$CHANGES" == "success" ]] || exit 1
+          [[ "$DOCS" == "success" ]] || exit 1
+          for res in "$RUST" "$VULKAN" "$KERNELS" "$SMOKE"; do
+            [[ "$res" == "success" || "$res" == "skipped" ]] || exit 1
           done
