@@ -10,23 +10,117 @@ use std::process::Command;
 const USAGE: &str = "\
 Usage: xdna-ctl model <command>
 
-  list [--print0]                List GGUF files and their sizes (or NUL-separated paths)
-  show <model>                   Show a GGUF's path and size
-  run <model> [llama-cli args]   Run a model with the bundled llama-cli
-  serve <model> [server args]    Serve a model on localhost with llama-server
-  bench <model> [options]        Benchmark a model (or --compare stock vs. hybrid)
+  list [--print0]                       List GGUF files and their sizes (or NUL-separated paths)
+  show <model>                          Show a GGUF's path and size
+  run <model|-hf repo[:q]> [args]       Run a model with the bundled llama-cli
+  serve <model|-hf repo[:q]> [args]     Serve a model on localhost with llama-server (--jinja enabled)
+  bench <model|-hf repo[:q]> [options]  Benchmark a model (or --compare stock vs. hybrid)
 
+Top-level shortcuts 'xdna-ctl run', 'xdna-ctl serve', and 'xdna-ctl bench' are also available.
 Set GGML_XDNA_MODELS_DIR to choose the inventory (default: ~/.cache/ggml-xdna/models).
-A model is a path from the inventory list, an absolute path, or a path starting with ./ or ../.";
+A local model is a path from the inventory list, an absolute path, or a path starting with ./ or ../.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModelSource<'a> {
+    Local(&'a OsStr),
+    HuggingFace(&'a OsStr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResolvedModelTarget {
+    Local(PathBuf),
+    HuggingFace(OsString),
+}
+
+impl ResolvedModelTarget {
+    pub(crate) fn as_display_path(&self) -> &Path {
+        match self {
+            Self::Local(path) => path.as_path(),
+            Self::HuggingFace(spec) => Path::new(spec),
+        }
+    }
+
+    pub(crate) fn push_args(&self, args: &mut Vec<OsString>) {
+        match self {
+            Self::Local(path) => {
+                args.push(OsString::from("-m"));
+                args.push(path.as_os_str().to_os_string());
+            }
+            Self::HuggingFace(spec) => {
+                args.push(OsString::from("-hf"));
+                args.push(spec.clone());
+            }
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Action<'a> {
     Help,
     List { print0: bool },
     Show(&'a OsStr),
-    Run(&'a OsStr, &'a [OsString]),
-    Serve(&'a OsStr, &'a [OsString]),
+    Run(ModelSource<'a>, &'a [OsString]),
+    Serve(ModelSource<'a>, &'a [OsString]),
     Bench(bench::CommandAction<'a>),
+}
+
+pub(crate) fn parse_hf_flag(arg: &OsStr) -> Option<Option<&OsStr>> {
+    let bytes = arg.as_encoded_bytes();
+    if bytes == b"-hf" || bytes == b"-hfr" || bytes == b"--hf-repo" {
+        return Some(None);
+    }
+    for prefix in [
+        b"-hf=".as_slice(),
+        b"-hfr=".as_slice(),
+        b"--hf-repo=".as_slice(),
+    ] {
+        if let Some(rest) = bytes.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                // Safety: rest comes from a valid suffix starting right after ASCII '='.
+                let spec = unsafe { OsStr::from_encoded_bytes_unchecked(rest) };
+                return Some(Some(spec));
+            }
+        }
+    }
+    None
+}
+
+fn parse_launch_target(
+    args: &[OsString],
+) -> Result<Option<(ModelSource<'_>, &[OsString])>, &'static str> {
+    match args {
+        [] => Err("Missing model. Pass a local .gguf path or '-hf <repo>[:quant]'."),
+        [flag] if flag == "--help" || flag == "-h" => Ok(None),
+        [flag, spec, rest @ ..] if parse_hf_flag(flag) == Some(None) => {
+            if spec.is_empty() {
+                return Err("Missing repository spec after -hf.");
+            }
+            Ok(Some((ModelSource::HuggingFace(spec.as_os_str()), rest)))
+        }
+        [flag, rest @ ..] => {
+            if let Some(Some(spec)) = parse_hf_flag(flag) {
+                return Ok(Some((ModelSource::HuggingFace(spec), rest)));
+            }
+            if flag == "-hf" || flag == "-hfr" || flag == "--hf-repo" {
+                return Err("Missing repository spec after -hf.");
+            }
+            Ok(Some((ModelSource::Local(flag.as_os_str()), rest)))
+        }
+    }
+}
+
+pub(crate) fn parse_run(args: &[OsString]) -> Result<Action<'_>, &'static str> {
+    Ok(match parse_launch_target(args)? {
+        None => Action::Help,
+        Some((source, rest)) => Action::Run(source, rest),
+    })
+}
+
+pub(crate) fn parse_serve(args: &[OsString]) -> Result<Action<'_>, &'static str> {
+    Ok(match parse_launch_target(args)? {
+        None => Action::Help,
+        Some((source, rest)) => Action::Serve(source, rest),
+    })
 }
 
 pub(crate) fn parse(args: &[OsString]) -> Result<Action<'_>, &'static str> {
@@ -38,8 +132,8 @@ pub(crate) fn parse(args: &[OsString]) -> Result<Action<'_>, &'static str> {
             Ok(Action::List { print0: true })
         }
         [command, model] if command == "show" => Ok(Action::Show(model)),
-        [command, model, args @ ..] if command == "run" => Ok(Action::Run(model, args)),
-        [command, model, args @ ..] if command == "serve" => Ok(Action::Serve(model, args)),
+        [command, rest @ ..] if command == "run" => parse_run(rest),
+        [command, rest @ ..] if command == "serve" => parse_serve(rest),
         [command, args @ ..] if command == "bench" => bench::parse(args).map(Action::Bench),
         _ => Err("Invalid model command. See 'xdna-ctl model --help'."),
     }
@@ -80,6 +174,18 @@ pub(crate) fn model_file(model: &OsStr) -> io::Result<(PathBuf, u64)> {
         ));
     }
     Ok((path, meta.len()))
+}
+
+pub(crate) fn resolve_source(source: ModelSource<'_>) -> io::Result<(ResolvedModelTarget, u64)> {
+    match source {
+        ModelSource::Local(model) => {
+            let (path, bytes) = model_file(model)?;
+            Ok((ResolvedModelTarget::Local(path), bytes))
+        }
+        ModelSource::HuggingFace(spec) => {
+            Ok((ResolvedModelTarget::HuggingFace(spec.to_os_string()), 0))
+        }
+    }
 }
 
 fn collect_models(dir: &Path, files: &mut Vec<(PathBuf, u64)>) -> io::Result<()> {
@@ -139,41 +245,76 @@ pub(crate) fn resolve_tool(tool: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(tool))
 }
 
-fn launch(tool: &str, model: &OsStr, args: &[OsString]) -> io::Result<()> {
-    let (path, _) = model_file(model)?;
-    let executable = resolve_tool(tool);
+fn has_arg(args: &[OsString], flags: &[&str]) -> bool {
+    args.iter().any(|arg| {
+        arg.to_str().is_some_and(|s| {
+            flags.iter().any(|flag| {
+                s == *flag
+                    || s.strip_prefix(flag)
+                        .is_some_and(|rest| rest.starts_with('='))
+            })
+        })
+    })
+}
+
+fn build_launch_args(
+    tool: &str,
+    target: &ResolvedModelTarget,
+    vulkan_device: &str,
+    args: &[OsString],
+) -> Vec<OsString> {
     let args = match args {
         [separator, rest @ ..] if separator == "--" => rest,
         _ => args,
     };
-    let mut command = Command::new(&executable);
-    if !args.iter().any(|arg| {
-        arg.to_str().is_some_and(|s| {
-            s == "-dev" || s == "--device" || s.starts_with("-dev=") || s.starts_with("--device=")
-        })
-    }) {
-        command.args(["-dev", &crate::detected_vulkan_device()]);
+    let mut out = Vec::new();
+    if !has_arg(args, &["-dev", "--device"]) {
+        out.push(OsString::from("-dev"));
+        out.push(OsString::from(vulkan_device));
     }
-    command.args([
-        "-ngl",
-        "99",
-        "-b",
-        "512",
-        "-ub",
-        "512",
-        "--ctx-checkpoints",
-        "0",
-    ]);
+    if !has_arg(args, &["-ngl", "--n-gpu-layers"]) {
+        out.push(OsString::from("-ngl"));
+        out.push(OsString::from("99"));
+    }
+    if !has_arg(args, &["-b", "--batch-size"]) {
+        out.push(OsString::from("-b"));
+        out.push(OsString::from("512"));
+    }
+    if !has_arg(args, &["-ub", "--ubatch-size"]) {
+        out.push(OsString::from("-ub"));
+        out.push(OsString::from("512"));
+    }
+    if !has_arg(args, &["--ctx-checkpoints"]) {
+        out.push(OsString::from("--ctx-checkpoints"));
+        out.push(OsString::from("0"));
+    }
     if tool == "llama-server" {
-        command.args(["--host", "127.0.0.1"]);
+        if !has_arg(args, &["--host"]) {
+            out.push(OsString::from("--host"));
+            out.push(OsString::from("127.0.0.1"));
+        }
+        if !has_arg(args, &["--jinja", "--no-jinja"]) {
+            out.push(OsString::from("--jinja"));
+        }
     }
+    target.push_args(&mut out);
+    out.extend(args.iter().cloned());
+    out
+}
+
+fn launch(tool: &str, source: ModelSource<'_>, args: &[OsString]) -> io::Result<()> {
+    let (target, _) = resolve_source(source)?;
+    let executable = resolve_tool(tool);
+    let launch_args = build_launch_args(tool, &target, &crate::detected_vulkan_device(), args);
+    let mut command = Command::new(&executable);
+    command.args(&launch_args);
     if env::var_os("GGML_XDNA_KERNEL_DIR").is_none()
         && env::var_os("GGML_XDNA_DISABLE_SHARED").is_none()
     {
         command.env("GGML_XDNA_KERNEL_DIR", "auto");
     }
     // Replace the wrapper so the interactive tools keep their terminal and exit status.
-    let err = command.arg("-m").arg(path).args(args).exec();
+    let err = command.exec();
     Err(io::Error::new(
         err.kind(),
         format!(
@@ -195,8 +336,8 @@ pub(crate) fn execute(action: Action<'_>) -> io::Result<()> {
             println!("Model: {}\nSize: {bytes} bytes", path.display());
             Ok(())
         }
-        Action::Run(model, args) => launch("llama-cli", model, args),
-        Action::Serve(model, args) => launch("llama-server", model, args),
+        Action::Run(source, args) => launch("llama-cli", source, args),
+        Action::Serve(source, args) => launch("llama-server", source, args),
         Action::Bench(bench_action) => bench::execute(bench_action),
     }
 }
@@ -205,37 +346,108 @@ pub(crate) fn execute(action: Action<'_>) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    fn os_vec(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
     #[test]
     fn parses_model_commands_without_consuming_llama_arguments() {
-        let args = [
-            "run".into(),
-            "Qwen 14B.gguf".into(),
-            "--".into(),
-            "-p".into(),
-            "Explain this phrase".into(),
-        ];
-        assert_eq!(parse(&args), Ok(Action::Run(&args[1], &args[2..])));
+        let args = os_vec(&["run", "Qwen 14B.gguf", "--", "-p", "Explain this phrase"]);
         assert_eq!(
-            parse(&["list".into(), "--print0".into()]),
+            parse(&args),
+            Ok(Action::Run(
+                ModelSource::Local(OsStr::new("Qwen 14B.gguf")),
+                &args[2..]
+            ))
+        );
+        assert_eq!(
+            parse(&os_vec(&["list", "--print0"])),
             Ok(Action::List { print0: true })
         );
-        assert!(parse(&["serve".into()]).is_err());
+        assert!(parse(&os_vec(&["serve"])).is_err());
+
+        let hf_args = os_vec(&[
+            "serve",
+            "-hf",
+            "bartowski/Qwen3-14B-GGUF:Q8_0",
+            "--port",
+            "9090",
+        ]);
+        assert_eq!(
+            parse(&hf_args),
+            Ok(Action::Serve(
+                ModelSource::HuggingFace(OsStr::new("bartowski/Qwen3-14B-GGUF:Q8_0")),
+                &hf_args[3..]
+            ))
+        );
+        let hf_eq = os_vec(&["run", "--hf-repo=org/model:Q4_K_M"]);
+        assert_eq!(
+            parse(&hf_eq),
+            Ok(Action::Run(
+                ModelSource::HuggingFace(OsStr::new("org/model:Q4_K_M")),
+                &hf_eq[2..]
+            ))
+        );
+        assert!(parse(&os_vec(&["run", "-hf"])).is_err());
+    }
+
+    #[test]
+    fn builds_launch_args_with_jinja_default_and_hf_passthrough() {
+        let serve_local = build_launch_args(
+            "llama-server",
+            &ResolvedModelTarget::Local(PathBuf::from("/m/qwen.gguf")),
+            "Vulkan1",
+            &os_vec(&["--", "--alias", "local-model"]),
+        );
+        assert_eq!(
+            serve_local,
+            os_vec(&[
+                "-dev",
+                "Vulkan1",
+                "-ngl",
+                "99",
+                "-b",
+                "512",
+                "-ub",
+                "512",
+                "--ctx-checkpoints",
+                "0",
+                "--host",
+                "127.0.0.1",
+                "--jinja",
+                "-m",
+                "/m/qwen.gguf",
+                "--alias",
+                "local-model",
+            ])
+        );
+
+        let serve_no_jinja = build_launch_args(
+            "llama-server",
+            &ResolvedModelTarget::HuggingFace(OsString::from("org/model:Q4_K_M")),
+            "Vulkan0",
+            &os_vec(&["--no-jinja", "--host", "0.0.0.0"]),
+        );
+        assert!(!serve_no_jinja.contains(&OsString::from("--jinja")));
+        assert!(!serve_no_jinja.contains(&OsString::from("127.0.0.1")));
+        assert!(serve_no_jinja.contains(&OsString::from("-hf")));
+        assert!(serve_no_jinja.contains(&OsString::from("org/model:Q4_K_M")));
     }
 
     #[test]
     fn parses_model_bench_subcommand() {
-        let args = [
-            "bench".into(),
-            "gemma-4-E2B-it-Q4_K_M.gguf".into(),
-            "--compare".into(),
-            "--".into(),
-            "-r".into(),
-            "1".into(),
-        ];
+        let args = os_vec(&[
+            "bench",
+            "gemma-4-E2B-it-Q4_K_M.gguf",
+            "--compare",
+            "--",
+            "-r",
+            "1",
+        ]);
         assert_eq!(
             parse(&args),
             Ok(Action::Bench(bench::CommandAction::Run(bench::Options {
-                model: OsStr::new("gemma-4-E2B-it-Q4_K_M.gguf"),
+                model: ModelSource::Local(OsStr::new("gemma-4-E2B-it-Q4_K_M.gguf")),
                 compare: true,
                 energy: false,
                 trace: false,
@@ -244,7 +456,7 @@ mod tests {
             })))
         );
         assert_eq!(
-            parse(&["bench".into(), "--help".into()]),
+            parse(&os_vec(&["bench", "--help"])),
             Ok(Action::Bench(bench::CommandAction::Help))
         );
     }

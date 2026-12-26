@@ -18,27 +18,43 @@ _xdna_ctl() {
     local cur=${COMP_WORDS[COMP_CWORD]-} choices i
     COMPREPLY=()
     case "$COMP_CWORD:${COMP_WORDS[1]-}:${COMP_WORDS[2]-}" in
-        1:*) choices='status doctor set-power-mode model bench completions update --help --version' ;;
+        1:*) choices='status doctor set-power-mode model run serve bench completions update --help --version' ;;
         2:set-power-mode:*) choices='default performance turbo' ;;
         2:model:*) choices='list show run serve bench --help' ;;
-        2:bench:*)
+        2:run:*|2:serve:*)
             if [[ $cur == -* ]]; then
-                choices='--compare --energy --trace --markdown --json --help'
+                choices='-hf --hf-repo --help'
             else
                 _xdna_ctl_complete_models "$cur"
                 return
             fi
             ;;
-        2:completions:*) choices='bash' ;;
+        2:bench:*)
+            if [[ $cur == -* ]]; then
+                choices='--compare --energy --trace --markdown --json -hf --hf-repo --help'
+            else
+                _xdna_ctl_complete_models "$cur"
+                return
+            fi
+            ;;
+        2:completions:*) choices='bash zsh fish' ;;
         2:update:*) choices='--check' ;;
         3:model:list) choices='--print0' ;;
-        3:model:show|3:model:run|3:model:serve)
+        3:model:show)
             _xdna_ctl_complete_models "$cur"
             return
             ;;
+        3:model:run|3:model:serve)
+            if [[ $cur == -* ]]; then
+                choices='-hf --hf-repo --help'
+            else
+                _xdna_ctl_complete_models "$cur"
+                return
+            fi
+            ;;
         3:model:bench)
             if [[ $cur == -* ]]; then
-                choices='--compare --energy --trace --markdown --json --help'
+                choices='--compare --energy --trace --markdown --json -hf --hf-repo --help'
             else
                 _xdna_ctl_complete_models "$cur"
                 return
@@ -52,7 +68,7 @@ _xdna_ctl() {
                     fi
                 done
                 if [[ $cur == -* ]]; then
-                    choices='--compare --energy --trace --markdown --json --help'
+                    choices='--compare --energy --trace --markdown --json -hf --hf-repo --help'
                 else
                     _xdna_ctl_complete_models "$cur"
                     return
