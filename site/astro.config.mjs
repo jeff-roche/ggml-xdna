@@ -11,7 +11,14 @@ export default defineConfig({
       customCss: ['./src/styles/custom.css'],
       social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/jeff-roche/ggml-xdna' }],
       sidebar: [
-        { label: 'Getting Started', items: ['getting-started/installation', 'getting-started/quickstart'] },
+        {
+          label: 'Getting Started',
+          items: [
+            'getting-started/hardware-and-requirements',
+            'getting-started/installation',
+            'getting-started/quickstart',
+          ],
+        },
         { label: 'Guides', items: ['guides/benchmarking', 'guides/power-modes', 'guides/model-selection', 'guides/integrations'] },
         {
           label: 'Benchmarks',

@@ -2,7 +2,7 @@
 
 **Single-copy XDNA 2 prompt processing and RADV Vulkan decode for `llama.cpp` on Linux.** Eligible GGUF weights are repacked into shared `dma-buf` storage that both accelerators read. The bundled runtime uses the in-tree `amdxdna` driver and requires no AMD XRT.
 
-[Documentation](https://jeff-roche.github.io/ggml-xdna/) · [Releases](https://github.com/jeff-roche/ggml-xdna/releases) · [Model benchmark reports](docs/benchmarks/)
+[Documentation](https://jeff-roche.github.io/ggml-xdna/) · [Supported Hardware](https://jeff-roche.github.io/ggml-xdna/getting-started/hardware-and-requirements/) · [Releases](https://github.com/jeff-roche/ggml-xdna/releases) · [Model benchmark reports](docs/benchmarks/)
 
 **v0.9.0** bundles seven audited `v4-m512` catalogs selected automatically at model load — four **WP-25 Dual-`4×4` split-broadcast (`n_align = 256`, 8-channel activation DMA, up to `16.3 TOPS` `bfp16`)** catalogs (`q4v3-dual4x4-v4-m512`, `q4-dual4x4-v4-m512`, `bfp16-dual4x4-v4-m512`, and **WP-23 native `mxfp4-dual4x4-v4-m512`**) alongside the three `4×8` `v4-m512` catalogs (`q4v3-4x8-v4-m512`, `q4-4x8-v4-m512`, `bfp16-4x8-v4-m512`). Vulkan compute activation packing + deferred GPU NaN watchdog over an unpinned `ggml_gallocr` compute arena, coalesced 1-Wave32 `BFP16_XDNA2` decode, and **WP-24 granular MoE subspace offload** (`1.2B` 2D-dense floor auto-routing `Qwen4-35B-A3B`, `Mistral 5 Nano 95B-A7B`, and looped `Inkling-2-Mini` while auto-bypassing small pure-routed MoEs such as `OLMoE-1B-7B`) work out of the box with zero environment variables.
 

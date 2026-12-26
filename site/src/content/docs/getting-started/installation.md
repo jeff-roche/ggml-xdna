@@ -3,7 +3,7 @@ title: Installation
 description: Install the Linux release and check the XDNA 2 device.
 ---
 
-Use an AMD Ryzen AI system with a 4×8 XDNA 2 array, a Linux kernel with the in-tree `amdxdna` driver, and Mesa RADV for the Radeon iGPU. The Linux x86-64 bundle targets glibc 2.39 or newer (Ubuntu 24.04+, Fedora 44/45+, current Arch and Debian 13+). Install your distribution's Vulkan loader and Mesa RADV packages. AMD XRT and `xrt-smi` are not required.
+Use an AMD Ryzen AI system with a `4×8` XDNA 2 array, a Linux kernel with the in-tree `amdxdna` driver, and Mesa RADV for the Radeon iGPU. The Linux x86-64 bundle targets `glibc 2.39` or newer. See [Supported Hardware & Linux Requirements](../hardware-and-requirements/) for the full Krackan Point, Strix Point, Strix Halo, distro, `tdr_timeout_ms`, and `memlock` matrix. AMD XRT and `xrt-smi` are not required.
 
 ## System-wide install
 
