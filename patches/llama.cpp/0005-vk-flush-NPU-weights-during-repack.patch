@@ -1,10 +1,19 @@
-Subject: [PATCH 5/5] vk: flush NPU weights during repack
+From 5996359c85394d1be31f18661bb66f0175d5f243 Mon Sep 17 00:00:00 2001
+From: Jeff Roche <jwroche44@gmail.com>
+Date: Sun, 20 Dec 2026 18:29:09 -0500
+Subject: [PATCH 05/15] vk: flush NPU weights during repack
+
+Assisted-by: GPT-6.2 Sol
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h |  2 +-
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp     | 24 ++++++++++++++++--------
+ 2 files changed, 17 insertions(+), 9 deletions(-)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-index 37c42b7d8..f52b4d4ce 100644
+index acf62bd58..c6ec082b2 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-@@ -1528,7 +1528,7 @@ struct ggml_backend_vk_buffer_context {
+@@ -1680,7 +1680,7 @@ struct ggml_backend_vk_buffer_context {
      vk_buffer dev_buffer;
      std::string name;
      mutable std::mutex q4_xdna2_mutex;
@@ -14,7 +23,7 @@ index 37c42b7d8..f52b4d4ce 100644
      ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
          device(device),
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 1baf07f2c..2f7d974a1 100644
+index ecca42ecd..3e5a1a9ca 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -13,8 +13,7 @@
@@ -62,7 +71,7 @@ index 1baf07f2c..2f7d974a1 100644
      }
      return ok;
  }
-@@ -16653,6 +16652,12 @@ extern "C" __attribute__((visibility("default")))
+@@ -17956,6 +17955,12 @@ extern "C" __attribute__((visibility("default")))
  bool ggml_vk_tensor_is_q4_xdna2(const void * ggml_tensor_ptr) {
      return ggml_vk_tensor_is_repacked_q4_xdna2((const ggml_tensor *) ggml_tensor_ptr);
  }
@@ -75,7 +84,7 @@ index 1baf07f2c..2f7d974a1 100644
  #endif
  
  ggml_backend_buffer_type_t ggml_backend_vk_buffer_type(size_t dev_num) {
-@@ -20356,6 +20361,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
+@@ -21946,6 +21951,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
      if (strcmp(name, "ggml_vk_tensor_is_q4_xdna2") == 0) {
          return (void *) ggml_vk_tensor_is_q4_xdna2;
      }
@@ -85,3 +94,6 @@ index 1baf07f2c..2f7d974a1 100644
  #endif
      if (strcmp(name, "ggml_backend_get_features") == 0) {
          return (void *) ggml_backend_vk_get_features;
+-- 
+2.98.0
+

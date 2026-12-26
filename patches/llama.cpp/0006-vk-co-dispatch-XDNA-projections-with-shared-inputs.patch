@@ -1,11 +1,20 @@
-Subject: [PATCH 6/6] vk: co-dispatch XDNA siblings from one handoff
+From 96962fbedb85450f3b32a2eeb39686ccd6e7fea6 Mon Sep 17 00:00:00 2001
+From: Jeff Roche <jwroche44@gmail.com>
+Date: Sun, 20 Dec 2026 20:12:52 -0500
+Subject: [PATCH 06/15] vk: co-dispatch XDNA projections with shared inputs
+
+Assisted-by: GPT-6.2 Sol
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-common.h |  4 +-
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp      | 75 ++++++++++++++++++-----
+ 2 files changed, 62 insertions(+), 17 deletions(-)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
-index 112fcfbb56536e2393edbb5f76f5023048b4955f..06b9581a1e9e146fce671bc2e4d48bc0dd3e0cf9 100644
+index 78455d133..418cd2150 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
-@@ -242,8 +242,8 @@ vk_pipeline ggml_vk_add_rms_pipeline(ggml_backend_vk_context * ctx, const ggml_t
-
+@@ -253,8 +253,8 @@ vk_pipeline ggml_vk_add_rms_pipeline(ggml_backend_vk_context * ctx, const ggml_t
+ 
  // graph
  void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subctx);
 -bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int node_idx, ggml_tensor *node_begin, int node_idx_begin, bool last_node, bool almost_ready, bool submit);
@@ -16,46 +25,52 @@ index 112fcfbb56536e2393edbb5f76f5023048b4955f..06b9581a1e9e146fce671bc2e4d48bc0
  void ggml_vk_cleanup(ggml_backend_vk_context * ctx);
  void ggml_vk_synchronize(ggml_backend_vk_context * ctx);
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 2f7d974a136968e358d3bc5b8dba8dbc148376d0..bf451aa4fe249ed5fa428da9378f5e8b0de960f8 100644
+index 3e5a1a9ca..86c06cc27 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -15503,7 +15503,7 @@ bool ggml_vk_add_rms_partials(ggml_backend_vk_context * ctx, const ggml_cgraph *
+@@ -16743,7 +16743,7 @@ bool ggml_vk_add_rms_partials(ggml_backend_vk_context * ctx, const ggml_cgraph *
      return true;
  }
-
+ 
 -bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int node_idx, ggml_tensor *node_begin, int node_idx_begin, bool last_node, bool almost_ready, bool submit){
 +bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, int node_idx, ggml_tensor *node_begin, int node_idx_begin, bool last_node, bool almost_ready, bool submit, bool wait_for_cpu){
      ggml_tensor * node = cgraph->nodes[node_idx];
      if (ggml_is_empty(node) || ggml_op_is_empty(node->op) || !node->buffer) {
          return false;
-@@ -16064,6 +16064,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+@@ -17316,6 +17316,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
      // Force context reset on each node so that each tensor ends up in its own context
      // and can be run and compared to its CPU equivalent separately
      last_node = true;
 +    wait_for_cpu = false;
  #endif
-
+ 
      if (submit || last_node) {
-@@ -16079,12 +16080,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
-
+@@ -17331,12 +17332,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
          ctx->compute_ctx.reset();
-
+ 
 -        ggml_vk_compute_forward(ctx, cgraph, node_begin, node_idx_begin, almost_ready);
 +        ggml_vk_compute_forward(ctx, cgraph, node_begin, node_idx_begin, almost_ready, last_node && wait_for_cpu);
      }
      return true;
  }
-
+ 
 -void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, ggml_tensor * tensor, int tensor_idx, bool almost_ready) {
 +void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, ggml_tensor * tensor, int tensor_idx, bool almost_ready, bool wait_for_cpu) {
      GGML_UNUSED(cgraph);
      GGML_UNUSED(tensor);
-
-@@ -16107,16 +16108,26 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+ 
+@@ -17359,6 +17360,8 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
              memset(mset.dst, mset.val, mset.n);
          }
-
+ 
 +        ctx->submit_pending = true;
++
+         // Remember the captured submissions. A replay can't redo host-side copies or semaphore signals.
+         // Waiting on the transfer queue is fine, because the replay adds that wait again.
+         if (ctx->active_capture_graph) {
+@@ -17385,14 +17388,23 @@ void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
+ 
          if (ctx->device->serialize_submissions) {
              ggml_vk_submit(subctx, ctx->fence);
 +        } else if (wait_for_cpu && ctx->transfer_ctx.expired() &&
@@ -80,18 +95,28 @@ index 2f7d974a136968e358d3bc5b8dba8dbc148376d0..bf451aa4fe249ed5fa428da9378f5e8b
  #ifdef GGML_VULKAN_CHECK_RESULTS
          ggml_vk_synchronize(ctx);
          ggml_vk_check_results_1(ctx, cgraph, tensor_idx);
-@@ -17878,7 +17889,7 @@ static int32_t find_first_set(uint32_t x) {
-     return ret;
+@@ -19331,7 +19343,7 @@ static bool ggml_vk_graph_replay(ggml_backend_vk_context * ctx, vk_cached_graph
+     return true;
  }
-
+ 
 -static ggml_status ggml_backend_vk_graph_compute_gpu(ggml_backend_t backend, ggml_cgraph * cgraph) {
 +static ggml_status ggml_backend_vk_graph_compute_gpu(ggml_backend_t backend, ggml_cgraph * cgraph, bool wait_for_cpu = false) {
      VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
      ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
-
-@@ -18316,13 +18327,13 @@ static ggml_status ggml_backend_vk_graph_compute_gpu(ggml_backend_t backend, ggm
+ 
+@@ -19355,7 +19367,8 @@ static ggml_status ggml_backend_vk_graph_compute_gpu(ggml_backend_t backend, ggm
+     vk_cached_graph * cached = nullptr;
+     bool vk_graph_replay = false;
+     bool vk_graph_capture = false;
+-    if (cgraph->n_nodes > 0 && ggml_vk_graph_reuse_enabled(ctx)) {
++    // A replay skips the CPU handoff wait that lets the NPU read this range's output, so handoff ranges always record.
++    if (cgraph->n_nodes > 0 && !wait_for_cpu && ggml_vk_graph_reuse_enabled(ctx)) {
+         cached = ggml_vk_graph_get(ctx, cgraph->nodes[0]);
+         if (ggml_vk_graph_update_required(ctx, cgraph, cached)) {
+             // a different graph: drop the old capture and allow capturing again
+@@ -19842,13 +19855,13 @@ static ggml_status ggml_backend_vk_graph_compute_gpu(ggml_backend_t backend, ggm
          }
-
+ 
          // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
 -        bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
 +        bool almost_ready = !wait_for_cpu && (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
@@ -99,13 +124,13 @@ index 2f7d974a136968e358d3bc5b8dba8dbc148376d0..bf451aa4fe249ed5fa428da9378f5e8b
                        (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
                        (i + ctx->num_additional_fused_ops >= last_node) ||
                        (almost_ready && !ctx->almost_ready_fence_pending);
-
+ 
 -        bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit);
 +        bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit, wait_for_cpu && !vk_perf_logger_enabled);
-
+ 
          if (vk_perf_logger_enabled && enqueued) {
              compute_ctx = ggml_vk_get_compute_ctx(ctx);
-@@ -18547,6 +18558,13 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+@@ -20107,6 +20120,13 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
      const auto supports_swiglu = getenv("GGML_XDNA_KERNEL_DIR") ?
          reinterpret_cast<bool (*)()>(ggml_vk_xdna_proc("ggml_xdna_prefill_supports_swiglu")) : nullptr;
      const bool swiglu_enabled = supports_swiglu && supports_swiglu();
@@ -117,9 +142,9 @@ index 2f7d974a136968e358d3bc5b8dba8dbc148376d0..bf451aa4fe249ed5fa428da9378f5e8b
 +            supports_shape(node->src[0]->ne[0], node->src[0]->ne[1]);
 +    };
  #endif
-
+ 
      // scheduled or zero-compute nodes in [lo, hi)
-@@ -18978,6 +18996,31 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+@@ -20553,6 +20573,31 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
      }
      // Replace the graph with the new order.
      GGML_ASSERT((int) new_order.size() == graph->n_nodes);
@@ -151,7 +176,7 @@ index 2f7d974a136968e358d3bc5b8dba8dbc148376d0..bf451aa4fe249ed5fa428da9378f5e8b
      for (int i = 0; i < graph->n_nodes; ++i) {
          graph->nodes[i] = new_order[i];
      }
-@@ -19064,12 +19107,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -20639,12 +20684,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
          const bool swiglu_enabled = prefill_swiglu && supports_swiglu && supports_swiglu();
          if (supports && prefill) {
              auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
@@ -166,7 +191,7 @@ index 2f7d974a136968e358d3bc5b8dba8dbc148376d0..bf451aa4fe249ed5fa428da9378f5e8b
                  ctx->device->diag_cgraph = nullptr;
                  return status;
              };
-@@ -19086,7 +19129,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -20661,7 +20706,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                      ggml_vk_xdna_swiglu_end(graph, i) : 0;
                  if (swiglu_end && eligible(node) && eligible(graph->nodes[i + 1]) && eligible(graph->nodes[swiglu_end - 1])) {
                      if (i > start) {
@@ -175,7 +200,7 @@ index 2f7d974a136968e358d3bc5b8dba8dbc148376d0..bf451aa4fe249ed5fa428da9378f5e8b
                          if (status != GGML_STATUS_SUCCESS) {
                              return status;
                          }
-@@ -19112,7 +19155,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -20687,7 +20732,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                          return projection->src[1] == graph->nodes[i + 1] && eligible(projection);
                      })) {
                      if (i > start) {
@@ -184,7 +209,7 @@ index 2f7d974a136968e358d3bc5b8dba8dbc148376d0..bf451aa4fe249ed5fa428da9378f5e8b
                          if (status != GGML_STATUS_SUCCESS) {
                              return status;
                          }
-@@ -19134,7 +19177,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -20709,7 +20754,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                      continue;
                  }
                  if (i > start) {
@@ -193,7 +218,7 @@ index 2f7d974a136968e358d3bc5b8dba8dbc148376d0..bf451aa4fe249ed5fa428da9378f5e8b
                      if (status != GGML_STATUS_SUCCESS) {
                          return status;
                      }
-@@ -19165,7 +19208,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -20740,7 +20785,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                  split = true;
              }
              if (split) {
@@ -202,3 +227,6 @@ index 2f7d974a136968e358d3bc5b8dba8dbc148376d0..bf451aa4fe249ed5fa428da9378f5e8b
              }
          }
      }
+-- 
+2.98.0
+

@@ -1,15 +1,15 @@
-From b3ecea2557de035c19fcc4a1371123e8932c57db Mon Sep 17 00:00:00 2001
+From f0e92d0db824edd679a70de6c6220816f89cc489 Mon Sep 17 00:00:00 2001
 From: Jeff Roche <jwroche44@gmail.com>
 Date: Fri, 18 Dec 2026 21:56:33 -0500
-Subject: [PATCH 1/4] vk: add Vulkan_XDNA_Shared dma-buf export and Q4_XDNA2
+Subject: [PATCH 01/15] vk: add Vulkan_XDNA_Shared dma-buf export and Q4_XDNA2
  repack hook
 
 ---
  ggml/src/ggml-vulkan/CMakeLists.txt          |  14 ++
- ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp |  31 ++-
+ ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp |  33 ++-
  ggml/src/ggml-vulkan/ggml-vulkan-types.h     |  19 ++
  ggml/src/ggml-vulkan/ggml-vulkan.cpp         | 230 ++++++++++++++++++-
- 4 files changed, 281 insertions(+), 13 deletions(-)
+ 4 files changed, 282 insertions(+), 14 deletions(-)
 
 diff --git a/ggml/src/ggml-vulkan/CMakeLists.txt b/ggml/src/ggml-vulkan/CMakeLists.txt
 index db9e938e3..402cff54e 100644
@@ -37,7 +37,7 @@ index db9e938e3..402cff54e 100644
      add_compile_definitions(GGML_VULKAN_CHECK_RESULTS)
      # the result-checking path computes a CPU reference graph via
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
-index 88d3fd98d..15350c164 100644
+index 39a65f836..83a0ac1c3 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
 @@ -51,7 +51,7 @@ static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDe
@@ -90,7 +90,7 @@ index 88d3fd98d..15350c164 100644
                      done = true;
                      break;
                  } catch (const vk::SystemError& e) {
-@@ -218,32 +232,33 @@ vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::Memory
+@@ -218,37 +232,38 @@ vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::Memory
  
  vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
      vk_buffer buf;
@@ -100,6 +100,12 @@ index 88d3fd98d..15350c164 100644
              buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
 -                                                       vk::MemoryPropertyFlagBits::eDeviceLocal});
 +                                                       vk::MemoryPropertyFlagBits::eDeviceLocal}, nullptr, want_dmabuf);
+ #ifdef _WIN32
+         } else if (device->uma && device->vendor_id == VK_VENDOR_ID_NVIDIA) {
+             // On RTX Spark, the first compatible fallback is GPU-only system memory.
+-            buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal, {}});
++            buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal, {}}, nullptr, want_dmabuf);
+ #endif
          } else if (device->uma) {
              // On UMA, prefer host-visible memory so direct tensor borrowing works.
              // If unavailable, fall back to device-local memory.
@@ -131,7 +137,7 @@ index 88d3fd98d..15350c164 100644
          }
      } catch (const vk::SystemError& e) {
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-index 2c04a2797..d752a8aa0 100644
+index 06feadfe7..efedeccaf 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 @@ -77,6 +77,10 @@ typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
@@ -145,7 +151,7 @@ index 2c04a2797..d752a8aa0 100644
  #include <shared_mutex>
  #include <mutex>
  #include <future>
-@@ -775,6 +779,11 @@ struct vk_device_struct {
+@@ -839,6 +843,11 @@ struct vk_device_struct {
      uint64_t suballocation_block_size;
      uint64_t min_imported_host_pointer_alignment;
      bool external_memory_host {};
@@ -157,7 +163,7 @@ index 2c04a2797..d752a8aa0 100644
      bool fp16;
      bool bf16;
      bool pipeline_robustness;
-@@ -1191,10 +1200,18 @@ struct vk_buffer_struct {
+@@ -1273,10 +1282,18 @@ struct vk_buffer_struct {
      void * ptr;
      size_t size = 0;
      vk::DeviceAddress bda_addr {};
@@ -176,7 +182,7 @@ index 2c04a2797..d752a8aa0 100644
          if (size == 0) {
              return;
          }
-@@ -1497,6 +1514,8 @@ struct ggml_backend_vk_buffer_context {
+@@ -1649,6 +1666,8 @@ struct ggml_backend_vk_buffer_context {
      vk_device_ref device;
      vk_buffer dev_buffer;
      std::string name;
@@ -186,7 +192,7 @@ index 2c04a2797..d752a8aa0 100644
      ggml_backend_vk_buffer_context(vk_device_ref device, vk_buffer&& dev_buffer, std::string& name) :
          device(device),
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 494a12532..56359d25b 100644
+index 3db0005f2..7725f7fff 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -6,6 +6,119 @@
@@ -309,7 +315,7 @@ index 494a12532..56359d25b 100644
  static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
      vk::PhysicalDeviceProperties props = device.getProperties();
  
-@@ -5255,6 +5368,8 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -5622,6 +5735,8 @@ vk_device ggml_vk_get_device(size_t idx) {
          bool shader_float8_extension = false;
          bool workgroup_memory_explicit_layout_support = false;
          bool shader_clock_support = false;
@@ -318,7 +324,7 @@ index 494a12532..56359d25b 100644
  
          for (const auto& properties : ext_props) {
              if (strcmp("VK_KHR_maintenance4", properties.extensionName) == 0) {
-@@ -5315,6 +5430,10 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -5682,6 +5797,10 @@ vk_device ggml_vk_get_device(size_t idx) {
                  device->memory_priority = true;
              } else if (strcmp("VK_EXT_external_memory_host", properties.extensionName) == 0) {
                  device->external_memory_host = true;
@@ -329,7 +335,7 @@ index 494a12532..56359d25b 100644
  #if defined(VK_EXT_shader_64bit_indexing)
              } else if (strcmp("VK_EXT_shader_64bit_indexing", properties.extensionName) == 0) {
                  device->shader_64b_indexing = true;
-@@ -5698,6 +5817,15 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -6078,6 +6197,15 @@ vk_device ggml_vk_get_device(size_t idx) {
          if (device->external_memory_host) {
              device_extensions.push_back("VK_EXT_external_memory_host");
          }
@@ -345,7 +351,7 @@ index 494a12532..56359d25b 100644
  
  #if defined(VK_EXT_shader_64bit_indexing)
          VkPhysicalDeviceShader64BitIndexingFeaturesEXT shader_64bit_indexing_features {};
-@@ -6131,6 +6259,10 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -6531,6 +6659,10 @@ vk_device ggml_vk_get_device(size_t idx) {
              device->pfn_vkGetDeviceFaultInfoEXT = (PFN_vkGetDeviceFaultInfoEXT)
                  vkGetDeviceProcAddr(device->device, "vkGetDeviceFaultInfoEXT");
          }
@@ -356,7 +362,7 @@ index 494a12532..56359d25b 100644
  
          // Queues
          device->compute_queue = ggml_vk_create_queue(device, compute_queue_family_index, 0, { vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer }, false);
-@@ -6272,7 +6404,10 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -6672,7 +6804,10 @@ vk_device ggml_vk_get_device(size_t idx) {
          device->buffer_type = {
              /* .iface    = */ ggml_backend_vk_buffer_type_interface,
              /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_vk_reg(), idx),
@@ -368,7 +374,7 @@ index 494a12532..56359d25b 100644
          };
  
          device->idx = idx;
-@@ -16024,6 +16159,12 @@ void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor
+@@ -17326,6 +17461,12 @@ void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor
          return;
      }
  
@@ -381,7 +387,7 @@ index 494a12532..56359d25b 100644
      ggml_vk_buffer_write(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, size);
  }
  
-@@ -16098,11 +16239,21 @@ static vk_buffer & ggml_vk_tensor_dev_buffer(const ggml_tensor * tensor) {
+@@ -17400,11 +17541,21 @@ static vk_buffer & ggml_vk_tensor_dev_buffer(const ggml_tensor * tensor) {
  void ggml_backend_vk_buffer_set_tensor_n(ggml_backend_buffer_t buffer, ggml_tensor * const * tensors, const void * const * data,
                                           const size_t * offsets, const size_t * sizes, size_t n_tensors) {
      VK_LOG_DEBUG("ggml_backend_vk_buffer_set_tensor_n(" << buffer << ", " << n_tensors << ")");
@@ -406,7 +412,7 @@ index 494a12532..56359d25b 100644
  
      UNUSED(buffer);
  }
-@@ -16171,7 +16322,9 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
+@@ -17473,7 +17624,9 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
  size_t ggml_backend_vk_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
      ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
      // Mat-muls were up to 15% slower when their activations started in the middle of a 32-byte sector.
@@ -417,7 +423,7 @@ index 494a12532..56359d25b 100644
  }
  
  size_t ggml_backend_vk_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
-@@ -16180,11 +16333,78 @@ size_t ggml_backend_vk_buffer_type_get_max_size(ggml_backend_buffer_type_t buft)
+@@ -17482,11 +17635,78 @@ size_t ggml_backend_vk_buffer_type_get_max_size(ggml_backend_buffer_type_t buft)
  }
  
  size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
@@ -497,5 +503,5 @@ index 494a12532..56359d25b 100644
      ggml_vk_instance_init();
  
 -- 
-2.56.1
+2.98.0
 

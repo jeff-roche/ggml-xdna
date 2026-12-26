@@ -36,7 +36,7 @@ Replace the blanket MoE bypass with **2D Dense-Subspace Hybrid Routing** (requir
 ## Deliverables
 
 ### 1. Submodule Architecture Preflight (`third_party/llama.cpp`)
-* Verify whether pinned `third_party/llama.cpp` (`38a69b8d7`) includes mainline loaders for `qwen4exp` (`Qwen4-35B-A3B`), `inkling2` (`Inkling-2-Mini`, needed for [WP-25](WP-25-dual-4x4-array-and-looped-moe.md)), and `nemochonk` / `mistral_large5` (`Mistral 5 Nano`).
+* Verify whether pinned `third_party/llama.cpp` (`5fd721e94`) includes mainline loaders for `qwen4exp` (`Qwen4-35B-A3B`), `inkling2` (`Inkling-2-Mini`, needed for [WP-25](WP-25-dual-4x4-array-and-looped-moe.md)), and `nemochonk` / `mistral_large5` (`Mistral 5 Nano`).
 * If a newer upstream `llama.cpp` commit is required for `qwen4exp` or `nemochonk`, fast-forward `third_party/llama.cpp` and cleanly rebase the `ggml/src/ggml-vulkan/` patch stack (`0001`–`0012`/`0013`), verifying `scripts/check-patches.sh` passes forward and reverse checks before adding WP-24 changes.
 
 ### 2. Granular 2D-Subspace MoE Routing (`crates/ggml-xdna/src/moe.rs`, `native_prefill.rs`, `ggml-vulkan.cpp`)

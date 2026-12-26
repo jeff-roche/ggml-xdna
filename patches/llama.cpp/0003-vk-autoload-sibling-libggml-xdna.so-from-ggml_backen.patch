@@ -1,7 +1,7 @@
-From a80e7300cbc6ab841dd52fa6fcc2f7e831fa3a29 Mon Sep 17 00:00:00 2001
+From 205e733cd4947926256714849b4df3b756c81e07 Mon Sep 17 00:00:00 2001
 From: Jeff Roche <jwroche44@gmail.com>
 Date: Fri, 18 Dec 2026 22:35:55 -0500
-Subject: [PATCH 3/4] vk: autoload sibling libggml-xdna.so from
+Subject: [PATCH 03/15] vk: autoload sibling libggml-xdna.so from
  ggml_backend_vk_reg
 
 ---
@@ -9,7 +9,7 @@ Subject: [PATCH 3/4] vk: autoload sibling libggml-xdna.so from
  1 file changed, 25 insertions(+)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 5c6a8627c..feb945c26 100644
+index 854f60970..f1e760bd1 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -8,6 +8,9 @@
@@ -22,7 +22,7 @@ index 5c6a8627c..feb945c26 100644
  extern "C" {
  bool xdna_repack_q4_0_to_xdna2(const uint8_t * src, size_t src_len, q4_xdna2_tile_t * dst, size_t dst_tiles, size_t n, size_t k, bool release_src_pages);
  bool xdna_repack_q4_k_to_xdna2(const uint8_t * src, size_t src_len, q4_xdna2_tile_t * dst, size_t dst_tiles, size_t n, size_t k, bool release_src_pages);
-@@ -19961,6 +19964,28 @@ ggml_backend_reg_t ggml_backend_vk_reg() {
+@@ -21550,6 +21553,28 @@ ggml_backend_reg_t ggml_backend_vk_reg() {
      };
      try {
          ggml_vk_instance_init();
@@ -52,5 +52,5 @@ index 5c6a8627c..feb945c26 100644
      } catch (const vk::SystemError& e) {
          VK_LOG_DEBUG("ggml_backend_vk_reg() -> Error: System error: " << e.what());
 -- 
-2.56.1
+2.98.0
 

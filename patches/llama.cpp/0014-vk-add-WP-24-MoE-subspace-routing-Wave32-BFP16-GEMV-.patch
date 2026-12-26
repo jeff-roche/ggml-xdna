@@ -1,4 +1,4 @@
-From 6c5f3787e006198c9fa8bb3d66619b30ad57e80b Mon Sep 17 00:00:00 2001
+From b5b82471523572adc8057ca1c3497152e955d1cd Mon Sep 17 00:00:00 2001
 From: Jeff Roche <jwroche44@gmail.com>
 Date: Fri, 25 Dec 2026 15:07:00 -0500
 Subject: [PATCH 14/15] vk: add WP-24 MoE subspace routing, Wave32 BFP16 GEMV,
@@ -14,10 +14,10 @@ Subject: [PATCH 14/15] vk: add WP-24 MoE subspace routing, Wave32 BFP16 GEMV,
  create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/copy_check_finite_xdna2.comp
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-index f17c342da..67ea01e7a 100644
+index d6108b2d8..2aa51d45b 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-@@ -800,6 +800,7 @@ struct vk_device_struct {
+@@ -864,6 +864,7 @@ struct vk_device_struct {
      std::array<vk_pipeline, 3> pipeline_mul_mat_mxfp4_xdna2;
      std::array<vk_pipeline, 2> pipeline_pack_bfp16_xdna2;
      vk_pipeline pipeline_check_finite_xdna2;
@@ -25,7 +25,7 @@ index f17c342da..67ea01e7a 100644
      bool fp16;
      bool bf16;
      bool pipeline_robustness;
-@@ -1455,8 +1456,9 @@ struct ggml_backend_vk_context {
+@@ -1599,8 +1600,9 @@ struct ggml_backend_vk_context {
      ggml_vk_garbage_collector gc;
      size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
      vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
@@ -37,7 +37,7 @@ index f17c342da..67ea01e7a 100644
      bool submit_pending {};
      bool almost_ready_fence_pending {};
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 44ac5af86..7cda6ca57 100644
+index 6c7fd7461..9fe682c33 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -38,9 +38,17 @@ static bool ggml_vk_xdna_dense_weight(const vk_device & device, const ggml_tenso
@@ -61,7 +61,7 @@ index 44ac5af86..7cda6ca57 100644
              return false;
          }
      }
-@@ -5127,6 +5135,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -5474,6 +5482,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
              device, device->pipeline_check_finite_xdna2, "check_finite_xdna2",
              check_finite_xdna2_len, check_finite_xdna2_data,
              "main", 2, 4 * sizeof(uint32_t), {1, 1, 1}, {}, 1, false, true, force_wave32);
@@ -72,7 +72,7 @@ index 44ac5af86..7cda6ca57 100644
      }
  
      for (auto &s : device->pipeline_solve_tri_f32) {
-@@ -16574,8 +16586,10 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
+@@ -17869,8 +17881,10 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
      ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
      ggml_vk_destroy_buffer(ctx->sync_staging);
      ggml_vk_destroy_buffer(ctx->xdna_pack_scratch);
@@ -83,7 +83,7 @@ index 44ac5af86..7cda6ca57 100644
  
      ctx->prealloc_y_last_pipeline_used = nullptr;
      ctx->prealloc_y_last_tensor_used = nullptr;
-@@ -16954,11 +16968,16 @@ static ggml_backend_buffer_t ggml_vk_alloc_buffer(ggml_backend_buffer_type_t buf
+@@ -18258,11 +18272,16 @@ static ggml_backend_buffer_t ggml_vk_alloc_buffer(ggml_backend_buffer_type_t buf
  ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
  #if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
      auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(buft->context);
@@ -102,7 +102,7 @@ index 44ac5af86..7cda6ca57 100644
  #endif
      return ggml_vk_alloc_buffer(buft, size, true);
  }
-@@ -16998,16 +17017,40 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+@@ -18302,16 +18321,40 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
      }
  
      auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(buft->context);
@@ -147,7 +147,7 @@ index 44ac5af86..7cda6ca57 100644
              tensor->ne[1] % 512 != 0 || !ggml_is_contiguous(tensor)) {
              continue;
          }
-@@ -17024,19 +17067,23 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+@@ -18328,19 +18371,23 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
              default: histogram[3] += elements; break;
          }
      }
@@ -178,7 +178,7 @@ index 44ac5af86..7cda6ca57 100644
      }
  
      const auto begin_v2 = reinterpret_cast<bool (*)(const uint64_t *, size_t)>(ggml_vk_xdna_proc("ggml_xdna_begin_catalog_v2"));
-@@ -17057,11 +17104,7 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+@@ -18361,11 +18408,7 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
          }
      }
      if (!started) {
@@ -191,7 +191,7 @@ index 44ac5af86..7cda6ca57 100644
      }
      struct catalog_lease {
          void (*release)();
-@@ -17099,11 +17142,7 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+@@ -18403,11 +18446,7 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
          }
      }
      if (buffers[0] || shared.empty()) {
@@ -204,7 +204,7 @@ index 44ac5af86..7cda6ca57 100644
          if (buffers[1]) {
              return buffers[0] ? ggml_backend_multi_buffer_alloc_buffer(buffers, 2) : buffers[1];
          }
-@@ -19172,12 +19211,21 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+@@ -20734,12 +20773,21 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
      const auto supports_swiglu = xdna_enabled ?
          reinterpret_cast<bool (*)()>(ggml_vk_xdna_proc("ggml_xdna_prefill_supports_swiglu")) : nullptr;
      const bool swiglu_enabled = supports_swiglu && supports_swiglu();
@@ -229,7 +229,7 @@ index 44ac5af86..7cda6ca57 100644
      };
  #endif
  
-@@ -19611,7 +19659,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+@@ -21188,7 +21236,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
      // Replace the graph with the new order.
      GGML_ASSERT((int) new_order.size() == graph->n_nodes);
  #if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
@@ -238,7 +238,7 @@ index 44ac5af86..7cda6ca57 100644
          for (int i = 0; i < graph->n_nodes; ++i) {
              const auto * first = new_order[i];
              if (!xdna_projection(first)) {
-@@ -19749,6 +19797,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -21326,6 +21374,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
              };
              int start = 0;
              bool split = false;
@@ -247,7 +247,7 @@ index 44ac5af86..7cda6ca57 100644
              auto eligible = [&](const ggml_tensor * node) {
                  return (node->flags & GGML_TENSOR_FLAG_COMPUTE) && node->op == GGML_OP_MUL_MAT &&
                      node->ne[1] >= Q4_XDNA2_TILE_M &&
-@@ -19817,6 +19867,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -21394,6 +21444,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                  }
                  xdna_gpu_pack_info_t pack_info {};
                  pack_info.scratch_id = ctx->xdna_pack_scratch_id;
@@ -255,7 +255,7 @@ index 44ac5af86..7cda6ca57 100644
                  const bool can_gpu_pack = gpu_pack_prepare && prefill_prepacked &&
                      (node->src[1]->type == GGML_TYPE_F32 || node->src[1]->type == GGML_TYPE_F16) &&
                      gpu_pack_prepare(node, &pack_info);
-@@ -19829,7 +19880,39 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -21406,7 +21457,39 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                      } else if (pack_info.scratch_dmabuf_fd >= 0) {
                          close(pack_info.scratch_dmabuf_fd);
                      }
@@ -296,7 +296,7 @@ index 44ac5af86..7cda6ca57 100644
                  }
  
                  if (i > start) {
-@@ -19885,14 +19968,68 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -21462,14 +21545,68 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                          { CEIL_DIV(K / 8u, 64u), 16u, blocks });
                      ggml_backend_vk_synchronize(backend);
  
@@ -369,7 +369,7 @@ index 44ac5af86..7cda6ca57 100644
                          vk_context wd_ctx = ggml_vk_get_compute_ctx(ctx);
                          wd_ctx->s->buffer->buf.fillBuffer(ctx->xdna_watchdog_status->buffer, 0, 4, 0);
                          if (inject_nan_test) {
-@@ -19952,7 +20089,20 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+@@ -21529,7 +21666,20 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                  split = true;
              }
              if (split) {
@@ -543,10 +543,10 @@ index ead6b08a6..96496a5b2 100644
 -    data_d[d_base + n] = sum;
  }
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
-index 2fa325858..1ac7a031c 100644
+index ce6f617cc..f726c2c42 100644
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
-@@ -889,6 +889,7 @@ void process_shaders() {
+@@ -1020,6 +1020,7 @@ void process_shaders() {
      string_to_spv("mul_mat_mxfp4_xdna2_f32_f32", "mul_mat_mxfp4_xdna2.comp", {});
      string_to_spv("pack_bfp16_xdna2", "pack_bfp16_xdna2.comp", {});
      string_to_spv("check_finite_xdna2", "check_finite_xdna2.comp", {});

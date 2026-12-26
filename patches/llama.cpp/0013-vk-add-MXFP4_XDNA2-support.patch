@@ -1,4 +1,4 @@
-From 6567a34d22647566c79271f7a249e53c3c866d19 Mon Sep 17 00:00:00 2001
+From f2bc27ca290a507bd20eb97dff373def8f673ed9 Mon Sep 17 00:00:00 2001
 From: Jeff Roche <jwroche44@gmail.com>
 Date: Fri, 25 Dec 2026 13:56:56 -0500
 Subject: [PATCH 13/15] vk: add MXFP4_XDNA2 support
@@ -14,10 +14,10 @@ Subject: [PATCH 13/15] vk: add MXFP4_XDNA2 support
  create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_mxfp4_xdna2.comp
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-index 804b4088d..f17c342da 100644
+index fa05e6eb0..d6108b2d8 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-@@ -791,11 +791,13 @@ struct vk_device_struct {
+@@ -855,11 +855,13 @@ struct vk_device_struct {
      PFN_vkGetMemoryFdKHR pfn_vkGetMemoryFdKHR = nullptr;
      std::array<vk_pipeline, 3> pipeline_mul_mat_vec_q4_xdna2;
      std::array<vk_pipeline, 3> pipeline_mul_mat_vec_q4v3_xdna2;
@@ -32,7 +32,7 @@ index 804b4088d..f17c342da 100644
      vk_pipeline pipeline_check_finite_xdna2;
      bool fp16;
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 41288b5a5..44ac5af86 100644
+index 44e169064..6c7fd7461 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -15,10 +15,12 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
@@ -146,7 +146,7 @@ index 41288b5a5..44ac5af86 100644
      if (tensor->type == GGML_TYPE_Q2_K) {
          GGML_ASSERT(xdna_unpack_q2_k_range(reinterpret_cast<const q2_xdna2_tile_t *>(ptr),
                      static_cast<uint8_t *>(data), tensor->ne[1], tensor->ne[0], offset, size));
-@@ -5043,6 +5088,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -5390,6 +5435,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                  device, device->pipeline_mul_mat_vec_q4v3_xdna2[input_type], "mul_mat_vec_q4v3_xdna2",
                  mul_mat_vec_q4v3_xdna2_f32_f32_len, mul_mat_vec_q4v3_xdna2_f32_f32_data,
                  "main", 3, 13 * sizeof(uint32_t), {1, 1, 1}, {input_type}, 1, false, true, force_wave32);
@@ -157,7 +157,7 @@ index 41288b5a5..44ac5af86 100644
              ggml_vk_create_pipeline(
                  device, device->pipeline_mul_mat_vec_bfp16_xdna2[input_type], "mul_mat_vec_bfp16_xdna2",
                  mul_mat_vec_bfp16_xdna2_f32_f32_len, mul_mat_vec_bfp16_xdna2_f32_f32_data,
-@@ -5063,6 +5112,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -5410,6 +5459,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                  device, device->pipeline_mul_mat_q4v3_xdna2[input_type], "mul_mat_q4v3_xdna2",
                  mul_mat_q4v3_xdna2_f32_f32_len, mul_mat_q4v3_xdna2_f32_f32_data,
                  "main", 3, 13 * sizeof(uint32_t), {1, 1, 1}, {input_type}, 1, false, true, force_wave32);
@@ -168,7 +168,7 @@ index 41288b5a5..44ac5af86 100644
          }
          for (uint32_t input_type = 0; input_type < device->pipeline_pack_bfp16_xdna2.size(); ++input_type) {
              ggml_vk_create_pipeline(
-@@ -9856,7 +9909,9 @@ static void ggml_vk_mul_mat_xdna2(ggml_backend_vk_context * ctx, vk_context & su
+@@ -10410,7 +10463,9 @@ static void ggml_vk_mul_mat_xdna2(ggml_backend_vk_context * ctx, vk_context & su
  
      const bool q2 = affine && src0->type == GGML_TYPE_Q2_K;
      const bool q4v3 = affine && src0->type == GGML_TYPE_Q4_K;
@@ -178,7 +178,7 @@ index 41288b5a5..44ac5af86 100644
          q2 ? ggml_vk_q2_xdna2_alloc_size(src0) :
          affine ? ggml_vk_bfp16_xdna2_alloc_size(src0) : ggml_vk_q4_xdna2_alloc_size(src0);
      const vk_subbuffer a_buf = {
-@@ -9883,14 +9938,16 @@ static void ggml_vk_mul_mat_xdna2(ggml_backend_vk_context * ctx, vk_context & su
+@@ -10437,14 +10492,16 @@ static void ggml_vk_mul_mat_xdna2(ggml_backend_vk_context * ctx, vk_context & su
          src0->type == GGML_TYPE_Q4_K ? 1u : 0u,
      };
  
@@ -198,7 +198,7 @@ index 41288b5a5..44ac5af86 100644
              ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
              ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
                  { a_buf, b_buf, d_buf }, pc, { CEIL_DIV(N, 32u), CEIL_DIV(M, 4u), batches });
-@@ -16941,7 +16998,7 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+@@ -18245,7 +18302,7 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
      }
  
      auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(buft->context);
@@ -207,7 +207,7 @@ index 41288b5a5..44ac5af86 100644
      const char * min_elems_env = getenv("GGML_XDNA_MIN_WEIGHT_ELEMS");
      const uint64_t min_elems = min_elems_env ? std::strtoull(min_elems_env, nullptr, 10) : 8388608;
      for (int i = 0; i < count; ++i) {
-@@ -16963,12 +17020,13 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+@@ -18267,12 +18324,13 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
              case GGML_TYPE_Q8_0: histogram[1] += elements; break;
              case GGML_TYPE_Q2_K: histogram[2] += elements; break;
              case GGML_TYPE_Q4_0: histogram[4] += elements; break;
@@ -222,7 +222,7 @@ index 41288b5a5..44ac5af86 100644
      if (min_model_elems_fn && total_eligible < min_model_elems_fn()) {
          if (getenv("GGML_XDNA_TRACE")) {
              GGML_LOG_INFO("ggml_vulkan: XDNA auto-bypass small model (%llu < %llu eligible elements)\n",
-@@ -17019,6 +17077,7 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+@@ -18323,6 +18381,7 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
          ggml_tensor * tensor = tensors[i];
          const bool repack = (supports_shape && ggml_vk_is_q4_xdna2_eligible(ctx->device, tensor) &&
              supports_shape(tensor->ne[0], tensor->ne[1])) || ggml_vk_should_repack_q4v3_xdna2(ctx->device, tensor) ||
@@ -230,7 +230,7 @@ index 41288b5a5..44ac5af86 100644
              ggml_vk_should_repack_bfp16_xdna2(ctx->device, tensor) ||
              ggml_vk_should_repack_q2_xdna2(ctx->device, tensor);
          const bool rms_weight = supports_rms && ggml_vk_xdna_attn_norm_weight(tensor) && supports_rms(tensor->ne[0]);
-@@ -17077,6 +17136,9 @@ size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buf
+@@ -18381,6 +18440,9 @@ size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buf
      if (ggml_vk_should_repack_q4v3_xdna2(ctx->device, tensor)) {
          return std::max<size_t>(ggml_nbytes(tensor), ggml_vk_q4v3_xdna2_alloc_size(tensor));
      }
@@ -240,7 +240,7 @@ index 41288b5a5..44ac5af86 100644
      if (ggml_vk_should_repack_q4_xdna2(ctx->device, tensor)) {
          return std::max<size_t>(ggml_nbytes(tensor), ggml_vk_q4_xdna2_alloc_size(tensor));
      }
-@@ -17159,16 +17221,20 @@ bool ggml_vk_export_tensor_dmabuf(const void * ggml_tensor_ptr, xdna_vk_slab_exp
+@@ -18463,16 +18525,20 @@ bool ggml_vk_export_tensor_dmabuf(const void * ggml_tensor_ptr, xdna_vk_slab_exp
      const bool is_q4x = ggml_vk_tensor_is_repacked_q4_xdna2(tensor);
      const bool is_affine = ggml_vk_tensor_is_repacked_affine_xdna2(tensor);
      out->byte_size = is_q4x ? ggml_vk_q4_xdna2_alloc_size(tensor) : ggml_nbytes(tensor);
@@ -263,7 +263,7 @@ index 41288b5a5..44ac5af86 100644
      }
      return true;
  }
-@@ -17297,7 +17363,8 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
+@@ -18601,7 +18667,8 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
      ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
  #ifdef GGML_VULKAN_XDNA_SHARED
      if (buf_ctx->xdna_weight_kind == vk_xdna_weight_kind::native &&
@@ -546,10 +546,10 @@ index 000000000..8c8fb419a
 +    }
 +}
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
-index bfa97de1e..2fa325858 100644
+index 1175e63fe..ce6f617cc 100644
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
-@@ -880,11 +880,13 @@ void process_shaders() {
+@@ -1011,11 +1011,13 @@ void process_shaders() {
      string_to_spv("solve_tri_f32", "solve_tri.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
      string_to_spv("mul_mat_vec_q4_xdna2_f32_f32", "mul_mat_vec_q4_xdna2.comp", {});
      string_to_spv("mul_mat_vec_q4v3_xdna2_f32_f32", "mul_mat_vec_q4v3_xdna2.comp", {});

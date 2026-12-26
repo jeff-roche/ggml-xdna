@@ -2,7 +2,7 @@
 
 ## Context & Motivation
 
-`GGML_TYPE_MXFP4` (`39`, OCP Microscaling FP4: 32 × 4-bit `E2M1` weights sharing one 8-bit power-of-two `E8M0` scale = `17 B / 32` weights = **`4.250 bpw`**) is already supported in our pinned `third_party/llama.cpp` (`38a69b8d`), and dense MXFP4 GGUFs are increasingly published for Blackwell-targeted and compact 4-bit local inference.
+`GGML_TYPE_MXFP4` (`39`, OCP Microscaling FP4: 32 × 4-bit `E2M1` weights sharing one 8-bit power-of-two `E8M0` scale = `17 B / 32` weights = **`4.250 bpw`**) is already supported in our pinned `third_party/llama.cpp` (`5fd721e94`), and dense MXFP4 GGUFs are increasingly published for Blackwell-targeted and compact 4-bit local inference.
 
 Today, `ggml-xdna` v0.9.0 routes `Q4_K` (`q4v3-4x8-v4-m512`, `4.500 bpw`), `Q4_0` (`q4-4x8-v4-m512`, `5.000 bpw`), and `Q8_0` (`bfp16-4x8-v4-m512`, `9.000 bpw`), while `GGML_TYPE_MXFP4` falls into the `other` histogram bucket and executes entirely on Vulkan.
 

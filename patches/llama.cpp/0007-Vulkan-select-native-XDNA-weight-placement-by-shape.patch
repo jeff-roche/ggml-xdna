@@ -1,13 +1,20 @@
-Subject: [PATCH 7/7] vk: select native weight placement before repacking
+From 04cbbffb3abbf2685aabe9cc62298b0371714453 Mon Sep 17 00:00:00 2001
+From: Jeff Roche <jwroche44@gmail.com>
+Date: Mon, 21 Dec 2026 01:25:40 -0500
+Subject: [PATCH 07/15] Vulkan: select native XDNA weight placement by shape
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 43 +++++++++++++++++++++-------
+ 1 file changed, 32 insertions(+), 11 deletions(-)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index bf451aa4fe249ed5fa428da9378f5e8b0de960f8..b8188eb378a49638ea0c037af70d4955383c4c55 100644
+index 86c06cc27..290ea483a 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -49,6 +49,28 @@ static bool ggml_vk_is_q4_xdna2_eligible(const vk_device & device, const ggml_te
      return true;
  }
-
+ 
 +#ifdef __linux__
 +using ggml_vk_xdna_supports_shape_fn = bool (*)(size_t, size_t);
 +
@@ -41,11 +48,11 @@ index bf451aa4fe249ed5fa428da9378f5e8b0de960f8..b8188eb378a49638ea0c037af70d4955
 +    if (!ggml_vk_should_repack_q4_xdna2(dev, tensor)) {
          return false;
      }
-
-@@ -16511,32 +16533,31 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+ 
+@@ -17815,32 +17837,31 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
          return ggml_vk_alloc_buffer(&ctx->device->buffer_type, bytes, true);
      };
-
+ 
 -    using supports_shape_fn = bool (*)(size_t, size_t);
      using supports_width_fn = bool (*)(size_t);
 -    const auto supports_shape = getenv("GGML_XDNA_KERNEL_DIR") ?
@@ -56,7 +63,7 @@ index bf451aa4fe249ed5fa428da9378f5e8b0de960f8..b8188eb378a49638ea0c037af70d4955
      }
 +    const auto supports_shape = ggml_vk_xdna_shape_policy();
      const auto supports_rms = reinterpret_cast<supports_width_fn>(ggml_vk_xdna_proc("ggml_xdna_prefill_supports_rms_width"));
-
+ 
      auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(buft->context);
      std::vector<ggml_tensor *> shared;
      std::vector<ggml_tensor *> local;
@@ -82,8 +89,8 @@ index bf451aa4fe249ed5fa428da9378f5e8b0de960f8..b8188eb378a49638ea0c037af70d4955
 +    if ((!has_q4_weights && shared.empty()) || local.empty()) {
          return ggml_backend_buft_alloc_buffer_n(&planner, tensors, count);
      }
-
-@@ -16581,7 +16602,7 @@ size_t ggml_backend_vk_buffer_type_get_max_size(ggml_backend_buffer_type_t buft)
+ 
+@@ -17885,7 +17906,7 @@ size_t ggml_backend_vk_buffer_type_get_max_size(ggml_backend_buffer_type_t buft)
  size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
  #ifdef GGML_VULKAN_XDNA_SHARED
      ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
@@ -92,3 +99,6 @@ index bf451aa4fe249ed5fa428da9378f5e8b0de960f8..b8188eb378a49638ea0c037af70d4955
          return std::max<size_t>(ggml_nbytes(tensor), ggml_vk_q4_xdna2_alloc_size(tensor));
      }
  #endif
+-- 
+2.98.0
+

@@ -1,7 +1,7 @@
-From bc136226583caede6f2cb7affa355a5e17b5cb55 Mon Sep 17 00:00:00 2001
+From fcd08839fcdc8f37d9d555c0163b2f02ac168f7f Mon Sep 17 00:00:00 2001
 From: Jeff Roche <jwroche44@gmail.com>
 Date: Mon, 21 Dec 2026 10:32:50 -0500
-Subject: [PATCH] vk: bypass XDNA for MoE models
+Subject: [PATCH 08/15] vk: bypass XDNA for MoE models
 
 Assisted-by: GPT-6.2 Sol
 ---
@@ -12,7 +12,7 @@ Assisted-by: GPT-6.2 Sol
  4 files changed, 74 insertions(+), 15 deletions(-)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
-index 2c0b5ea57..740bf7c56 100644
+index e84db073b..9c10c779e 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
 @@ -298,9 +298,9 @@ vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::Memory
@@ -28,10 +28,10 @@ index 2c0b5ea57..740bf7c56 100644
          if (device->prefer_host_memory) {
              buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-common.h b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
-index 06b9581a1..b4ee67c79 100644
+index 418cd2150..baac44bbb 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-common.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-common.h
-@@ -53,7 +53,7 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
+@@ -54,7 +54,7 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
  void * ggml_vk_xdna_proc(const char * name);
  #endif
  vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::MemoryPropertyFlags req_flags, vk::MemoryPropertyFlags fallback_flags = vk::MemoryPropertyFlags(0));
@@ -41,10 +41,10 @@ index 06b9581a1..b4ee67c79 100644
  void * ggml_vk_host_malloc(size_t size);
  void ggml_vk_host_free(void * ptr);
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-index f52b4d4ce..c37517c9d 100644
+index c6ec082b2..68acfabcd 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-@@ -784,6 +784,8 @@ struct vk_device_struct {
+@@ -848,6 +848,8 @@ struct vk_device_struct {
      uint64_t min_imported_host_pointer_alignment;
      bool external_memory_host {};
      bool external_memory_dmabuf {};
@@ -53,7 +53,7 @@ index f52b4d4ce..c37517c9d 100644
      bool xdna_repack_enabled {};
      PFN_vkGetMemoryFdKHR pfn_vkGetMemoryFdKHR = nullptr;
      std::array<vk_pipeline, 3> pipeline_mul_mat_vec_q4_xdna2;
-@@ -1523,10 +1525,13 @@ struct ggml_backend_vk_context {
+@@ -1675,10 +1677,13 @@ struct ggml_backend_vk_context {
      int32_t query_idx {};
  };
  
@@ -68,7 +68,7 @@ index f52b4d4ce..c37517c9d 100644
      std::unordered_map<size_t, bool> q4_xdna2_offsets; // offset -> flushed at repack
  
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index b8188eb37..44448a65b 100644
+index 290ea483a..c53b2a27a 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -52,6 +52,12 @@ static bool ggml_vk_is_q4_xdna2_eligible(const vk_device & device, const ggml_te
@@ -106,7 +106,7 @@ index b8188eb37..44448a65b 100644
          return false;
      }
  
-@@ -16286,6 +16294,13 @@ void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+@@ -17590,6 +17598,13 @@ void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
              release(ctx->dev_buffer->dmabuf_fd, ctx->dev_buffer->dmabuf_mapping_size);
          }
      }
@@ -120,7 +120,7 @@ index b8188eb37..44448a65b 100644
  #endif
      ggml_vk_destroy_buffer(ctx->dev_buffer);
      delete ctx;
-@@ -16493,23 +16508,43 @@ const char * ggml_backend_vk_buffer_type_name(ggml_backend_buffer_type_t buft) {
+@@ -17797,23 +17812,43 @@ const char * ggml_backend_vk_buffer_type_name(ggml_backend_buffer_type_t buft) {
      return ctx->name.c_str();
  }
  
@@ -167,7 +167,7 @@ index b8188eb37..44448a65b 100644
      return ggml_vk_alloc_buffer(buft, size, true);
  }
  
-@@ -16530,13 +16565,24 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+@@ -17834,13 +17869,24 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
      planner.iface.alloc_buffer_n = nullptr;
      planner.iface.alloc_buffer = [](ggml_backend_buffer_type_t type, size_t bytes) {
          auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(type->context);
@@ -194,7 +194,7 @@ index b8188eb37..44448a65b 100644
      const auto supports_shape = ggml_vk_xdna_shape_policy();
      const auto supports_rms = reinterpret_cast<supports_width_fn>(ggml_vk_xdna_proc("ggml_xdna_prefill_supports_rms_width"));
  
-@@ -16557,7 +16603,7 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+@@ -17861,7 +17907,7 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
          auto & group = (rms_weight || repack) ? shared : local;
          group.push_back(tensor);
      }
@@ -203,7 +203,7 @@ index b8188eb37..44448a65b 100644
          return ggml_backend_buft_alloc_buffer_n(&planner, tensors, count);
      }
  
-@@ -16565,7 +16611,14 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+@@ -17869,7 +17915,14 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
      // supplies tensor alignment, size limits and Vulkan backend ownership.
      ggml_backend_buffer_t buffers[2] = {};
      if (!shared.empty()) {
@@ -218,7 +218,7 @@ index b8188eb37..44448a65b 100644
      }
      if (buffers[0] || shared.empty()) {
          planner.iface.alloc_buffer = [](ggml_backend_buffer_type_t type, size_t bytes) {
-@@ -18572,11 +18625,12 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+@@ -20134,11 +20187,12 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
  #if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
      using supports_width_fn = bool (*)(size_t);
      using supports_shape_fn = bool (*)(size_t, size_t);
@@ -233,7 +233,7 @@ index b8188eb37..44448a65b 100644
          reinterpret_cast<bool (*)()>(ggml_vk_xdna_proc("ggml_xdna_prefill_supports_swiglu")) : nullptr;
      const bool swiglu_enabled = supports_swiglu && supports_swiglu();
      auto const &xdna_projection = [&](const ggml_tensor * node) {
-@@ -19114,7 +19168,7 @@ void * ggml_vk_xdna_proc(const char * name) {
+@@ -20691,7 +20745,7 @@ void * ggml_vk_xdna_proc(const char * name) {
  
  static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
  #if defined(GGML_VULKAN_XDNA_SHARED) && defined(__linux__)
@@ -243,5 +243,5 @@ index b8188eb37..44448a65b 100644
          using prefill_fn = int (*)(const void *);
          using prefill_group_fn = int (*)(const ggml_tensor * const *, size_t);
 -- 
-2.56.1
+2.98.0
 

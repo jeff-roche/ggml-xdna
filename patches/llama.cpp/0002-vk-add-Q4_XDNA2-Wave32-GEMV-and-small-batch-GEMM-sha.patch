@@ -1,7 +1,8 @@
-From c8a3cf41a1149b16ed116d2b394991e621199f95 Mon Sep 17 00:00:00 2001
+From 2a6996ba13349f5dcb4ebf211ec6676a6ad227bf Mon Sep 17 00:00:00 2001
 From: Jeff Roche <jwroche44@gmail.com>
 Date: Fri, 18 Dec 2026 22:04:12 -0500
-Subject: [PATCH 2/4] vk: add Q4_XDNA2 Wave32 GEMV and small-batch GEMM shaders
+Subject: [PATCH 02/15] vk: add Q4_XDNA2 Wave32 GEMV and small-batch GEMM
+ shaders
 
 ---
  ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 109 +++++++++++-
@@ -13,7 +14,7 @@ Subject: [PATCH 2/4] vk: add Q4_XDNA2 Wave32 GEMV and small-batch GEMM shaders
  create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_xdna2.comp
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 56359d25b..5c6a8627c 100644
+index 7725f7fff..854f60970 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -11,6 +11,8 @@
@@ -25,7 +26,7 @@ index 56359d25b..5c6a8627c 100644
  }
  
  static bool ggml_vk_is_q4_xdna2_eligible(const vk_device & device, const ggml_tensor * tensor) {
-@@ -4762,6 +4764,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -5109,6 +5111,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
          ggml_vk_create_pipeline(device, device->pipeline_top_k_rows[2], "top_k_rows_f32", top_k_rows_f32_len, top_k_rows_f32_data, "main", 6, sizeof(vk_op_top_k_rows_push_constants), {1, 1, 1}, {vk_top_k_rows_wg, vk_top_k_rows_max_top}, 1, true, true);
      }
  
@@ -44,7 +45,7 @@ index 56359d25b..5c6a8627c 100644
      for (auto &s : device->pipeline_solve_tri_f32) {
          const vk_solve_tri_pipeline_state &state = s.first;
  
-@@ -9497,6 +9511,62 @@ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const
+@@ -10051,6 +10065,62 @@ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const
      return VK_MUL_MAT_MAT;
  }
  
@@ -107,7 +108,7 @@ index 56359d25b..5c6a8627c 100644
  void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
      ggml_tensor * dst = cgraph->nodes[node_idx];
      ggml_tensor * src0 = dst->src[0];
-@@ -9505,6 +9575,16 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
+@@ -10059,6 +10129,16 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
  
      bool folded = false;
  
@@ -124,7 +125,7 @@ index 56359d25b..5c6a8627c 100644
      switch (ggml_vk_mul_mat_path(ctx, dst)) {
          case VK_MUL_MAT_SPLIT_M: {
              const bool fp8 = src0->type == GGML_TYPE_F8_E4M3 && (ctx->device->coopmat_fp8_support || ctx->device->coopmat2_fp8_support);
-@@ -16192,6 +16272,28 @@ void ggml_backend_vk_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_
+@@ -17494,6 +17574,28 @@ void ggml_backend_vk_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_
  
      vk_buffer buf = buf_ctx->dev_buffer;
  
@@ -153,7 +154,7 @@ index 56359d25b..5c6a8627c 100644
      ggml_vk_buffer_read(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, size);
  }
  
-@@ -16345,12 +16447,17 @@ size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buf
+@@ -17647,12 +17749,17 @@ size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buf
  }
  
  #ifdef GGML_VULKAN_XDNA_SHARED
@@ -484,10 +485,10 @@ index 000000000..cbbad2509
 +    }
 +}
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
-index d54b501ec..4eb88c6ca 100644
+index 510fd94df..7cdb29d1f 100644
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
-@@ -878,6 +878,8 @@ void process_shaders() {
+@@ -1009,6 +1009,8 @@ void process_shaders() {
      string_to_spv("opt_step_sgd_f32", "opt_step_sgd.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
  
      string_to_spv("solve_tri_f32", "solve_tri.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
@@ -497,5 +498,5 @@ index d54b501ec..4eb88c6ca 100644
      for (auto transpose : {false, true}) {
          for (auto unroll : {false, true}) {
 -- 
-2.56.1
+2.98.0
 

@@ -1,18 +1,22 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 9d94345a74fb602e0c74c5213af561fc60b1176e Mon Sep 17 00:00:00 2001
 From: ggml-xdna <dev@ggml-xdna>
 Date: Wed, 23 Dec 2026 07:55:00 -0500
-Subject: [PATCH 12/12] vk: split Q4_0 and Q4_K in XDNA catalog histogram
+Subject: [PATCH 12/15] vk: split Q4_0 and Q4_K in XDNA catalog histogram
 
 Track GGML_TYPE_Q4_0 separately in histogram[4] while keeping it in
 total_eligible so Q4_0 models do not hit small-model auto-bypass or select
 the Q4_K-only q4v3-4x8-v4-m512 catalog. Call ggml_xdna_begin_catalog_v2
 when exported and fall back to the legacy 4-element ggml_xdna_begin_catalog
 ABI otherwise.
+---
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp | 23 +++++++++++++++++++----
+ 1 file changed, 19 insertions(+), 4 deletions(-)
 
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index eb85d9f13..44e169064 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -16941,7 +16941,7 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+@@ -18245,7 +18245,7 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
      }
  
      auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(buft->context);
@@ -21,7 +25,7 @@ diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vu
      const char * min_elems_env = getenv("GGML_XDNA_MIN_WEIGHT_ELEMS");
      const uint64_t min_elems = min_elems_env ? std::strtoull(min_elems_env, nullptr, 10) : 8388608;
      for (int i = 0; i < count; ++i) {
-@@ -16959,16 +16959,16 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+@@ -18263,16 +18263,16 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
              continue;
          }
          switch (tensor->type) {
@@ -40,7 +44,7 @@ diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vu
      if (min_model_elems_fn && total_eligible < min_model_elems_fn()) {
          if (getenv("GGML_XDNA_TRACE")) {
              GGML_LOG_INFO("ggml_vulkan: XDNA auto-bypass small model (%llu < %llu eligible elements)\n",
-@@ -16981,9 +16981,24 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
+@@ -18285,9 +18285,24 @@ static ggml_backend_buffer_t ggml_vk_alloc_tensors(ggml_backend_buffer_type_t bu
          return ggml_backend_buft_alloc_buffer_n(&planner, tensors, count);
      }
  
@@ -66,3 +70,6 @@ diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vu
          planner.iface.alloc_buffer = [](ggml_backend_buffer_type_t type, size_t bytes) {
              auto * ctx = static_cast<ggml_backend_vk_buffer_type_context *>(type->context);
              return ggml_vk_alloc_buffer(&ctx->device->buffer_type, bytes, false);
+-- 
+2.98.0
+
