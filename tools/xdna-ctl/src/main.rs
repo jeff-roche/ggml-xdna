@@ -23,9 +23,11 @@ Usage: xdna-ctl <command>
   status                                       Show NPU status
   doctor                                       Check the installation
   set-power-mode <default|performance|turbo>   Change the NPU power mode
-  model --help                                 List, inspect, benchmark, or launch local GGUF models
-  bench <model> [options]                      Benchmark a model (alias for 'model bench')
-  completions bash                             Print the Bash completion script
+  model --help                                 List, inspect, benchmark, or launch local/HF GGUF models
+  run <model|-hf repo[:quant]> [args]          Run a model with llama-cli (alias for 'model run')
+  serve <model|-hf repo[:quant]> [args]        Serve a model with llama-server (--jinja enabled)
+  bench <model|-hf repo[:quant]> [options]     Benchmark a model (alias for 'model bench')
+  completions <bash|zsh|fish>                  Print the shell completion script
   update [--check]                             Update the installed ggml-xdna bundle or check for a newer release
   --version                                    Show this executable's release version";
 const Q4V3_DUAL4X4_V4_M512: &str =
@@ -42,10 +44,19 @@ const BFP16_V4_M512: &str = include_str!("../../../assets/kernels/bfp16-4x8-v4-m
 const LEGACY_BANKED: &str = include_str!("../../../assets/kernels/wp08-m256-runtime/SHA256SUMS");
 const LEGACY_BFP16: &str = include_str!("../../../assets/kernels/bfp16-4x8/SHA256SUMS");
 const BASH_COMPLETIONS: &str = include_str!("../completions/xdna-ctl.bash");
+const ZSH_COMPLETIONS: &str = include_str!("../completions/xdna-ctl.zsh");
+const FISH_COMPLETIONS: &str = include_str!("../completions/xdna-ctl.fish");
 const RELEASE_VERSION: &str = match option_env!("GGML_XDNA_RELEASE_VERSION") {
     Some(version) => version,
     None => "dev",
 };
+
+#[derive(Debug, PartialEq, Eq)]
+enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action<'a> {
@@ -54,7 +65,7 @@ enum Action<'a> {
     SetPowerMode(PowerMode),
     Model(models::Action<'a>),
     Bench(bench::CommandAction<'a>),
-    BashCompletions,
+    Completions(Shell),
     Update { check_only: bool },
     Version,
     Help,
@@ -77,8 +88,15 @@ fn parse(args: &[OsString]) -> Result<Action<'_>, &'static str> {
             _ => Err("Unknown power mode."),
         },
         [arg, rest @ ..] if arg == "model" => models::parse(rest).map(Action::Model),
+        [arg, rest @ ..] if arg == "run" => models::parse_run(rest).map(Action::Model),
+        [arg, rest @ ..] if arg == "serve" => models::parse_serve(rest).map(Action::Model),
         [arg, rest @ ..] if arg == "bench" => bench::parse(rest).map(Action::Bench),
-        [arg, shell] if arg == "completions" && shell == "bash" => Ok(Action::BashCompletions),
+        [arg, shell] if arg == "completions" => match shell.to_str() {
+            Some("bash") => Ok(Action::Completions(Shell::Bash)),
+            Some("zsh") => Ok(Action::Completions(Shell::Zsh)),
+            Some("fish") => Ok(Action::Completions(Shell::Fish)),
+            _ => Err("Unknown shell. Choose bash, zsh, or fish."),
+        },
         _ => Err("Invalid arguments."),
     }
 }
@@ -680,10 +698,17 @@ fn main() -> ExitCode {
             println!("xdna-ctl {RELEASE_VERSION}");
             return ExitCode::SUCCESS;
         }
-        Ok(Action::BashCompletions) => std::io::stdout()
-            .lock()
-            .write_all(BASH_COMPLETIONS.as_bytes())
-            .map_err(Into::into),
+        Ok(Action::Completions(shell)) => {
+            let script = match shell {
+                Shell::Bash => BASH_COMPLETIONS,
+                Shell::Zsh => ZSH_COMPLETIONS,
+                Shell::Fish => FISH_COMPLETIONS,
+            };
+            std::io::stdout()
+                .lock()
+                .write_all(script.as_bytes())
+                .map_err(Into::into)
+        }
         Ok(Action::Help) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -716,9 +741,36 @@ mod tests {
         assert!(parse(&["doctor".into(), "extra".into()]).is_err());
         assert_eq!(
             parse(&["completions".into(), "bash".into()]),
-            Ok(Action::BashCompletions)
+            Ok(Action::Completions(Shell::Bash))
         );
-        assert!(parse(&["completions".into(), "zsh".into()]).is_err());
+        assert_eq!(
+            parse(&["completions".into(), "zsh".into()]),
+            Ok(Action::Completions(Shell::Zsh))
+        );
+        assert_eq!(
+            parse(&["completions".into(), "fish".into()]),
+            Ok(Action::Completions(Shell::Fish))
+        );
+        assert!(parse(&["completions".into(), "pwsh".into()]).is_err());
+        let run_args: Vec<OsString> = ["run", "model.gguf"].iter().map(Into::into).collect();
+        assert_eq!(
+            parse(&run_args),
+            Ok(Action::Model(models::Action::Run(
+                models::ModelSource::Local(OsStr::new("model.gguf")),
+                &run_args[2..],
+            )))
+        );
+        let serve_args: Vec<OsString> = ["serve", "-hf", "org/model:Q4_K_M"]
+            .iter()
+            .map(Into::into)
+            .collect();
+        assert_eq!(
+            parse(&serve_args),
+            Ok(Action::Model(models::Action::Serve(
+                models::ModelSource::HuggingFace(OsStr::new("org/model:Q4_K_M")),
+                &serve_args[3..],
+            )))
+        );
         assert_eq!(
             parse(&["update".into(), "--check".into()]),
             Ok(Action::Update { check_only: true })
@@ -730,7 +782,7 @@ mod tests {
         assert_eq!(
             parse(&["bench".into(), "model.gguf".into(), "--compare".into()]),
             Ok(Action::Bench(bench::CommandAction::Run(bench::Options {
-                model: OsStr::new("model.gguf"),
+                model: models::ModelSource::Local(OsStr::new("model.gguf")),
                 compare: true,
                 energy: false,
                 trace: false,

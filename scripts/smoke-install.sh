@@ -22,6 +22,9 @@ for file in bin/llama-cli bin/llama-server bin/llama-bench bin/xdna-ctl lib/libg
     if grep -E 'lib(ggml|llama|mtmd).*=>' <<< "$deps" | grep -vF "$prefix/"; then exit 1; fi
 done
 "$prefix/bin/xdna-ctl" --help
+for shell in bash zsh fish; do
+    test -n "$("$prefix/bin/xdna-ctl" completions "$shell")"
+done
 version=${name#ggml-xdna-}
 version=${version%-linux-x86_64.tar.gz}
 test "$("$prefix/bin/xdna-ctl" --version)" = "xdna-ctl $version"

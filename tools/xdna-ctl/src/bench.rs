@@ -11,10 +11,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub(crate) const USAGE: &str = "\
-Usage: xdna-ctl model bench <model> [options] [-- llama-bench args]
-       xdna-ctl bench <model> [options] [-- llama-bench args]
+Usage: xdna-ctl model bench <model|-hf repo[:q]> [options] [-- llama-bench args]
+       xdna-ctl bench <model|-hf repo[:q]> [options] [-- llama-bench args]
 
-Run the bundled llama-bench with XDNA-ready defaults (-dev Vulkan0 -ngl 99
+Run the bundled llama-bench with XDNA-ready defaults (-dev VulkanN -ngl 99
 -b 512 -ub 512 -p 512,2048 -n 128) or compare stock Vulkan vs. XDNA hybrid.
 
 Options:
@@ -49,7 +49,7 @@ pub(crate) enum OutputFormat {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Options<'a> {
-    pub model: &'a OsStr,
+    pub model: models::ModelSource<'a>,
     pub compare: bool,
     pub energy: bool,
     pub trace: bool,
@@ -177,7 +177,7 @@ pub(crate) fn parse(args: &[OsString]) -> Result<CommandAction<'_>, &'static str
         return Ok(CommandAction::Help);
     }
 
-    let mut model: Option<&OsStr> = None;
+    let mut model: Option<models::ModelSource<'_>> = None;
     let mut compare = false;
     let mut energy = false;
     let mut trace = false;
@@ -210,12 +210,23 @@ pub(crate) fn parse(args: &[OsString]) -> Result<CommandAction<'_>, &'static str
             }
             format = OutputFormat::Markdown;
         } else if model.is_none() {
-            if arg.as_encoded_bytes().starts_with(b"-") {
+            if let Some(inline_spec) = models::parse_hf_flag(arg.as_os_str()) {
+                let spec = match inline_spec {
+                    Some(spec) => spec,
+                    None => iter
+                        .next()
+                        .map(OsString::as_os_str)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("Missing repository spec after -hf.")?,
+                };
+                model = Some(models::ModelSource::HuggingFace(spec));
+            } else if arg.as_encoded_bytes().starts_with(b"-") {
                 return Err(
                     "Unknown bench option. Pass llama-bench flags after '--' or see 'xdna-ctl bench --help'.",
                 );
+            } else {
+                model = Some(models::ModelSource::Local(arg.as_os_str()));
             }
-            model = Some(arg.as_os_str());
         } else {
             extra_args.push(arg.as_os_str());
         }
@@ -250,7 +261,7 @@ fn has_flag(args: &[&OsStr], short: &str, long: &str) -> bool {
 }
 
 fn build_llama_bench_args(
-    model_path: &Path,
+    target: &models::ResolvedModelTarget,
     vulkan_device: &str,
     extra_args: &[&OsStr],
     structured: bool,
@@ -280,8 +291,7 @@ fn build_llama_bench_args(
         args.push(OsString::from("-n"));
         args.push(OsString::from("128"));
     }
-    args.push(OsString::from("-m"));
-    args.push(model_path.as_os_str().to_os_string());
+    target.push_args(&mut args);
     args.extend(extra_args.iter().map(|arg| (*arg).to_os_string()));
     if structured {
         // Place structured output flags last so llama-bench always emits JSONL + progress.
@@ -581,7 +591,7 @@ fn compute_energy(
 
 fn run_structured_arm(
     executable: &Path,
-    model_path: &Path,
+    target: &models::ResolvedModelTarget,
     vulkan_device: &str,
     extra_args: &[&OsStr],
     mode: BenchMode,
@@ -589,7 +599,7 @@ fn run_structured_arm(
     trace: bool,
 ) -> io::Result<RunReport> {
     let sample_pss = trace;
-    let bench_args = build_llama_bench_args(model_path, vulkan_device, extra_args, true);
+    let bench_args = build_llama_bench_args(target, vulkan_device, extra_args, true);
     let mut command = Command::new(executable);
     command.args(&bench_args);
     apply_mode_env(&mut command, mode, trace);
@@ -1222,14 +1232,14 @@ pub(crate) fn execute(action: CommandAction<'_>) -> io::Result<()> {
         CommandAction::Run(opts) => opts,
     };
 
-    let (model_path, model_bytes) = models::model_file(opts.model)?;
+    let (target, model_bytes) = models::resolve_source(opts.model)?;
+    let model_path = target.as_display_path();
     let executable = models::resolve_tool("llama-bench");
     let vulkan_device = crate::detected_vulkan_device();
 
     // Plain default mode: exec llama-bench directly with XDNA-ready defaults.
     if !opts.compare && !opts.energy && !opts.trace && opts.format == OutputFormat::Auto {
-        let bench_args =
-            build_llama_bench_args(&model_path, &vulkan_device, &opts.extra_args, false);
+        let bench_args = build_llama_bench_args(&target, &vulkan_device, &opts.extra_args, false);
         let mut command = Command::new(&executable);
         command.args(&bench_args);
         apply_mode_env(&mut command, BenchMode::Default, false);
@@ -1265,7 +1275,7 @@ pub(crate) fn execute(action: CommandAction<'_>) -> io::Result<()> {
         );
         let stock = run_structured_arm(
             &executable,
-            &model_path,
+            &target,
             &vulkan_device,
             &opts.extra_args,
             BenchMode::Stock,
@@ -1279,7 +1289,7 @@ pub(crate) fn execute(action: CommandAction<'_>) -> io::Result<()> {
         );
         let hybrid = run_structured_arm(
             &executable,
-            &model_path,
+            &target,
             &vulkan_device,
             &opts.extra_args,
             BenchMode::Hybrid,
@@ -1293,7 +1303,7 @@ pub(crate) fn execute(action: CommandAction<'_>) -> io::Result<()> {
                 println!(
                     "{}",
                     format_compare_json(
-                        &model_path,
+                        model_path,
                         model_bytes,
                         &stock,
                         &hybrid,
@@ -1306,7 +1316,7 @@ pub(crate) fn execute(action: CommandAction<'_>) -> io::Result<()> {
             OutputFormat::Auto | OutputFormat::Markdown => {
                 print!(
                     "{}",
-                    format_compare_table(&model_path, &stock, &hybrid, &rows, &cfg)
+                    format_compare_table(model_path, &stock, &hybrid, &rows, &cfg)
                 );
             }
         }
@@ -1317,7 +1327,7 @@ pub(crate) fn execute(action: CommandAction<'_>) -> io::Result<()> {
         );
         let report = run_structured_arm(
             &executable,
-            &model_path,
+            &target,
             &vulkan_device,
             &opts.extra_args,
             BenchMode::Default,
@@ -1329,7 +1339,7 @@ pub(crate) fn execute(action: CommandAction<'_>) -> io::Result<()> {
                 println!(
                     "{}",
                     format_single_json(
-                        &model_path,
+                        model_path,
                         model_bytes,
                         &report,
                         sensor.as_ref(),
@@ -1338,7 +1348,7 @@ pub(crate) fn execute(action: CommandAction<'_>) -> io::Result<()> {
                 );
             }
             OutputFormat::Auto | OutputFormat::Markdown => {
-                print!("{}", format_single_table(&model_path, &report, &cfg));
+                print!("{}", format_single_table(model_path, &report, &cfg));
             }
         }
     }
@@ -1377,7 +1387,7 @@ mod tests {
         assert_eq!(
             parse(&args),
             Ok(CommandAction::Run(Options {
-                model: OsStr::new("Qwen3-14B.gguf"),
+                model: models::ModelSource::Local(OsStr::new("Qwen3-14B.gguf")),
                 compare: true,
                 energy: true,
                 trace: true,
@@ -1393,6 +1403,27 @@ mod tests {
             }))
         );
 
+        let hf_args = os_vec(&[
+            "--compare",
+            "-hf",
+            "bartowski/Qwen3-14B-GGUF:Q8_0",
+            "--json",
+        ]);
+        assert_eq!(
+            parse(&hf_args),
+            Ok(CommandAction::Run(Options {
+                model: models::ModelSource::HuggingFace(OsStr::new(
+                    "bartowski/Qwen3-14B-GGUF:Q8_0"
+                )),
+                compare: true,
+                energy: false,
+                trace: false,
+                format: OutputFormat::Json,
+                extra_args: vec![],
+            }))
+        );
+        assert!(parse(&os_vec(&["-hf"])).is_err());
+
         let inline_extra = os_vec(&[
             "model.gguf",
             "--json",
@@ -1405,7 +1436,7 @@ mod tests {
         assert_eq!(
             parse(&inline_extra),
             Ok(CommandAction::Run(Options {
-                model: OsStr::new("model.gguf"),
+                model: models::ModelSource::Local(OsStr::new("model.gguf")),
                 compare: false,
                 energy: false,
                 trace: false,
@@ -1427,8 +1458,8 @@ mod tests {
 
     #[test]
     fn builds_default_llama_bench_args_without_duplicating_overrides() {
-        let model = Path::new("/models/test.gguf");
-        let defaults = build_llama_bench_args(model, "Vulkan0", &[], false);
+        let model = models::ResolvedModelTarget::Local(PathBuf::from("/models/test.gguf"));
+        let defaults = build_llama_bench_args(&model, "Vulkan0", &[], false);
         assert_eq!(
             defaults,
             os_vec(&[
@@ -1449,8 +1480,17 @@ mod tests {
             ])
         );
 
-        let multi_gpu = build_llama_bench_args(model, "Vulkan1", &[], false);
+        let multi_gpu = build_llama_bench_args(&model, "Vulkan1", &[], false);
         assert_eq!(&multi_gpu[..2], &os_vec(&["-dev", "Vulkan1"])[..]);
+
+        let hf_target = models::ResolvedModelTarget::HuggingFace(OsString::from(
+            "bartowski/Qwen3-14B-GGUF:Q8_0",
+        ));
+        let hf_built = build_llama_bench_args(&hf_target, "Vulkan1", &[], false);
+        assert!(hf_built
+            .windows(2)
+            .any(|w| w == os_vec(&["-hf", "bartowski/Qwen3-14B-GGUF:Q8_0"]).as_slice()));
+        assert!(!hf_built.contains(&OsString::from("-m")));
 
         let overrides = [
             OsStr::new("-p"),
@@ -1461,7 +1501,7 @@ mod tests {
             OsStr::new("-r"),
             OsStr::new("1"),
         ];
-        let built = build_llama_bench_args(model, "Vulkan0", &overrides, true);
+        let built = build_llama_bench_args(&model, "Vulkan0", &overrides, true);
         assert_eq!(
             built,
             os_vec(&[

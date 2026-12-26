@@ -1,36 +1,52 @@
 ---
 title: Quickstart
-description: Run a model, serve it over HTTP, and measure prompt processing.
+description: Run a model, serve it over HTTP, and measure prompt processing with xdna-ctl.
 ---
 
-## Manage local GGUFs with `xdna-ctl`
+Use `xdna-ctl` to run, serve, and benchmark models with XDNA-ready defaults (`-dev VulkanN -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0`, plus `--jinja` on `serve`). `xdna-ctl` automatically detects your integrated Mesa RADV `VulkanN` device index on multi-GPU hosts.
 
-Put your GGUFs in `~/.cache/ggml-xdna/models`, or point `GGML_XDNA_MODELS_DIR` at your existing model directory. `xdna-ctl` lists the files in that directory and its subdirectories without importing or copying them.
+## Run, serve, and benchmark with `xdna-ctl`
+
+Run local GGUFs from `~/.cache/ggml-xdna/models` (or set `GGML_XDNA_MODELS_DIR`), pass an absolute/`./` path, or fetch directly from Hugging Face with `-hf <repo>[:quant]`:
 
 ```sh
+# Local GGUF inventory
 xdna-ctl model list
 xdna-ctl model show Qwen_Qwen3-14B-Q4_K_M.gguf
-xdna-ctl model run Qwen_Qwen3-14B-Q4_K_M.gguf -- -p "Summarize this document."
-xdna-ctl model serve Qwen_Qwen3-14B-Q4_K_M.gguf -- --alias local-model
-xdna-ctl model bench Qwen_Qwen3-14B-Q4_K_M.gguf
-xdna-ctl bench Qwen_Qwen3-14B-Q4_K_M.gguf --compare --trace -- -r 1 --no-warmup
+
+# Top-level shortcuts (run, serve, bench)
+xdna-ctl run Qwen_Qwen3-14B-Q4_K_M.gguf -- -p "Summarize this document."
+xdna-ctl serve Qwen_Qwen3-14B-Q4_K_M.gguf -- --alias local-model
+xdna-ctl bench Qwen_Qwen3-14B-Q4_K_M.gguf --compare --energy --trace
+
+# Or pull & run straight from Hugging Face (no pre-downloaded .gguf needed)
+xdna-ctl run -hf bartowski/Qwen_Qwen3-14B-GGUF:Q8_0
+xdna-ctl serve -hf bartowski/Qwen_Qwen3-14B-GGUF:Q8_0 -- --alias local-model
+xdna-ctl bench -hf bartowski/Qwen_Qwen3-14B-GGUF:Q8_0 --compare --energy --trace
 ```
 
-Use a path shown by `model list`, an absolute path, or a path beginning with `./` or `../`. For split GGUFs, pass the first shard. `run`, `serve`, and `bench` use the bundled llama.cpp tools with Vulkan and the recommended prefill batch settings (`-dev Vulkan0 -ngl 99 -b 512 -ub 512`). The server binds to `127.0.0.1` unless you override it. Additional flags are passed through to the underlying executable.
+The server binds to `127.0.0.1:8080` with `--jinja` enabled by default so chat templates and tool calling work out of the box (pass `--no-jinja` to disable). Additional flags are passed straight through to `llama-cli`, `llama-server`, or `llama-bench`.
 
-`xdna-ctl model bench` (or the top-level `xdna-ctl bench` alias) defaults to `-p 512,2048 -n 128`. Add `--compare` to run matched same-build stock Vulkan vs. XDNA hybrid benchmarks with throughput and AMDGPU hwmon PPT `J/token` deltas, `--energy` to sample PPT power on a single run, `--trace` to report catalog selection, NPU dispatches/warnings, and peak PRIME / PSS memory, or `--markdown` / `--json` for report-ready output. See the [benchmarking guide](../../guides/benchmarking/) for full flag details and examples.
+`xdna-ctl bench` defaults to `-p 512,2048 -n 128`. Add `--compare` to run matched same-build stock Vulkan vs. XDNA hybrid benchmarks with throughput and AMDGPU hwmon PPT `J/token` deltas, `--energy` to sample PPT power on a single run, `--trace` to report catalog selection, NPU dispatches/warnings, and peak PRIME / PSS memory, or `--markdown` / `--json` for report-ready output. See the [benchmarking guide](../../guides/benchmarking/) for full flag details and examples.
 
-For Bash autocomplete, add this line to `~/.bashrc`:
+### Shell completions (Bash, Zsh, Fish)
 
-```bash
+Enable autocomplete for subcommands, power modes, `-hf`, `bench` flags, and local GGUF inventory paths:
+
+```sh
+# Bash (~/.bashrc)
 source <(xdna-ctl completions bash)
+
+# Zsh (~/.zshrc)
+xdna-ctl completions zsh > "${fpath[1]}/_xdna-ctl"
+
+# Fish
+xdna-ctl completions fish > ~/.config/fish/completions/xdna-ctl.fish
 ```
 
-Completion suggests subcommands, power modes, `bench` flags, and GGUF paths from your inventory.
+## Advanced: run `llama.cpp` directly
 
-## Run llama.cpp directly
-
-After [installing the v0.9.0 bundle](../installation/), run `xdna-ctl doctor` and check all seven catalog lines. Use the bundled executables on `PATH`, or prefix each with `/usr/local/bin/` or `~/.local/bin/`. Substitute your local GGUF paths.
+After [installing the v0.9.0 bundle](../installation/), run `xdna-ctl doctor` to verify all seven catalog lines and note your integrated Mesa RADV `VulkanN` index. Use the bundled executables on `PATH` (or prefix with `/usr/local/bin/` or `~/.local/bin/`):
 
 ```sh
 llama-cli -dev Vulkan0 -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0 \
@@ -49,6 +65,6 @@ The first model selects `q4v3-dual4x4-v4-m512`; `Q4_0` selects `q4-dual4x4-v4-m5
 
 For a single prompt, `--ctx-checkpoints 0` prevents the interactive tools from splitting prefill around saved context boundaries. An unaligned microbatch stays on Vulkan.
 
-To see native work, set `GGML_XDNA_TRACE=1` and run the benchmark or give `llama-cli` a sufficiently long prompt. Look for `[ggml-xdna] kernel catalog:` and `[ggml-xdna] NPU prefill M=...`. A catalog message alone indicates discovery; the prefill message confirms dispatch. Short prompts, small batches and decode can use Vulkan.
+To see native work, set `GGML_XDNA_TRACE=1` and run the benchmark or give `llama-cli` a sufficiently long prompt. Look for `[ggml-xdna] kernel catalog:`, `[ggml-xdna] prefill threshold:`, and `[ggml-xdna] NPU prefill M=...`. Short prompts, small batches, and decode stay on Vulkan.
 
 For a same-build stock comparison, use `xdna-ctl bench <model> --compare --trace`, or run `llama-bench` directly with `GGML_XDNA_DISABLE_SHARED=1`. See [configuration](../../reference/configuration/) for additional knobs.
