@@ -58,11 +58,21 @@ jobs:
           XDNA_KERNEL_ROOT="$RUNNER_TEMP/kernels" bash scripts/package-release.sh "$version"
           (cd dist && sha256sum --check SHA256SUMS)
           bash scripts/smoke-install.sh "dist/ggml-xdna-$version-linux-x86_64.tar.gz"
+      - name: Resolve release notes path
+        id: release_notes
+        if: github.ref_type == 'tag' && (github.event_name == 'push' || !inputs.dry_run)
+        run: |
+          notes="docs/RELEASE-NOTES-${GITHUB_REF_NAME}.md"
+          if [[ -f "$notes" ]]; then
+            echo "body_path=$notes" >> "$GITHUB_OUTPUT"
+          else
+            echo "body_path=" >> "$GITHUB_OUTPUT"
+          fi
       - uses: softprops/action-gh-release@v3
         if: github.ref_type == 'tag' && (github.event_name == 'push' || !inputs.dry_run)
         with:
           generate_release_notes: true
-          body_path: ${{ github.ref_name == 'v0.9.0' && 'docs/RELEASE-NOTES-v0.9.0.md' || (github.ref_name == 'v0.8.0' && 'docs/RELEASE-NOTES-v0.8.0.md' || '') }}
+          body_path: ${{ steps.release_notes.outputs.body_path }}
           fail_on_unmatched_files: true
           files: |
             dist/ggml-xdna-*.tar.gz

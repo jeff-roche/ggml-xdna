@@ -7,12 +7,12 @@ Use an AMD Ryzen AI system with a `4×8` XDNA 2 array, a Linux kernel with the i
 
 ## System-wide install
 
-Download the [v0.9.0 Linux archive](https://github.com/jeff-roche/ggml-xdna/releases/download/v0.9.0/ggml-xdna-v0.9.0-linux-x86_64.tar.gz) and its [`SHA256SUMS`](https://github.com/jeff-roche/ggml-xdna/releases/download/v0.9.0/SHA256SUMS). From the download directory:
+Download the [v0.9.1 Linux archive](https://github.com/jeff-roche/ggml-xdna/releases/download/v0.9.1/ggml-xdna-v0.9.1-linux-x86_64.tar.gz) and its [`SHA256SUMS`](https://github.com/jeff-roche/ggml-xdna/releases/download/v0.9.1/SHA256SUMS). From the download directory:
 
 ```sh
 sha256sum -c SHA256SUMS
-tar -xf ggml-xdna-v0.9.0-linux-x86_64.tar.gz
-sudo env PREFIX=/usr/local ./ggml-xdna-v0.9.0-linux-x86_64/install.sh
+tar -xf ggml-xdna-v0.9.1-linux-x86_64.tar.gz
+sudo env PREFIX=/usr/local ./ggml-xdna-v0.9.1-linux-x86_64/install.sh
 /usr/local/bin/xdna-ctl doctor
 ```
 
@@ -51,5 +51,5 @@ For a user-only install, run `"$HOME/.local/bin/xdna-ctl" update` without `sudo`
 If you download a release tarball manually, you can upgrade an existing prefix in one step with `--upgrade`:
 
 ```sh
-sudo env PREFIX=/usr/local ./ggml-xdna-v0.9.0-linux-x86_64/install.sh --upgrade
+sudo env PREFIX=/usr/local ./ggml-xdna-v0.9.1-linux-x86_64/install.sh --upgrade
 ```

@@ -39,7 +39,7 @@ Same-build stock Mesa RADV Vulkan versus XDNA 2 hybrid on **AMD Ryzen AI 7 PRO 3
 | [Mistral 5 Nano 95B-A7B](docs/benchmarks/mistral-5-nano-95b-a7b.md) (`49.70 GiB`) | `bfp16-4x8-v4-m512` (`0 MiB` swap @ 64K) | **+11.30%** *(fresh `-fa 1`)* / -2.84% *(28W)* | -4.32% *(28W)* | +2.9% *(28W)* | **-2.58%** | 3.897 |
 | OLMoE-1B-7B (`3.92 GiB`, control) | Auto-bypass (`0` NPU ops) | -0.60% | -1.09% | parity | -1.01% | **0.000** |
 
-See the [v0.9.0 release notes](docs/RELEASE-NOTES-v0.9.0.md), [dense crossover matrix](https://jeff-roche.github.io/ggml-xdna/benchmarks/dense-matrix/), [MoE & MXFP4 benchmarks](https://jeff-roche.github.io/ggml-xdna/benchmarks/moe-and-mxfp4/), and [Architecture & Engineering Log](https://jeff-roche.github.io/ggml-xdna/reference/architecture/) for full methodology and telemetry.
+See the [v0.9.1](docs/RELEASE-NOTES-v0.9.1.md) and [v0.9.0](docs/RELEASE-NOTES-v0.9.0.md) release notes, [dense crossover matrix](https://jeff-roche.github.io/ggml-xdna/benchmarks/dense-matrix/), [MoE & MXFP4 benchmarks](https://jeff-roche.github.io/ggml-xdna/benchmarks/moe-and-mxfp4/), and [Architecture & Engineering Log](https://jeff-roche.github.io/ggml-xdna/reference/architecture/) for full methodology and telemetry.
 
 ## How it works
 
@@ -55,8 +55,8 @@ Download the archive and `SHA256SUMS` from the same [release](https://github.com
 
 ```sh
 sha256sum -c SHA256SUMS
-tar -xf ggml-xdna-v0.9.0-linux-x86_64.tar.gz
-sudo env PREFIX=/usr/local ./ggml-xdna-v0.9.0-linux-x86_64/install.sh
+tar -xf ggml-xdna-v0.9.1-linux-x86_64.tar.gz
+sudo env PREFIX=/usr/local ./ggml-xdna-v0.9.1-linux-x86_64/install.sh
 xdna-ctl doctor
 ```
 

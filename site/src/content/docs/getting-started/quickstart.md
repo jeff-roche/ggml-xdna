@@ -46,7 +46,7 @@ xdna-ctl completions fish > ~/.config/fish/completions/xdna-ctl.fish
 
 ## Advanced: run `llama.cpp` directly
 
-After [installing the v0.9.0 bundle](../installation/), run `xdna-ctl doctor` to verify all seven catalog lines and note your integrated Mesa RADV `VulkanN` index. Use the bundled executables on `PATH` (or prefix with `/usr/local/bin/` or `~/.local/bin/`):
+After [installing the v0.9.1 bundle](../installation/), run `xdna-ctl doctor` to verify all seven catalog lines and note your integrated Mesa RADV `VulkanN` index. Use the bundled executables on `PATH` (or prefix with `/usr/local/bin/` or `~/.local/bin/`):
 
 ```sh
 llama-cli -dev Vulkan0 -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0 \
