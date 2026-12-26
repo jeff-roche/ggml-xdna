@@ -19,6 +19,7 @@ trap 'rmdir -- "$lock"' EXIT
 
 files=()
 while read -r digest file; do
+    [[ -n ${digest:-} && -n ${file:-} ]] || continue
     [[ -e $file || -L $file ]] || continue
     printf '%s  %s\n' "$digest" "$file" | sha256sum --check --status - || {
         echo "Installed file was modified: $prefix/$file. No files were removed." >&2
@@ -26,9 +27,27 @@ while read -r digest file; do
     }
     files+=("$file")
 done < "$manifest"
+
+# Collect unique parent directories under share/ggml-xdna from the manifest for bottom-up cleanup.
+declare -A dir_set=()
+while read -r _ file; do
+    [[ -n ${file:-} ]] || continue
+    [[ $file == share/ggml-xdna/* ]] || continue
+    dir=$(dirname -- "$file")
+    while [[ $dir == share/ggml-xdna/* && $dir != "share/ggml-xdna" ]]; do
+        dir_set["$dir"]=1
+        dir=$(dirname -- "$dir")
+    done
+done < "$manifest"
+
 rm -f -- "${files[@]}" "$manifest" share/ggml-xdna/uninstall.sh
 rmdir -- "$lock"
 trap - EXIT
-rmdir -- share/ggml-xdna/kernels/{q4v3-4x8-v4-m512,q4-4x8-v4-m512,bfp16-4x8-v4-m512,q4v3-dual4x4-v4-m512,q4-dual4x4-v4-m512,bfp16-dual4x4-v4-m512,mxfp4-dual4x4-v4-m512,wp08-m256-runtime,bfp16-4x8,xdna2-m256-4x8-bfp16} \
-    share/ggml-xdna/kernels share/ggml-xdna 2>/dev/null || true
+
+if (( ${#dir_set[@]} > 0 )); then
+    while IFS= read -r dir; do
+        rmdir -- "$dir" 2>/dev/null || true
+    done < <(printf '%s\n' "${!dir_set[@]}" | awk '{ print length($0) "\t" $0 }' | sort -rn | cut -f2-)
+fi
+rmdir -- share/ggml-xdna/kernels share/ggml-xdna 2>/dev/null || true
 echo "Removed ggml-xdna from $prefix."

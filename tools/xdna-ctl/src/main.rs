@@ -26,7 +26,7 @@ Usage: xdna-ctl <command>
   model --help                                 List, inspect, benchmark, or launch local GGUF models
   bench <model> [options]                      Benchmark a model (alias for 'model bench')
   completions bash                             Print the Bash completion script
-  update [--check]                             Update xdna-ctl or check for a newer release
+  update [--check]                             Update the installed ggml-xdna bundle or check for a newer release
   --version                                    Show this executable's release version";
 const Q4V3_DUAL4X4_V4_M512: &str =
     include_str!("../../../assets/kernels/q4v3-dual4x4-v4-m512/SHA256SUMS");
