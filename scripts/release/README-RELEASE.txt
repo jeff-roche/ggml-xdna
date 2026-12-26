@@ -15,12 +15,15 @@ Update just xdna-ctl system-wide: sudo -- /usr/local/bin/xdna-ctl update
 For a user-only install, run xdna-ctl update without sudo.
 Install a new release archive to upgrade llama.cpp, libraries, or kernels.
 
-The loader selects q4v3-4x8-v4-m512 for eligible Q4_K dense weights,
-q4-4x8-v4-m512 for Q4_0, and bfp16-4x8-v4-m512 for dominant Q8_0 dense models.
-MoE models default to Vulkan. xdna-ctl doctor verifies all three bundled
-catalogs. No environment settings are needed.
+The loader auto-selects bundled Dual-4x4 v4-m512 catalogs (n_align = 256,
+8-channel activation DMA) for Q4_K (q4v3-dual4x4-v4-m512), Q4_0
+(q4-dual4x4-v4-m512), dominant Q8_0 (bfp16-dual4x4-v4-m512), and MXFP4
+(mxfp4-dual4x4-v4-m512), with 4x8 v4-m512 catalogs also bundled. MoE models
+with >= 1.2B eligible 2D dense elements auto-route 2D projections to XDNA 2
+while smaller pure-routed MoEs auto-bypass to Vulkan. xdna-ctl doctor verifies
+all seven bundled catalogs. No environment settings are needed.
 An explicit GGML_XDNA_KERNEL_DIR selects another catalog; an empty value disables
-NPU dispatch. Q2 and unified experimental catalogs are built separately from source.
+NPU dispatch. Optional Q2 and unified catalogs are built separately from source.
 The host must provide glibc 2.39 or newer, the Vulkan loader, Mesa RADV,
 libstdc++, libgomp, OpenSSL 3 and zlib.
 Inference uses the in-tree amdxdna driver and does not require AMD XRT.

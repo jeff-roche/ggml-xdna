@@ -23,6 +23,14 @@ Usage: xdna-ctl <command>
   completions bash                             Print the Bash completion script
   update [--check]                             Update xdna-ctl or check for a newer release
   --version                                    Show this executable's release version";
+const Q4V3_DUAL4X4_V4_M512: &str =
+    include_str!("../../../assets/kernels/q4v3-dual4x4-v4-m512/SHA256SUMS");
+const Q4_DUAL4X4_V4_M512: &str =
+    include_str!("../../../assets/kernels/q4-dual4x4-v4-m512/SHA256SUMS");
+const BFP16_DUAL4X4_V4_M512: &str =
+    include_str!("../../../assets/kernels/bfp16-dual4x4-v4-m512/SHA256SUMS");
+const MXFP4_DUAL4X4_V4_M512: &str =
+    include_str!("../../../assets/kernels/mxfp4-dual4x4-v4-m512/SHA256SUMS");
 const Q4V3_V4_M512: &str = include_str!("../../../assets/kernels/q4v3-4x8-v4-m512/SHA256SUMS");
 const Q4_V4_M512: &str = include_str!("../../../assets/kernels/q4-4x8-v4-m512/SHA256SUMS");
 const BFP16_V4_M512: &str = include_str!("../../../assets/kernels/bfp16-4x8-v4-m512/SHA256SUMS");
@@ -105,7 +113,12 @@ fn resolve_from_candidates(selection: &OsStr, candidates: &[PathBuf]) -> Option<
                 path.parent()
             };
             let Some(root) = root else { continue };
-            for name in [catalog::Q4V3_RELEASE_CATALOG, catalog::Q4_RELEASE_CATALOG] {
+            for name in [
+                catalog::Q4V3_DUAL4X4_CATALOG,
+                catalog::Q4V3_RELEASE_CATALOG,
+                catalog::Q4_DUAL4X4_CATALOG,
+                catalog::Q4_RELEASE_CATALOG,
+            ] {
                 let candidate = root.join(name);
                 if !search.contains(&candidate) {
                     search.push(candidate);
@@ -168,30 +181,59 @@ fn check_catalog(path: &Path, checks: &str) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-fn promoted_catalogs(candidates: &[PathBuf]) -> Option<(PathBuf, PathBuf, PathBuf)> {
+const PROMOTED_CATALOG_SPECS: [(&str, &str, &str); 7] = [
+    (
+        "q4v3-dual4x4-v4-m512 (Q4_K Dual-4x4)",
+        catalog::Q4V3_DUAL4X4_CATALOG,
+        Q4V3_DUAL4X4_V4_M512,
+    ),
+    (
+        "q4-dual4x4-v4-m512 (Q4_0 Dual-4x4)",
+        catalog::Q4_DUAL4X4_CATALOG,
+        Q4_DUAL4X4_V4_M512,
+    ),
+    (
+        "bfp16-dual4x4-v4-m512 (Q8_0 Dual-4x4)",
+        catalog::BFP16_DUAL4X4_CATALOG,
+        BFP16_DUAL4X4_V4_M512,
+    ),
+    (
+        "mxfp4-dual4x4-v4-m512 (MXFP4 Dual-4x4)",
+        catalog::MXFP4_DUAL4X4_CATALOG,
+        MXFP4_DUAL4X4_V4_M512,
+    ),
+    (
+        "q4v3-4x8-v4-m512 (Q4_K)",
+        catalog::Q4V3_RELEASE_CATALOG,
+        Q4V3_V4_M512,
+    ),
+    (
+        "q4-4x8-v4-m512 (Q4_0)",
+        catalog::Q4_RELEASE_CATALOG,
+        Q4_V4_M512,
+    ),
+    (
+        "bfp16-4x8-v4-m512 (Q8_0)",
+        catalog::BFP16_RELEASE_CATALOG,
+        BFP16_V4_M512,
+    ),
+];
+
+fn promoted_catalogs(candidates: &[PathBuf]) -> Option<[PathBuf; 7]> {
     candidates
         .iter()
         .filter(|path| path.ends_with("kernels"))
         .find_map(|root| {
-            let q4v3 = root.join(catalog::Q4V3_RELEASE_CATALOG);
-            let q4 = root.join(catalog::Q4_RELEASE_CATALOG);
-            let bfp16 = root.join(catalog::BFP16_RELEASE_CATALOG);
-            (q4v3.is_dir() || q4.is_dir() || bfp16.is_dir()).then_some((q4v3, q4, bfp16))
+            let paths = PROMOTED_CATALOG_SPECS.map(|(_, name, _)| root.join(name));
+            paths.iter().any(|p| p.is_dir()).then_some(paths)
         })
 }
 
-fn catalog_checks(candidates: &[PathBuf]) -> [(bool, String); 3] {
+fn catalog_checks(candidates: &[PathBuf]) -> [(bool, String); 7] {
     let found = promoted_catalogs(candidates);
-    let (q4v3, q4, bfp16) = match found {
-        Some((a, b, c)) => (Some(a), Some(b), Some(c)),
-        None => (None, None, None),
-    };
-    [
-        ("q4v3-4x8-v4-m512 (Q4_K)", q4v3, Q4V3_V4_M512),
-        ("q4-4x8-v4-m512 (Q4_0)", q4, Q4_V4_M512),
-        ("bfp16-4x8-v4-m512 (Q8_0)", bfp16, BFP16_V4_M512),
-    ]
-    .map(|(label, path, sums)| {
+    std::array::from_fn(|i| {
+        let (label, _, sums) = PROMOTED_CATALOG_SPECS[i];
+        let path = found.as_ref().map(|paths| paths[i].clone());
         let result: Result<String, Box<dyn std::error::Error>> = path
             .ok_or_else(|| "no promoted catalogs found in the kernel search roots".into())
             .and_then(|path| {
@@ -222,6 +264,10 @@ fn print_catalog_checks(selection: &OsStr) -> bool {
             })
             .and_then(|path| {
                 let sums = match path.file_name().and_then(OsStr::to_str) {
+                    Some(catalog::Q4V3_DUAL4X4_CATALOG) => Q4V3_DUAL4X4_V4_M512,
+                    Some(catalog::Q4_DUAL4X4_CATALOG) => Q4_DUAL4X4_V4_M512,
+                    Some(catalog::BFP16_DUAL4X4_CATALOG) => BFP16_DUAL4X4_V4_M512,
+                    Some(catalog::MXFP4_DUAL4X4_CATALOG) => MXFP4_DUAL4X4_V4_M512,
                     Some(catalog::Q4V3_RELEASE_CATALOG) => Q4V3_V4_M512,
                     Some(catalog::Q4_RELEASE_CATALOG) => Q4_V4_M512,
                     Some(catalog::BFP16_RELEASE_CATALOG) => BFP16_V4_M512,
@@ -255,7 +301,7 @@ fn print_catalog_checks(selection: &OsStr) -> bool {
     println!(
         "Auto-PDI readiness: {}",
         if ready {
-            "ready for Q4_K, Q4_0, and Q8_0"
+            "ready for Q4_K, Q4_0, Q8_0, and MXFP4"
         } else {
             "one or more promoted catalogs unavailable or unverified"
         }
@@ -501,29 +547,56 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("prefix/kernels");
         let other = temp.path().join("fallback/kernels");
+        let q4v3_dual = root.join(catalog::Q4V3_DUAL4X4_CATALOG);
+        let q4_dual = root.join(catalog::Q4_DUAL4X4_CATALOG);
+        let q8_dual = root.join(catalog::BFP16_DUAL4X4_CATALOG);
+        let mxfp4_dual = root.join(catalog::MXFP4_DUAL4X4_CATALOG);
         let q4v3 = root.join(catalog::Q4V3_RELEASE_CATALOG);
         let q4 = root.join(catalog::Q4_RELEASE_CATALOG);
         let q8 = root.join(catalog::BFP16_RELEASE_CATALOG);
-        fs::create_dir_all(&q4v3).unwrap();
+        fs::create_dir_all(&q4v3_dual).unwrap();
         fs::create_dir_all(other.join(catalog::BFP16_RELEASE_CATALOG)).unwrap();
         let candidates = vec![root.join(catalog::RELEASE_CATALOG), root, other];
         assert_eq!(
             promoted_catalogs(&candidates),
-            Some((q4v3, q4.clone(), q8.clone()))
+            Some([
+                q4v3_dual,
+                q4_dual.clone(),
+                q8_dual.clone(),
+                mxfp4_dual.clone(),
+                q4v3.clone(),
+                q4.clone(),
+                q8.clone(),
+            ])
         );
-        let [(_, q4v3_report), (q4_ready, q4_report), (q8_ready, q8_report)] =
-            catalog_checks(&candidates);
-        assert!(q4v3_report.contains("q4v3-4x8-v4-m512 (Q4_K)"));
-        assert!(!q4_ready && q4_report.contains("q4-4x8-v4-m512 (Q4_0): catalog not found"));
-        assert!(q4_report.contains("prefix/kernels/q4-4x8-v4-m512"));
-        assert!(!q8_ready && q8_report.contains("bfp16-4x8-v4-m512 (Q8_0): catalog not found"));
-        assert!(q8_report.contains("prefix/kernels/bfp16-4x8-v4-m512"));
+        let checks = catalog_checks(&candidates);
+        assert!(checks[0].1.contains("q4v3-dual4x4-v4-m512 (Q4_K Dual-4x4)"));
+        assert!(
+            !checks[3].0
+                && checks[3]
+                    .1
+                    .contains("mxfp4-dual4x4-v4-m512 (MXFP4 Dual-4x4): catalog not found")
+        );
+        assert!(
+            !checks[5].0
+                && checks[5]
+                    .1
+                    .contains("q4-4x8-v4-m512 (Q4_0): catalog not found")
+        );
+        assert!(
+            !checks[6].0
+                && checks[6]
+                    .1
+                    .contains("bfp16-4x8-v4-m512 (Q8_0): catalog not found")
+        );
 
-        fs::create_dir(&q4).unwrap();
-        fs::create_dir(&q8).unwrap();
-        let [_, (_, q4_report), (_, q8_report)] = catalog_checks(&candidates);
-        assert!(q4_report.contains("q4-4x8-v4-m512/SHA256SUMS"));
-        assert!(q8_report.contains("bfp16-4x8-v4-m512/SHA256SUMS"));
+        for dir in [&q4_dual, &q8_dual, &mxfp4_dual, &q4v3, &q4, &q8] {
+            fs::create_dir(dir).unwrap();
+        }
+        let checks = catalog_checks(&candidates);
+        assert!(checks[3].1.contains("mxfp4-dual4x4-v4-m512/SHA256SUMS"));
+        assert!(checks[5].1.contains("q4-4x8-v4-m512/SHA256SUMS"));
+        assert!(checks[6].1.contains("bfp16-4x8-v4-m512/SHA256SUMS"));
     }
 
     #[test]
@@ -531,18 +604,21 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("share/ggml-xdna/kernels");
         let q4v3 = root.join(catalog::Q4V3_RELEASE_CATALOG);
-        fs::create_dir_all(&q4v3).unwrap();
-        fs::write(
-            q4v3.join("catalog.json"),
-            r#"{"compute_mode":"bfp16","runtime_gemm":{"weight_mode":"q4v3","pdi":"a.pdi","insts":"a.bin"}}"#,
-        )
-        .unwrap();
-        fs::write(q4v3.join("a.pdi"), b"pdi").unwrap();
-        fs::write(q4v3.join("a.bin"), b"insts").unwrap();
+        let q4v3_dual = root.join(catalog::Q4V3_DUAL4X4_CATALOG);
+        for dir in [&q4v3, &q4v3_dual] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(
+                dir.join("catalog.json"),
+                r#"{"compute_mode":"bfp16","runtime_gemm":{"weight_mode":"q4v3","pdi":"a.pdi","insts":"a.bin"}}"#,
+            )
+            .unwrap();
+            fs::write(dir.join("a.pdi"), b"pdi").unwrap();
+            fs::write(dir.join("a.bin"), b"insts").unwrap();
+        }
         let candidates = vec![root.join(catalog::RELEASE_CATALOG), root];
         assert_eq!(
             resolve_from_candidates(OsStr::new("auto"), &candidates),
-            Some(q4v3)
+            Some(q4v3_dual)
         );
     }
 

@@ -1,6 +1,6 @@
 # Model benchmarks
 
-These reports are the detailed records behind the [dense crossover matrix](https://jeff-roche.github.io/ggml-xdna/benchmarks/dense-matrix/). Each report identifies the tested GGUF, measurement build, throughput and energy, NPU dispatch, memory, and numerical validation. The work-package reports are historical sources.
+These reports are the detailed records behind the [dense crossover matrix](https://jeff-roche.github.io/ggml-xdna/benchmarks/dense-matrix/) and the [MoE & MXFP4 benchmarks](https://jeff-roche.github.io/ggml-xdna/benchmarks/moe-and-mxfp4/). Each report identifies the tested GGUF, measurement build, throughput and energy, NPU dispatch, memory, and numerical validation. The work-package reports are historical sources.
 
 ## Dense models
 
@@ -20,9 +20,15 @@ These reports are the detailed records behind the [dense crossover matrix](https
 - [Gemma 4 31B IT](gemma-4-31b-it.md)
 - [Qwen2.5-32B-Instruct](qwen2.5-32b-instruct.md)
 
+## MoE models (WP-24 & WP-25)
+
+- [Qwen4-35B-A3B (`UD-Q4_K_XL`)](qwen4-35b-a3b.md)
+- [Mistral 5 Nano 95B-A7B (`NemoChonk-Nano-95B-A7B-Preview`)](mistral-5-nano-95b-a7b.md)
+- [Inkling-2-Mini (26.4B Physical / 48 Looped Layers)](inkling-2-mini.md)
+
 ## Crossover methodology
 
-The banked 15-model baseline pairs use AMD Ryzen AI 7 PRO 350 with Radeon 860M (RADV), `Vulkan0`, eight threads, mmap, F16 KV cache, and `-b 512 -ub 512`. Each pair compares the same build with one measured repetition per workload and no warmup. Stock disables shared placement, repacking, and native dispatch. The original WP-10–13 baseline used the 4×8 M256 BFP16 runtime (`wp08-m256-runtime`); the WP-20/21 retest sections in individual model reports use the v0.9.0 `v4-m512` catalogs (`q4v3-4x8-v4-m512` / `bfp16-4x8-v4-m512`) with GPU activation packing, GPU watchdog, and queue-depth-2 sibling pipelining. `pp512` and `pp2048` measure prompt processing; `tg128` measures generation on Vulkan, including in hybrid mode.
+The banked 15-model baseline pairs use AMD Ryzen AI 7 PRO 350 with Radeon 860M (RADV), `Vulkan0`, eight threads, mmap, F16 KV cache, and `-b 512 -ub 512`. Each pair compares the same build with one measured repetition per workload and no warmup. Stock disables shared placement, repacking, and native dispatch. The original WP-10–13 baseline used the 4×8 M256 BFP16 runtime (`wp08-m256-runtime`); the v0.9.0 retest sections use the `v4-m512` catalogs (`q4v3-4x8-v4-m512`, `bfp16-4x8-v4-m512`, `mxfp4-4x8-v4-m512`, and Dual-`4×4` `*-dual4x4-v4-m512`) with GPU activation packing, unpinned compute staging + deferred GPU watchdog, and queue-depth-2 / Mode 2 spatial sibling co-dispatch. `pp512` and `pp2048` measure prompt processing; `tg128` measures generation on Vulkan, including in hybrid mode.
 
 PPT J/token is estimated from AMDGPU hwmon samples over the timed workload. Percent changes are relative to stock; positive throughput and negative energy changes favor hybrid. Banked deltas retain their published precision and may differ slightly from calculations using the rounded absolute values.
 

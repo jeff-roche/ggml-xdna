@@ -29,7 +29,7 @@ echo "Formatting and workspace clippy passed."
 LLAMA_BUILD_DIR="$build" bash scripts/build-release.sh > "$logs/build.log" 2>&1
 install -m 755 target/release/libggml_xdna.so "$bin/libggml-xdna.so"
 install -m 755 target/release/xdna-ctl "$bin/xdna-ctl"
-for catalog in q4v3-4x8-v4-m512 q4-4x8-v4-m512 bfp16-4x8-v4-m512; do
+for catalog in q4v3-4x8-v4-m512 q4-4x8-v4-m512 bfp16-4x8-v4-m512 q4v3-dual4x4-v4-m512 q4-dual4x4-v4-m512 bfp16-dual4x4-v4-m512 mxfp4-dual4x4-v4-m512; do
     dest="$build/share/ggml-xdna/kernels/$catalog"
     bash scripts/fetch-kernels.sh "$dest" "$catalog"
     (cd "$dest" && sha256sum --check "$repo/assets/kernels/$catalog/SHA256SUMS")
@@ -37,7 +37,7 @@ done
 
 env -u GGML_XDNA_KERNEL_DIR "$bin/xdna-ctl" status | tee "$logs/status-before.log"
 grep -qx 'Power mode: TURBO (4)' "$logs/status-before.log"
-grep -qx 'Auto-PDI readiness: ready for Q4_K, Q4_0, and Q8_0' "$logs/status-before.log"
+grep -qx 'Auto-PDI readiness: ready for Q4_K, Q4_0, Q8_0, and MXFP4' "$logs/status-before.log"
 for spec in 'MUL_MAT 3013' 'MUL_MAT_ID 1728'; do
     read -r op expected <<< "$spec"
     GGML_XDNA_DISABLE_SHARED=1 "$bin/test-backend-ops" -b Vulkan0 -o "$op" > "$logs/$op.log" 2>&1
@@ -49,12 +49,12 @@ native=(env -i PATH="$PATH" HOME="$HOME" GGML_XDNA_TRACE=1 LD_PRELOAD="$logs/tra
 guard_release_run "$logs/ppl" "${native[@]}" "$bin/llama-perplexity" -dev Vulkan0 -ngl 999 -lm mmap \
     -m "$model" -f "$corpus" -t 8 -c 512 -b 512 -ub 512 --chunks 20 --no-warmup
 grep -aoF '[20]185.8600,' "$logs/ppl/stdout.log"
-check_native_dispatch "$logs/ppl/stderr.log" q4v3-4x8-v4-m512
+check_native_dispatch "$logs/ppl/stderr.log" q4v3-dual4x4-v4-m512
 
 # llama-bench runs a warmup before the two measured prompt repetitions.
 guard_release_run "$logs/handoff" "${native[@]}" "$bin/llama-bench" -dev Vulkan0 -ngl 999 -lm mmap \
     -m "$model" -t 8 -b 512 -ub 512 -p 1024 -n 0 -r 2
-check_native_dispatch "$logs/handoff/stderr.log" q4v3-4x8-v4-m512
+check_native_dispatch "$logs/handoff/stderr.log" q4v3-dual4x4-v4-m512
 awk -F 'xdna-ioctl: handoff_ns=' 'NF == 2 { ns=$2 }
     END { if (!ns || ns >= 5000000) exit 1; printf "Final warm NPU-to-Vulkan handoff: %.6f ms\n", ns/1000000 }' \
     "$logs/handoff/stderr.log"

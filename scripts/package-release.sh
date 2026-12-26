@@ -17,7 +17,7 @@ stage="$work/$name"
 kernel_root="$stage/share/ggml-xdna/kernels"
 mkdir -p "$dist" "$stage/bin" "$stage/lib" "$kernel_root"
 
-for catalog in q4v3-4x8-v4-m512 q4-4x8-v4-m512 bfp16-4x8-v4-m512; do
+for catalog in q4v3-4x8-v4-m512 q4-4x8-v4-m512 bfp16-4x8-v4-m512 q4v3-dual4x4-v4-m512 q4-dual4x4-v4-m512 bfp16-dual4x4-v4-m512 mxfp4-dual4x4-v4-m512; do
     dest="$kernel_root/$catalog"
     if [[ -n ${XDNA_KERNEL_ROOT:-} ]]; then
         source="$XDNA_KERNEL_ROOT/$catalog"

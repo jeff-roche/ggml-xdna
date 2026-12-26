@@ -12,7 +12,7 @@ export default defineConfig({
       sidebar: [
         { label: 'Getting Started', items: ['getting-started/installation', 'getting-started/quickstart'] },
         { label: 'Guides', items: ['guides/benchmarking', 'guides/power-modes', 'guides/model-selection', 'guides/integrations'] },
-        { label: 'Benchmarks', items: ['benchmarks/dense-matrix'] },
+        { label: 'Benchmarks', items: ['benchmarks/dense-matrix', 'benchmarks/moe-and-mxfp4'] },
         { label: 'Reference', items: ['reference/configuration', 'reference/troubleshooting'] },
       ],
     }),

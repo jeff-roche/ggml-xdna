@@ -30,7 +30,7 @@ Completion suggests subcommands, power modes, `bench` flags, and GGUF paths from
 
 ## Run llama.cpp directly
 
-After [installing the v0.9.0 bundle](../installation/), run `xdna-ctl doctor` and check all three catalog lines. Use the bundled executables on `PATH`, or prefix each with `/usr/local/bin/` or `~/.local/bin/`. Substitute your local GGUF paths.
+After [installing the v0.9.0 bundle](../installation/), run `xdna-ctl doctor` and check all seven catalog lines. Use the bundled executables on `PATH`, or prefix each with `/usr/local/bin/` or `~/.local/bin/`. Substitute your local GGUF paths.
 
 ```sh
 llama-cli -dev Vulkan0 -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0 -m model-Q4_K_M.gguf
@@ -39,7 +39,7 @@ llama-server -dev Vulkan0 -ngl 99 -b 512 -ub 512 --jinja --alias local-model --h
 llama-bench -dev Vulkan0 -ngl 99 -b 512 -ub 512 -m model-Q4_K_M.gguf -p 512,2048 -n 128
 ```
 
-The first model selects `q4v3-4x8-v4-m512`; `Q4_0` selects `q4-4x8-v4-m512`; the `Q8_0` model selects `bfp16-4x8-v4-m512`. All three use Vulkan for decode.
+The first model selects `q4v3-dual4x4-v4-m512`; `Q4_0` selects `q4-dual4x4-v4-m512`; dominant `Q8_0` selects `bfp16-dual4x4-v4-m512`; and `MXFP4` selects `mxfp4-dual4x4-v4-m512`. All four use Vulkan for decode.
 
 `-b` sets the logical batch; `-ub` sets the physical microbatch presented to the backend. The `v4-m512` runtime reuses each weight pass over eight 64-token strips (`M_group = 512`). `-ub 512` fills a full pass in one burst and matches the [published methodology](../../benchmarks/dense-matrix/).
 
