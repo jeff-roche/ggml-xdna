@@ -76,6 +76,26 @@
 
 #define XDNA2_WEIGHT_MODE_Q4_V3 3
 
+#define XDNA2_WEIGHT_MODE_MXFP4 4
+
+/**
+ * Compact `MXFP4_XDNA2` super-block geometry (64 rows x 256 columns, exact 4.250 bpw).
+ */
+#define MXFP4_XDNA2_TILE_K 256
+
+#define MXFP4_XDNA2_HEADER_BYTES 512
+
+#define MXFP4_XDNA2_QWEIGHTS_BYTES 8192
+
+#define MXFP4_XDNA2_SUPERBLOCK_BYTES 8704
+
+#define MXFP4_XDNA2_CHUNK_BYTES 512
+
+/**
+ * Equivalent bytes per 64x64 K-tile (`8704 / 4 = 2176`, exact 4.250 bpw).
+ */
+#define MXFP4_XDNA2_TILE_BYTES 2176
+
 /**
  * Compact `Q4_XDNA2` v3 super-block geometry (64 rows x 256 columns, exact 4.500 bpw).
  */
@@ -200,7 +220,18 @@
  */
 #define XDNA_VK_FLAG_Q4_XDNA2_V3 (1 << 4)
 
+/**
+ * Flag bit 5: tensor weights are repacked into `MXFP4_XDNA2` super-blocks (4.250 bpw).
+ */
+#define XDNA_VK_FLAG_MXFP4_XDNA2 (1 << 5)
+
 #define Q4_XDNA2_ACTIVATION_ROW_BYTES 80
+
+/**
+ * Control `reserved[]` word index for `n_tiles_right` (per-column N stripes on
+ * the right `4×4` half `cols 4..7` in WP-25 Dual-`4×4` PDIs; `0` defaults to `n_tiles`).
+ */
+#define Q4_XDNA2_CONTROL_RESERVED_N_TILES_RIGHT 2
 
 /**
  * Canonical 64x64 `Q4_XDNA2` super-tile shared zero-copy between
@@ -301,6 +332,22 @@ typedef struct Q4_XDNA2_ALIGNED(256) q4_xdna2_superblock_t {
     uint8_t qweights[Q4_XDNA2_V3_QWEIGHTS_BYTES];
 } q4_xdna2_superblock_t;
 
+/**
+ * Zero-overhead 64x256 `MXFP4_XDNA2` super-block for `GGML_TYPE_MXFP4` weights (8,704 bytes,
+ * 256-byte aligned, exact 4.250 bits/weight = 0% overhead vs GGUF `MXFP4`).
+ *
+ * Layout:
+ * - `scales` (offset 0, 512 B): 8 K-groups of 32 columns x 64 rows, stored group-major as
+ *   `[quarter (0..4)][sub_group (0..2)][row (0..64)]` (`scales[group * 64 + local_n]`).
+ * - `qweights` (offset 512, 8,192 B): 4 consecutive 64x64 K-quarters (`2,048 B` each),
+ *   using the exact same inner 8x8 micro-block nibble order as `Q4Xdna2SuperBlock::qweights`
+ *   (low nibble = even `in_k`, high nibble = odd `in_k`, storing the raw 4-bit E2M1 code `0..15`).
+ */
+typedef struct Q4_XDNA2_ALIGNED(256) mxfp4_xdna2_superblock_t {
+    uint8_t scales[MXFP4_XDNA2_HEADER_BYTES];
+    uint8_t qweights[MXFP4_XDNA2_QWEIGHTS_BYTES];
+} mxfp4_xdna2_superblock_t;
+
 typedef struct q4_xdna2_bf16_activation_tile_t {
     uint16_t values[Q4_XDNA2_ACTIVATION_TILE_VALUES];
 } q4_xdna2_bf16_activation_tile_t;
@@ -377,7 +424,23 @@ typedef struct xdna_gpu_pack_info_t {
      * Watchdog mode (`0` = off, `1` = sampled, `2` = full).
      */
     uint32_t watchdog_mode;
+    /**
+     * Non-zero when NPU outputs are written to `dst_staging` instead of `node->dst`.
+     */
+    uint32_t dst_staged;
+    /**
+     * Exported `dma-buf` fd for the NPU output staging BO (`-1` if unused or `dst_id` matches).
+     */
+    int32_t dst_dmabuf_fd;
     uint32_t _pad;
+    /**
+     * Monotonic identifier of the current NPU output staging BO (`0` if unused).
+     */
+    uint64_t dst_id;
+    /**
+     * Total byte size of the NPU output staging BO (`0` if unused).
+     */
+    uint64_t dst_bytes;
 } xdna_gpu_pack_info_t;
 
 
@@ -404,6 +467,10 @@ static_assert(offsetof(q4_xdna2_tile_t, mins) == 2304, "mins offset mismatch");
 static_assert(sizeof(q4_xdna2_superblock_t) == Q4_XDNA2_V3_SUPERBLOCK_BYTES, "q4_xdna2_superblock_t size mismatch");
 static_assert(alignof(q4_xdna2_superblock_t) == Q4_XDNA2_TILE_ALIGN, "q4_xdna2_superblock_t alignment mismatch");
 static_assert(offsetof(q4_xdna2_superblock_t, qweights) == Q4_XDNA2_V3_HEADER_BYTES, "q4v3 qweights offset mismatch");
+static_assert(sizeof(mxfp4_xdna2_superblock_t) == MXFP4_XDNA2_SUPERBLOCK_BYTES, "mxfp4_xdna2_superblock_t size mismatch");
+static_assert(alignof(mxfp4_xdna2_superblock_t) == Q4_XDNA2_TILE_ALIGN, "mxfp4_xdna2_superblock_t alignment mismatch");
+static_assert(offsetof(mxfp4_xdna2_superblock_t, scales) == 0, "mxfp4 scales offset mismatch");
+static_assert(offsetof(mxfp4_xdna2_superblock_t, qweights) == MXFP4_XDNA2_HEADER_BYTES, "mxfp4 qweights offset mismatch");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(q4_xdna2_tile_t) == Q4_XDNA2_TILE_BYTES, "q4_xdna2_tile_t size mismatch");
 _Static_assert(_Alignof(q4_xdna2_tile_t) == Q4_XDNA2_TILE_ALIGN, "q4_xdna2_tile_t alignment mismatch");

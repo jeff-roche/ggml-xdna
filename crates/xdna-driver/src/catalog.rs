@@ -2,9 +2,14 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+pub const Q4V3_DUAL4X4_CATALOG: &str = "q4v3-dual4x4-v4-m512";
+pub const Q4_DUAL4X4_CATALOG: &str = "q4-dual4x4-v4-m512";
+pub const BFP16_DUAL4X4_CATALOG: &str = "bfp16-dual4x4-v4-m512";
+pub const MXFP4_DUAL4X4_CATALOG: &str = "mxfp4-dual4x4-v4-m512";
 pub const Q4V3_RELEASE_CATALOG: &str = "q4v3-4x8-v4-m512";
 pub const Q4_RELEASE_CATALOG: &str = "q4-4x8-v4-m512";
 pub const BFP16_RELEASE_CATALOG: &str = "bfp16-4x8-v4-m512";
+pub const MXFP4_RELEASE_CATALOG: &str = "mxfp4-4x8-v4-m512";
 pub const RELEASE_CATALOG: &str = "xdna2-m256-4x8-bfp16";
 pub const LEGACY_RELEASE_CATALOG: &str = "wp08-m256-runtime";
 

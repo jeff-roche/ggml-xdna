@@ -4,6 +4,7 @@
 pub mod bfp16;
 pub mod cache;
 mod cache_flush;
+pub mod mxfp4;
 pub mod q2;
 pub mod q4v3;
 

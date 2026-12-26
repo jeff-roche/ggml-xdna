@@ -6,14 +6,14 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 destination=$(realpath -m "${1:?Usage: bash scripts/build-v4-catalogs.sh OUTPUT_ROOT [CATALOG...]}")
 shift
 if (( $# == 0 )); then
-    catalogs=(q4v3-4x8-v4-m512 q4-4x8-v4-m512 bfp16-4x8-v4-m512)
+    catalogs=(q4v3-4x8-v4-m512 q4-4x8-v4-m512 bfp16-4x8-v4-m512 mxfp4-4x8-v4-m512)
 else
     catalogs=("$@")
 fi
 
 for catalog in "${catalogs[@]}"; do
     case "$catalog" in
-        q4v3-4x8-v4-m512|q4-4x8-v4-m512|bfp16-4x8-v4-m512|bfp16-4x8) ;;
+        q4v3-4x8-v4-m512|q4-4x8-v4-m512|bfp16-4x8-v4-m512|mxfp4-4x8-v4-m512|bfp16-4x8|q4v3-dual4x4-v4-m512|q4-dual4x4-v4-m512|bfp16-dual4x4-v4-m512|mxfp4-dual4x4-v4-m512) ;;
         *) echo "Unsupported catalog for pinned build: $catalog" >&2; exit 2 ;;
     esac
 done
@@ -51,6 +51,21 @@ for catalog in "${catalogs[@]}"; do
             ;;
         bfp16-4x8-v4-m512)
             flags=(--activation-slices 4 --token-tiles 8 --weight-mode bfp16)
+            ;;
+        mxfp4-4x8-v4-m512)
+            flags=(--activation-slices 4 --token-tiles 8 --weight-mode mxfp4)
+            ;;
+        q4v3-dual4x4-v4-m512)
+            flags=(--activation-slices 4 --token-tiles 8 --split-broadcast 2 --weight-mode q4v3)
+            ;;
+        q4-dual4x4-v4-m512)
+            flags=(--activation-slices 4 --token-tiles 8 --split-broadcast 2 --weight-mode q4)
+            ;;
+        bfp16-dual4x4-v4-m512)
+            flags=(--activation-slices 4 --token-tiles 8 --split-broadcast 2 --weight-mode bfp16)
+            ;;
+        mxfp4-dual4x4-v4-m512)
+            flags=(--activation-slices 4 --token-tiles 8 --split-broadcast 2 --weight-mode mxfp4)
             ;;
         bfp16-4x8)
             flags=(--weight-mode bfp16)

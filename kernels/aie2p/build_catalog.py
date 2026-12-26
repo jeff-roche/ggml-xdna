@@ -159,7 +159,7 @@ def verify_kernel_accuracy(so_path: pathlib.Path, layout: dict[str, int]):
 def compile_artifact(stage, stem, k_dim, n_dim, activation_bytes, kernel_obj, peano_root, control_bytes=0,
                      rms_obj=None, rms_width=0, row_bytes=0, swiglu_width=0, swiglu_hidden=0, timing_words=0,
                      m_dim=TILE_M, array_columns=0, profile_phases=False, compute_mode="int8", token_tiles=1,
-                     weight_mode="q4", q2_tile_bytes=None, activation_slices=1):
+                     weight_mode="q4", q2_tile_bytes=None, activation_slices=1, split_broadcast=1):
     mlir = stage / f"{stem}.mlir"
     xclbin = stage / f"{stem}.xclbin"
     insts_name = f"{stem}.{{0}}.insts.bin" if rms_obj else f"{stem}.insts.bin"
@@ -167,7 +167,7 @@ def compile_artifact(stage, stem, k_dim, n_dim, activation_bytes, kernel_obj, pe
         from q4_xdna2_array import build_array_mlir
         mlir.write_text(build_array_mlir(m_dim, k_dim, n_dim, array_columns, activation_bytes,
                                          kernel_obj.name, token_tiles, weight_mode, q2_tile_bytes,
-                                         activation_slices))
+                                         activation_slices, split_broadcast))
     else:
         mlir.write_text(build_q4_xdna2_gemm_mlir(
             k_dim, activation_bytes, kernel_obj.name, n_dim, control_bytes,
@@ -175,7 +175,7 @@ def compile_artifact(stage, stem, k_dim, n_dim, activation_bytes, kernel_obj, pe
             timing_words, profile_phases, compute_mode,
         ))
     compile_dir = stage / stem
-    audit = weight_mode in ("q2", "bfp16", "q4v3") or activation_slices > 1
+    audit = weight_mode in ("q2", "bfp16", "q4v3", "mxfp4") or activation_slices > 1
     subprocess.run([
         "aiecc", f"--peano={peano_root}", "--get-xclbin", "--get-npu-insts",
         *(["--dump-intermediates"] if audit else []),
@@ -240,12 +240,16 @@ def compile_artifact(stage, stem, k_dim, n_dim, activation_bytes, kernel_obj, pe
         entry["token_tiles"] = token_tiles
     if activation_slices > 1:
         entry["activation_slices"] = activation_slices
+    if split_broadcast > 1:
+        entry["split_broadcast"] = split_broadcast
     if weight_mode != "q4":
         entry["weight_mode"] = weight_mode
         if weight_mode == "q2":
             entry["weight_tile_bytes"] = q2_tile_bytes
         elif weight_mode == "q4v3":
             entry["weight_tile_bytes"] = 2304
+        elif weight_mode == "mxfp4":
+            entry["weight_tile_bytes"] = 2176
     if rms_insts:
         files.append(rms_insts)
         entry["rmsnorm"] = {"width": rms_width, "insts": rms_insts.name}
@@ -260,7 +264,7 @@ def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed
                   include_rms: bool = False, include_swiglu: bool = False, single_tile: bool = False,
                   array_columns: int = 0, profile_phases: bool = False, epilogue: str = "compensated",
                   compute_mode: str = "int8", token_tiles: int = 1, weight_mode: str = "q4",
-                  activation_slices: int = 1):
+                  activation_slices: int = 1, split_broadcast: int = 1):
     layout = read_layout_constants(abi_include)
     kernel_cc = pathlib.Path(__file__).resolve().parent / "q4_xdna2_gemm_kernel.cc"
     clang = find_peano_clang()
@@ -297,6 +301,7 @@ def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed
             "q2": "Q2_XDNA2_NATIVE_WEIGHTS",
             "bfp16": "BFP16_XDNA2_NATIVE_WEIGHTS",
             "q4v3": "Q4V3_XDNA2_NATIVE_WEIGHTS",
+            "mxfp4": "MXFP4_XDNA2_NATIVE_WEIGHTS",
         }.get(weight_mode)
         if mode_define:
             compile_flags.append(f"-D{mode_define}")
@@ -310,6 +315,7 @@ def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed
         if compute_mode != "int8":
             from fp_activations import FP_TILE_BYTE_KEYS
             if activation_slices == 4:
+                n_align = 256 if split_broadcast == 2 else 512
                 catalog.update(
                     compute_mode=compute_mode,
                     activation_tile_bytes=layout["Q4_XDNA2_ACTIVATION_ROW16_BFP16_BYTES"],
@@ -317,9 +323,9 @@ def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed
                     activation_slices=activation_slices,
                     shape_policy="parametric",
                     shape_bounds={
-                        "k_align": 256 if weight_mode in ("q4v3", "q2") else 64,
-                        "n_align": 512,
-                        "k_min": 256 if weight_mode in ("q4v3", "q2") else 64,
+                        "k_align": 256 if weight_mode in ("q4v3", "mxfp4", "q2") else 64,
+                        "n_align": n_align,
+                        "k_min": 256 if weight_mode in ("q4v3", "mxfp4", "q2") else 64,
                         "n_min": 512,
                         "max_k": 32768,
                         "max_n": 131072,
@@ -327,6 +333,8 @@ def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed
                         "max_dma_ops": 1024,
                     },
                 )
+                if split_broadcast > 1:
+                    catalog["split_broadcast"] = split_broadcast
             else:
                 catalog.update(compute_mode=compute_mode, activation_tile_bytes=layout[FP_TILE_BYTE_KEYS[compute_mode]],
                                activation_tile_version=layout["Q4_XDNA2_ACTIVATION_FP_VERSION"])
@@ -341,11 +349,18 @@ def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed
         if array_columns and legacy_fixed:
             shapes = [(2048, 2048)]
         elif array_columns:
-            shapes = [(k, n) for k, n in ARRAY_SHAPES if n % (array_columns * TILE_N) == 0]
+            n_mod = (array_columns // split_broadcast) * TILE_N
+            shapes = [(k, n) for k, n in ARRAY_SHAPES if n % n_mod == 0 and n >= 512]
             if token_tiles >= 4:
                 shapes.extend([(6656, 19968), (19968, 6656)])
-                if array_columns == 4:
+                if array_columns == 4 or split_broadcast == 2:
                     shapes.extend([(2048, 768), (768, 2048)])
+                if split_broadcast == 2:
+                    shapes.extend([
+                        (2304, 2304), (1152, 2304), (2304, 3072), (3072, 2304), (4096, 2304),
+                    ])
+            k_align = 256 if weight_mode in ("q4v3", "mxfp4", "q2") else TILE_K
+            shapes = [(k, n) for k, n in shapes if k % k_align == 0]
         rms_obj = None
         if include_rms:
             rms_obj = stage / "q4_xdna2_rmsnorm.o"
@@ -365,6 +380,7 @@ def build_catalog(out_dir: pathlib.Path, abi_include: pathlib.Path, legacy_fixed
                 array_columns=array_columns, token_tiles=token_tiles, weight_mode=weight_mode,
                 q2_tile_bytes=layout.get("Q2_XDNA2_TILE_BYTES"),
                 activation_slices=activation_slices,
+                split_broadcast=split_broadcast,
             )
             entry.update(version=layout["Q4_XDNA2_GEMM_RUNTIME_VERSION"], k=reference_k, n=reference_n)
             if rms_obj:
@@ -419,11 +435,13 @@ def main():
                        help="Reuse weights across 4, 6, or 8 BFP16 token tiles")
     parser.add_argument("--activation-slices", type=int, choices=[1, 4], default=1,
                         help="Number of ShimDMA activation channels (4 for WP-19 row-sliced ABI v4)")
+    parser.add_argument("--split-broadcast", type=int, choices=[1, 2], default=1,
+                        help="Number of independent broadcast halves (2 for WP-25 Dual-4x4)")
     parser.add_argument("--rmsnorm", action="store_true", help="Include the fused RMSNorm input path")
     parser.add_argument("--swiglu", action="store_true", help="Include the MemTile SwiGLU path and RMSNorm")
     parser.add_argument("--unified-weights", action="store_true", help="Build the experimental Q4/BFP16 runtime catalog")
-    parser.add_argument("--weight-mode", choices=["q4", "q4v3", "q2", "bfp16"], default="q4",
-                        help="Build a specialized Q4, Q4v3, Q2, or BFP16 weight catalog")
+    parser.add_argument("--weight-mode", choices=["q4", "q4v3", "mxfp4", "q2", "bfp16"], default="q4",
+                        help="Build a specialized Q4, Q4v3, MXFP4, Q2, or BFP16 weight catalog")
     args = parser.parse_args()
     fixed = args.legacy_fixed or args.single_tile or bool(args.array_columns)
     if (fixed or args.runtime_array) and (args.rmsnorm or args.swiglu):
@@ -451,6 +469,8 @@ def main():
         parser.error("--pair-tokens, --quad-tokens, and --token-tiles require a BFP16 array")
     if args.activation_slices == 4 and (fixed or array_columns != 8 or args.compute_mode != "bfp16" or token_tiles < 4):
         parser.error("--activation-slices 4 requires the runtime 4x8 multi-strip BFP16 array")
+    if args.split_broadcast == 2 and (args.activation_slices != 4 or array_columns != 8 or token_tiles < 4):
+        parser.error("--split-broadcast 2 requires --activation-slices 4 on the 8-column multi-strip BFP16 array")
     if args.unified_weights and args.weight_mode != "q4":
         parser.error("--unified-weights cannot be combined with a specialized weight mode")
     weight_mode = "unified" if args.unified_weights else args.weight_mode
@@ -460,13 +480,15 @@ def main():
     out_dir = args.out_dir.resolve()
     if args.activation_slices == 4:
         suffix = f"-m{token_tiles * TILE_M}" if token_tiles != 4 else ""
-        out_dir = out_dir / f"{weight_mode}-4x8-v4{suffix}"
+        topo = "dual4x4" if args.split_broadcast == 2 else "4x8"
+        out_dir = out_dir / f"{weight_mode}-{topo}-v4{suffix}"
     elif weight_mode != "q4":
         out_dir = out_dir / f"{weight_mode}-4x8"
     out_dir.mkdir(parents=True, exist_ok=True)
     build_catalog(out_dir, args.abi_include.resolve(), fixed, args.rmsnorm or args.swiglu, args.swiglu,
                   args.single_tile, array_columns, args.profile_phases,
-                  args.epilogue, args.compute_mode, token_tiles, weight_mode, args.activation_slices)
+                  args.epilogue, args.compute_mode, token_tiles, weight_mode, args.activation_slices,
+                  args.split_broadcast)
 
 
 if __name__ == "__main__":

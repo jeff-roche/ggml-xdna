@@ -417,4 +417,48 @@ mod tests {
         assert!(mgr.mapping(second).is_none());
         assert_eq!(mgr.stats().mapped_bytes, 0);
     }
+
+    #[test]
+    fn looped_three_pass_schedule_has_zero_reimports_on_passes_two_and_three() {
+        // Models Inkling-2-Mini's 24 physical layers with layers 6..17 looped 3 times
+        // (48 effective layer visits, 5 projections per layer = 120 physical projections,
+        // 240 visits per forward pass) stored across 4 shared dma-buf slabs (~0.70 GiB total).
+        let slab_bytes = 200 * 1024 * 1024u64;
+        let mut mgr = BoWindowManager::new(MockBackend::new(), DEFAULT_MAX_BO_BYTES);
+        let slabs: Vec<SlabKey> = (0..4u64)
+            .map(|i| SlabKey {
+                dmabuf_inode: 4200 + i,
+                slab_id: i,
+            })
+            .collect();
+
+        // Build the 48-layer looped execution order: 0..6, (6..18) x 3, 18..24.
+        let mut schedule = Vec::with_capacity(48);
+        schedule.extend(0..6usize);
+        for _pass in 0..3 {
+            schedule.extend(6..18usize);
+        }
+        schedule.extend(18..24usize);
+        assert_eq!(schedule.len(), 48);
+
+        let mut handles_seen = HashMap::new();
+        for (visit_idx, &layer) in schedule.iter().enumerate() {
+            let slab = slabs[layer / 6];
+            for _proj in 0..5 {
+                let bo = mgr.acquire(slab, -1, slab_bytes).unwrap();
+                let first_handle = *handles_seen.entry(slab).or_insert(bo.handle);
+                assert_eq!(bo.handle, first_handle);
+            }
+            if visit_idx == 17 {
+                // End of first pass through layers 6..17: slabs 0..2 imported once each.
+                assert_eq!(mgr.stats().imports, 3);
+                assert_eq!(mgr.stats().evictions, 0);
+            }
+        }
+        // All 4 slabs imported exactly once across 240 projection visits (236 hits, 0 evictions).
+        assert_eq!(mgr.stats().imports, 4);
+        assert_eq!(mgr.stats().hits, 240 - 4);
+        assert_eq!(mgr.stats().evictions, 0);
+        assert_eq!(mgr.stats().mapped_bytes, 4 * slab_bytes);
+    }
 }

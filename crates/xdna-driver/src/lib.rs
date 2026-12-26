@@ -17,7 +17,7 @@ pub use device::{
     dmabuf_sync, mmap_fd, AieMetadata, BoInfo, FirmwareVersion, MmapRegion, PowerMode,
     ResourceInfo, XdnaDevice, DEFAULT_DEVICE_PATH,
 };
-pub use dma_patch::RuntimeGemmShape;
+pub use dma_patch::{DualGemmShape, RuntimeGemmShape};
 pub use error::{Result, XdnaError};
 pub use gemm::{GemmKernel, SharedBo};
 pub use syncobj::DrmSyncobj;
