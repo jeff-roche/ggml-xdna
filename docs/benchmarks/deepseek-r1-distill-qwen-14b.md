@@ -2,10 +2,10 @@
 title: DeepSeek-R1-Distill-Qwen-14B
 ---
 
-[Methodology and model index](https://github.com/jeff-roche/ggml-xdna/tree/main/docs/benchmarks)
+[Dense crossover matrix](../../dense-matrix/) · [MoE & MXFP4 benchmarks](../../moe-and-mxfp4/)
 
 - GGUF: [`DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf`](https://huggingface.co/unsloth/DeepSeek-R1-Distill-Qwen-14B-GGUF/blob/7b05b58b41f623e66fc74cd27b35475267b2f3e3/DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf) (`Q4_K_M`, 8,988,109,984 bytes); SHA-256 `67a7933cf2ad596a393c8e13b30bc4da2d50b283e250b78554aed18817eca31c`.
-- Crossover evidence: WP-13, llama.cpp build `b6c1ac264`. Local logs: `~/.cache/ggml-xdna/wp13-evidence/deepseek14-*`.
+- Crossover evidence: WP-13, llama.cpp build `b6c1ac264`.
 
 ## Crossover baseline
 

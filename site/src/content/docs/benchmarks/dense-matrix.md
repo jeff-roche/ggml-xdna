@@ -7,21 +7,21 @@ AMD Ryzen AI 7 PRO 350 with Radeon 860M (RADV), using the same build for each pa
 
 ## v0.9.0 (`WP-19`–`25`) retest highlights
 
-With four-channel row-sliced `v4-m512` catalogs, compact `Q4_XDNA2` v3 (`4.500 bpw`), native `MXFP4_XDNA2` (`4.250 bpw`), unpinned RADV compute arena + deferred GPU watchdog, and Dual-`4×4` split-broadcast (`8`-channel activation DMA), dense models gain **+14% to +105%** prefill speed while holding decode near stock Vulkan:
+With four-channel row-sliced `v4-m512` catalogs, compact `Q4_XDNA2` v3 (`4.500 bpw`), native `MXFP4_XDNA2` (`4.250 bpw`), unpinned RADV compute arena + deferred GPU watchdog, and `Dual-4×4` split-broadcast (`8`-channel activation DMA), dense models gain **+14% to +105%** prefill speed while holding decode near stock Vulkan:
 
 | Model | Catalog | `pp512` Δ | `pp2048` Δ | `pp2048` PPT J/tok Δ | `tg128` Δ | Peak PRIME (GiB) | Evidence |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Qwen3-14B `Q8_0` | `bfp16-4x8-v4-m512` | **+105.24%** | **+100.52%** | **-52.3%** | — | 13.797 | [WP-21](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp21.md) |
+| [Qwen3-14B](../models/qwen3-14b/) `Q8_0` | `bfp16-4x8-v4-m512` | **+105.24%** | **+100.52%** | **-52.3%** | — | 13.797 | [WP-21](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp21.md) |
 | [Devstral Small 2 24B](../models/devstral-small-2-24b-instruct-2512/) `MXFP4` | `mxfp4-4x8-v4-m512` | **+79.52%** | **+84.92%** | **-48.44%** | **-0.74%..-1.4%** *(steady)* | 11.145 | [WP-23](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp23.md) |
 | [Qwen2.5-32B-Instruct](../models/qwen2.5-32b-instruct/) `Q4_K_M` | `q4v3-4x8-v4-m512` | **+41.49%** | **+63.08%** | **-46.61%** | **-0.93%** | 14.026 | [WP-21](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp21.md) |
 | [Qwen3.8-27B](../models/qwen3.8-27b/) `MXFP4` | `mxfp4-4x8-v4-m512` | **+28.46%** | **+52.16%** | **-34.51%** | -7.94% *(ramp)* | 11.793 | [WP-23](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp23.md) |
 | [Phi-4 14B](../models/phi-4-14b/) `Q4_K_M` | `q4v3-4x8-v4-m512` | **+50.49%** | **+49.41%** | — | **-1.09%** *(WP-20)* | 5.557 | [WP-20](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp20.md) · [WP-21](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp21.md) |
-| Ornith-1.5-9B `Q4_K_M` | `q4v3-4x8-v4-m512` | **+51.59%** | **+52.13%** | — | **-2.66%** *(WP-20)* | 3.442 | [WP-20](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp20.md) · [WP-21](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp21.md) |
+| [Ornith-1.5-9B](../models/ornith-1.5-9b/) `Q4_K_M` | `q4v3-4x8-v4-m512` | **+51.59%** | **+52.13%** | — | **-2.66%** *(WP-20)* | 3.442 | [WP-20](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp20.md) · [WP-21](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp21.md) |
 | [Gemma 4 E4B](../models/gemma-4-e4b-it/) `Q4_K_M` *(WP-24/25)* | `q4v3-dual4x4-v4-m512` | **+31.69%+** | **+34.33%+** | **-33.23%** *(WP-21)* | **-2.18%** | 1.601 | [WP-24](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp24.md) · [WP-25](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp25.md) |
 | [Gemma 4 12B IT](../models/gemma-4-12b-it/) `MXFP4` | `mxfp4-4x8-v4-m512` | **+15.32%** | **+14.24%** | **-12.46%** | -3.77% *(ramp)* | 3.846 | [WP-23](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp23.md) |
 | [Gemma 4 E2B](../models/gemma-4-e2b-it/) `Q4_K_M` | `q4v3-4x8-v4-m512` | **+14.76%** *(warm)* | **+2.66%** *(cold)* | **-13.53%** | **+0.01%** | 1.279 | [WP-21](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp21.md) |
 
-Dual-`4×4` (`q4v3-dual4x4-v4-m512`) also matched or beat `4×8` (`q4v3-4x8-v4-m512`) across `Gemma 4 E4B` (`+1.18% pp512`), `Phi-4 14B` (`+2.19% pp2048`), and `Qwen2.5-32B` (`+0.84% pp512`) in [WP-25](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp25.md).
+`Dual-4×4` (`q4v3-dual4x4-v4-m512`) also matched or beat `4×8` (`q4v3-4x8-v4-m512`) across `Gemma 4 E4B` (`+1.18% pp512`), `Phi-4 14B` (`+2.19% pp2048`), and `Qwen2.5-32B` (`+0.84% pp512`) in [WP-25](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp25.md).
 
 Run [`xdna-ctl bench <model> --compare --energy --trace`](../../guides/benchmarking/) to reproduce these comparisons on your own system. For sparse, hybrid-linear, and looped MoE models (`Qwen4-35B-A3B`, `Mistral 5 Nano 95B-A7B`, `Inkling-2-Mini`), see [MoE & MXFP4 benchmarks](../moe-and-mxfp4/).
 

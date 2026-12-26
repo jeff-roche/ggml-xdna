@@ -2,10 +2,10 @@
 title: Muse-Glimmer-1.5-30B
 ---
 
-[Methodology and model index](https://github.com/jeff-roche/ggml-xdna/tree/main/docs/benchmarks) · [WP-10 measurements](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp10.md#g10c--full-model-verification)
+[Dense crossover matrix](../../dense-matrix/) · [MoE & MXFP4 benchmarks](../../moe-and-mxfp4/) · [WP-10 measurements](https://github.com/jeff-roche/ggml-xdna/blob/main/test-results/report-wp10.md#g10c--full-model-verification)
 
 - GGUF: `Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`Q4_K_M`, 19,246,235,712 bytes). A digest for the banked input is unavailable.
-- Crossover evidence: WP-10/11, llama.cpp build `a80e7300c`. Local logs: `~/.cache/ggml-xdna/wp10-evidence/final-muse-*`.
+- Crossover evidence: WP-10/11, llama.cpp build `a80e7300c`.
 
 ## Crossover baseline
 

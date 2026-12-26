@@ -3,7 +3,7 @@ title: Model selection
 description: Choose a GGUF and understand dense, MXFP4, and MoE routing.
 ---
 
-The loader counts eligible 2D dense weights and selects one NPU catalog for the model (auto-preferring Dual-`4×4` `*-dual4x4-v4-m512` catalogs when installed, falling back to bundled `4×8` `*-4x8-v4-m512` catalogs):
+The loader counts eligible 2D dense weights and selects one NPU catalog for the model (auto-preferring `Dual-4×4` `*-dual4x4-v4-m512` catalogs when installed, falling back to bundled `4×8` `*-4x8-v4-m512` catalogs):
 
 | GGUF format | Default behavior |
 | --- | --- |
@@ -22,8 +22,8 @@ Dense models with at least **1.0B** eligible weight elements auto-route to the N
 MoE models default to `GGML_XDNA_BYPASS_MOE=auto`:
 
 - **Routed experts stay unpinned on Vulkan:** `*_exps*` (`MUL_MAT_ID`), routers (`*ffn_gate_inp*`), indexers (`*indexer*`), embeddings (`*token_embd*`, `*ple_*`), KV cache, SSM/DeltaNet recurrent states, and the `ggml_gallocr` compute arena never consume `AMDXDNA_BO_SHARE` PRIME budget.
-- **Large hybrid-linear & looped MoEs auto-admit (`>= 1.2B` eligible 2D dense elements):** Models such as `Qwen4-35B-A3B` (`1.43 GiB` PRIME, `-27.5%` `EXEC_CMD`s via Mode 2 spatial sibling co-dispatch), `Mistral 5 Nano 95B-A7B` (`3.90 GiB` PRIME, `0 MiB` swap growth at 64K context), and looped `Inkling-2-Mini` (`0.65 GiB` PRIME across 48 looped layers with Dual-`4×4` `n_align = 256`) automatically offload their 2D dense attention/SSM/shared-expert projections.
+- **Large hybrid-linear & looped MoEs auto-admit (`>= 1.2B` eligible 2D dense elements):** Models such as `Qwen4-35B-A3B` (`1.43 GiB` PRIME, `-27.5%` `EXEC_CMD` calls via Mode 2 spatial sibling co-dispatch), `Mistral 5 Nano 95B-A7B` (`3.90 GiB` PRIME, `0 MiB` swap growth at 64K context), and looped `Inkling-2-Mini` (`0.65 GiB` PRIME across 48 looped layers with `Dual-4×4` `n_align = 256`) automatically offload their 2D dense attention/SSM/shared-expert projections.
 - **Small pure-routed MoEs auto-bypass:** Models below `1.2B` eligible 2D dense elements (such as `OLMoE-1B-7B`) stay 100% on Vulkan with **0.000 GiB** PRIME and byte-identical logits.
 - **Calibrated MoE token threshold (`M >= 128`):** By default, MoE graphs route batches with `M >= 128` tokens to XDNA 2 (`+10.81%` tok/s, `-9.88%` `J/tok` at `M = 128` on `Qwen4`) while keeping `M = 64` speculative verification batches on Vulkan. Set `GGML_XDNA_MIN_TOKENS=64` to opt in to `M = 64` NPU dispatch, or `GGML_XDNA_BYPASS_MOE=1` / `0` to force bypass or admission.
 
-Build optional `MXFP4` and Dual-`4×4` catalogs with `bash scripts/build-v4-catalogs.sh <dir> [catalog...]`, or experimental catalogs with `just build-kernels --weight-mode q2` / `--unified-weights`. See [configuration](../../reference/configuration/) and [MoE & MXFP4 benchmarks](../../benchmarks/moe-and-mxfp4/).
+Build optional `MXFP4` and `Dual-4×4` catalogs with `bash scripts/build-v4-catalogs.sh <dir> [catalog...]`, or experimental catalogs with `just build-kernels --weight-mode q2` / `--unified-weights`. See [configuration](../../reference/configuration/) and [MoE & MXFP4 benchmarks](../../benchmarks/moe-and-mxfp4/).

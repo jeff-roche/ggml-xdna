@@ -2,10 +2,10 @@
 title: Llama 3.1 8B Instruct
 ---
 
-[Methodology and model index](https://github.com/jeff-roche/ggml-xdna/tree/main/docs/benchmarks)
+[Dense crossover matrix](../../dense-matrix/) · [MoE & MXFP4 benchmarks](../../moe-and-mxfp4/)
 
 - GGUF: [`Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf`](https://huggingface.co/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF/blob/bf5b95e96dac0462e2a09145ec66cae9a3f12067/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf) (`Q4_K_M`, 4,920,739,232 bytes); SHA-256 `7b064f5842bf9532c91456deda288a1b672397a54fa729aa665952863033557c`.
-- Crossover evidence: WP-13, llama.cpp build `b6c1ac264`. Local logs: `~/.cache/ggml-xdna/wp13-evidence/llama8-*`.
+- Crossover evidence: WP-13, llama.cpp build `b6c1ac264`.
 
 ## Crossover baseline
 

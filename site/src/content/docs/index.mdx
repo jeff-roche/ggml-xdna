@@ -7,7 +7,7 @@ hero:
 
 import { Badge, Card, CardGrid } from '@astrojs/starlight/components';
 
-<Badge text="v0.9.0" variant="tip" /> Bundles **7 audited `v4-m512` catalogs** — **WP-25 Dual-`4×4`** (`q4v3`, `q4`, `bfp16`, and **WP-23 `mxfp4`**, `n_align = 256`, `16.3 TOPS` `bfp16`) + `4×8` compatibility catalogs — with unpinned RADV compute arena, deferred GPU NaN watchdog, and **WP-24 MoE subspace offload** (`1.2B` 2D-dense floor).
+<Badge text="v0.9.0" variant="tip" /> Bundles **7 audited `v4-m512` catalogs** — **WP-25 `Dual-4×4`** (`q4v3`, `q4`, `bfp16`, and **WP-23 `mxfp4`**, `n_align = 256`, `16.3 TOPS` `bfp16`) + `4×8` compatibility catalogs — with unpinned RADV compute arena, deferred GPU NaN watchdog, and **WP-24 MoE subspace offload** (`1.2B` 2D-dense floor).
 
 ## Highlighted results
 
@@ -26,10 +26,10 @@ import { Badge, Card, CardGrid } from '@astrojs/starlight/components';
     `pp512`: **+41.49%** · `pp2048`: **+63.08%** throughput, **-46.61%** PPT J/token, and **-0.93%** `tg128` (`14.026 GiB` PRIME).
   </Card>
   <Card title="Gemma 4 E4B Q4_K_M — WP-24/25" icon="rocket">
-    Unpinned compute arena + Dual-`4×4`: `pp512` **+31.69%+** (`990.6 tok/s`), `pp2048` **+34.33%+**, `tg128` **-2.18%**.
+    Unpinned compute arena + `Dual-4×4`: `pp512` **+31.69%+** (`990.6 tok/s`), `pp2048` **+34.33%+**, `tg128` **-2.18%**.
   </Card>
   <Card title="Qwen4-35B-A3B MoE — WP-24/25" icon="rocket">
-    `pp512` **+4.46%..+6.07%**, `pp2048` **+3.17%..+5.79%**, **-7.7%..-22.2%** J/tok, `tg128` **-1.35%..+1.98%**, `1.43 GiB` PRIME (`-27.5%` `EXEC_CMD`s).
+    `pp512` **+4.46%..+6.07%**, `pp2048` **+3.17%..+5.79%**, **-7.7%..-22.2%** J/tok, `tg128` **-1.35%..+1.98%**, `1.43 GiB` PRIME (`-27.5%` `EXEC_CMD` calls).
   </Card>
   <Card title="Inkling-2-Mini Looped MoE — WP-25" icon="rocket">
     48 looped layers (`N = 2304`, `0.65 GiB` PRIME, `0` re-imports): up to **+11.33%** `pp512`, **-16.43%** PPT J/token, 3/3 exact parity.
@@ -43,8 +43,13 @@ See the [model selection guide](./guides/model-selection/) for quantization and 
 Download the verified Linux bundle from [Releases](https://github.com/jeff-roche/ggml-xdna/releases).
 
 ```sh
-tag=v0.9.0; bundle="ggml-xdna-$tag-linux-x86_64"; url="https://github.com/jeff-roche/ggml-xdna/releases/download/$tag"; curl -fLO "$url/$bundle.tar.gz" -fLO "$url/SHA256SUMS" && sha256sum -c SHA256SUMS
-tar -xzf "$bundle.tar.gz" && sudo env PREFIX=/usr/local "./$bundle/install.sh"
+tag=v0.9.0
+bundle="ggml-xdna-$tag-linux-x86_64"
+url="https://github.com/jeff-roche/ggml-xdna/releases/download/$tag"
+curl -fLO "$url/$bundle.tar.gz" -fLO "$url/SHA256SUMS"
+sha256sum -c SHA256SUMS
+tar -xzf "$bundle.tar.gz"
+sudo env PREFIX=/usr/local "./$bundle/install.sh"
 /usr/local/bin/xdna-ctl doctor
 /usr/local/bin/xdna-ctl bench model-Q4_K_M.gguf --compare --energy --trace
 ```

@@ -33,10 +33,14 @@ Completion suggests subcommands, power modes, `bench` flags, and GGUF paths from
 After [installing the v0.9.0 bundle](../installation/), run `xdna-ctl doctor` and check all seven catalog lines. Use the bundled executables on `PATH`, or prefix each with `/usr/local/bin/` or `~/.local/bin/`. Substitute your local GGUF paths.
 
 ```sh
-llama-cli -dev Vulkan0 -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0 -m model-Q4_K_M.gguf
-llama-cli -dev Vulkan0 -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0 -m Qwen_Qwen3-14B-Q8_0.gguf
-llama-server -dev Vulkan0 -ngl 99 -b 512 -ub 512 --jinja --alias local-model --host 127.0.0.1 --port 8080 -m model-Q4_K_M.gguf
-llama-bench -dev Vulkan0 -ngl 99 -b 512 -ub 512 -m model-Q4_K_M.gguf -p 512,2048 -n 128
+llama-cli -dev Vulkan0 -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0 \
+  -m model-Q4_K_M.gguf
+llama-cli -dev Vulkan0 -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0 \
+  -m Qwen_Qwen3-14B-Q8_0.gguf
+llama-server -dev Vulkan0 -ngl 99 -b 512 -ub 512 --jinja \
+  --alias local-model --host 127.0.0.1 --port 8080 -m model-Q4_K_M.gguf
+llama-bench -dev Vulkan0 -ngl 99 -b 512 -ub 512 \
+  -m model-Q4_K_M.gguf -p 512,2048 -n 128
 ```
 
 The first model selects `q4v3-dual4x4-v4-m512`; `Q4_0` selects `q4-dual4x4-v4-m512`; dominant `Q8_0` selects `bfp16-dual4x4-v4-m512`; and `MXFP4` selects `mxfp4-dual4x4-v4-m512`. All four use Vulkan for decode.

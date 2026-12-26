@@ -2,6 +2,8 @@
 title: Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, WP-24 Subspace MoE Hybrid)
 ---
 
+[Dense crossover matrix](../../dense-matrix/) · [MoE & MXFP4 benchmarks](../../moe-and-mxfp4/)
+
 - **Model:** `NemoChonk-Nano-95B-A7B-Preview.gguf` (`49.70 GiB`, `95.19 B` total, `6.7 B` active, `MXFP4` 512 routed experts + `Q8_0` 2D dense)
 - **Host:** AMD Ryzen AI 7 PRO 350 (Krackan Point, 8-CU Radeon 860M, 4×8 XDNA 2 NPU, 80 GB unified RAM, `DEFAULT` NPU power mode)
 - **Auto-Selected Catalog:** `bfp16-4x8-v4-m512` (zero environment flags)

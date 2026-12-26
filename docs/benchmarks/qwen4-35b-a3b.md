@@ -2,6 +2,8 @@
 title: Qwen4-35B-A3B (UD-Q4_K_XL, WP-24 Subspace MoE Hybrid)
 ---
 
+[Dense crossover matrix](../../dense-matrix/) · [MoE & MXFP4 benchmarks](../../moe-and-mxfp4/)
+
 - **Model:** `Qwen4-35B-A3B-UD-Q4_K_XL` (`33.74 GiB`, `56.38 B` total incl. `20.5 B` PLE + MTP, `3.32 B` active)
 - **Host:** AMD Ryzen AI 7 PRO 350 (Krackan Point, 8-CU Radeon 860M, 4×8 XDNA 2 NPU, 80 GB unified RAM, `DEFAULT` NPU power mode)
 - **Auto-Selected Catalog:** `bfp16-4x8-v4-m512` (zero environment flags)
