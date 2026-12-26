@@ -9,10 +9,10 @@
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; };
-      version = "0.9.0";
+      version = "0.9.1";
       src = pkgs.fetchurl {
         url = "https://github.com/jeff-roche/ggml-xdna/releases/download/v${version}/ggml-xdna-v${version}-linux-x86_64.tar.gz";
-        sha256 = "sha256-v/hUyI7GvL/dNriX2q0c68Iy7P5G9IQAay+6pTOvlNQ=";
+        sha256 = "sha256-jaieCvYwJvM5Brc4X1TaW2D78j/M8/co+K+UTJYjcos=";
       };
     in
     {
