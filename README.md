@@ -1,14 +1,20 @@
 # ggml-xdna
 
-**Single-copy XDNA 2 prompt processing and RADV Vulkan decode for `llama.cpp` on Linux.** Eligible GGUF weights are repacked into shared `dma-buf` storage that both accelerators read. The bundled runtime uses the in-tree `amdxdna` driver and requires no AMD XRT.
+**Up to 2× faster prompt processing and ~50% lower energy per token on AMD Ryzen AI Linux systems** — pairing the **XDNA 2 NPU** for prefill with **Mesa RADV Vulkan** for decode over a single shared `dma-buf` weight allocation. No AMD XRT required (uses the mainline Linux `amdxdna` driver).
 
-[Documentation](https://jeff-roche.github.io/ggml-xdna/) · [Supported Hardware](https://jeff-roche.github.io/ggml-xdna/getting-started/hardware-and-requirements/) · [Releases](https://github.com/jeff-roche/ggml-xdna/releases) · [Model benchmark reports](docs/benchmarks/)
+[Documentation](https://jeff-roche.github.io/ggml-xdna/) · [Supported Hardware](https://jeff-roche.github.io/ggml-xdna/getting-started/hardware-and-requirements/) · [Benchmarks](https://jeff-roche.github.io/ggml-xdna/benchmarks/dense-matrix/) · [Architecture & Log](https://jeff-roche.github.io/ggml-xdna/reference/architecture/) · [Releases](https://github.com/jeff-roche/ggml-xdna/releases) · [Discussions](https://github.com/jeff-roche/ggml-xdna/discussions)
 
-**v0.9.0** bundles seven audited `v4-m512` catalogs selected automatically at model load — four **WP-25 Dual-`4×4` split-broadcast (`n_align = 256`, 8-channel activation DMA, up to `16.3 TOPS` `bfp16`)** catalogs (`q4v3-dual4x4-v4-m512`, `q4-dual4x4-v4-m512`, `bfp16-dual4x4-v4-m512`, and **WP-23 native `mxfp4-dual4x4-v4-m512`**) alongside the three `4×8` `v4-m512` catalogs (`q4v3-4x8-v4-m512`, `q4-4x8-v4-m512`, `bfp16-4x8-v4-m512`). Vulkan compute activation packing + deferred GPU NaN watchdog over an unpinned `ggml_gallocr` compute arena, coalesced 1-Wave32 `BFP16_XDNA2` decode, and **WP-24 granular MoE subspace offload** (`1.2B` 2D-dense floor auto-routing `Qwen4-35B-A3B`, `Mistral 5 Nano 95B-A7B`, and looped `Inkling-2-Mini` while auto-bypassing small pure-routed MoEs such as `OLMoE-1B-7B`) work out of the box with zero environment variables.
+**Turnkey bundle:** `ggml-xdna` ships a patched `llama.cpp` bundle (`xdna-ctl`, `llama-cli`, `llama-server`, `llama-bench`) with an OpenAI-compatible server for local apps and coding agents (Open WebUI, Jan, Cline, Roo Code, Continue, Zed) rather than a drop-in `.so` for unpatched Ollama or LM Studio.
 
-## v0.9.0 (WP-19–25) benchmark highlights
+**How workloads split:** XDNA 2 accelerates prefill batches (`M >= 64` dense / `M >= 128` eligible MoE) for RAG, coding agents, and long contexts. Single-token decode (`M = 1`) and small batches run on Mesa RADV Vulkan reading the exact same resident weights (`0%` duplication in unified RAM).
 
-Same-build stock Vulkan versus hybrid on AMD Ryzen AI 7 PRO 350 with Radeon 860M (RADV), at `-b 512 -ub 512`.
+<p align="center">
+  <img src="docs/images/benchmark-chart.svg" alt="Stock Vulkan vs. XDNA 2 Hybrid pp2048 throughput speedup and PPT energy reduction" width="100%" />
+</p>
+
+## Benchmarks (`v0.9.0`)
+
+Same-build stock Mesa RADV Vulkan versus XDNA 2 hybrid on **AMD Ryzen AI 7 PRO 350** (Krackan Point, 8-CU Radeon 860M, `-b 512 -ub 512`). Community reports from **Strix Point (16 CU)** and **Strix Halo (40 CU)** owners are welcome in [GitHub Discussions](https://github.com/jeff-roche/ggml-xdna/discussions/23).
 
 ### Dense models (`Q4_K`, `Q8_0`, & `MXFP4`)
 
@@ -18,13 +24,13 @@ Same-build stock Vulkan versus hybrid on AMD Ryzen AI 7 PRO 350 with Radeon 860M
 | Devstral Small 2 24B `MXFP4` | `mxfp4-4x8-v4-m512` | **+79.52%** | **+84.92%** | **-48.44%** | **-0.74%..-1.4%** *(steady)* | 11.145 |
 | Qwen2.5-32B-Instruct `Q4_K_M` | `q4v3-4x8-v4-m512` | **+41.49%** | **+63.08%** | **-46.61%** | **-0.93%** | 14.026 |
 | Qwen3.8-27B `MXFP4` | `mxfp4-4x8-v4-m512` | **+28.46%** | **+52.16%** | **-34.51%** | -7.94% *(ramp)* | 11.793 |
-| Phi-4 14B `Q4_K_M` | `q4v3-4x8-v4-m512` | **+50.49%** | **+49.41%** | — | **-1.09%** | 5.557 |
-| Ornith-1.5-9B `Q4_K_M` | `q4v3-4x8-v4-m512` | **+51.59%** | **+52.13%** | — | **-2.66%** | 3.442 |
+| Phi-4 14B `Q4_K_M` | `q4v3-4x8-v4-m512` | **+50.49%** | **+49.41%** | — | **-1.09%** *(WP-20)* | 5.557 |
+| Ornith-1.5-9B `Q4_K_M` | `q4v3-4x8-v4-m512` | **+51.59%** | **+52.13%** | — | **-2.66%** *(WP-20)* | 3.442 |
 | Gemma 4 E4B `Q4_K_M` *(WP-24/25)* | `q4v3-dual4x4-v4-m512` | **+31.69%+** | **+34.33%+** | **-33.23%** *(WP-21)* | **-2.18%** | 1.601 |
 | Gemma 4 12B IT `MXFP4` | `mxfp4-4x8-v4-m512` | **+15.32%** | **+14.24%** | **-12.46%** | -3.77% *(ramp)* | 3.846 |
 | Gemma 4 E2B `Q4_K_M` | `q4v3-4x8-v4-m512` | **+14.76%** *(warm)* | **+2.66%** *(cold)* | **-13.53%** | **+0.01%** | 1.279 |
 
-### Sparse, hybrid-linear, & looped MoE models (WP-24 & WP-25, zero env flags)
+### Sparse, hybrid-linear, & looped MoE models (zero env flags)
 
 | Model (GGUF Size) | Auto-Route / Catalog | `pp512` Δ | `pp2048` Δ | PPT J/tok Δ | `tg128` Δ | Peak PRIME (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -33,48 +39,47 @@ Same-build stock Vulkan versus hybrid on AMD Ryzen AI 7 PRO 350 with Radeon 860M
 | [Mistral 5 Nano 95B-A7B](docs/benchmarks/mistral-5-nano-95b-a7b.md) (`49.70 GiB`) | `bfp16-4x8-v4-m512` (`0 MiB` swap @ 64K) | **+11.30%** *(fresh `-fa 1`)* / -2.84% *(28W)* | -4.32% *(28W)* | +2.9% *(28W)* | **-2.58%** | 3.897 |
 | OLMoE-1B-7B (`3.92 GiB`, control) | Auto-bypass (`0` NPU ops) | -0.60% | -1.09% | parity | -1.01% | **0.000** |
 
-### Earlier 15-model v0.8.0 (`WP-10`–`13`) baseline highlights
+See the [v0.9.0 release notes](docs/RELEASE-NOTES-v0.9.0.md), [dense crossover matrix](https://jeff-roche.github.io/ggml-xdna/benchmarks/dense-matrix/), [MoE & MXFP4 benchmarks](https://jeff-roche.github.io/ggml-xdna/benchmarks/moe-and-mxfp4/), and [Architecture & Engineering Log](https://jeff-roche.github.io/ggml-xdna/reference/architecture/) for full methodology and telemetry.
 
-| Model | Evidence | `pp2048` throughput Δ | `pp2048` PPT J/token Δ | `tg128` throughput Δ | Peak PRIME + reserves (GiB) |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Phi-4 14B | WP-12 | +3.60% | -35.19% | -6.66% | 6.246 |
-| Devstral Small 2 24B | WP-11 | +8.48% | -32.92% | -6.96% | 10.888 |
-| Mistral Small 3.2 24B | WP-13 | +14.29% | -21.00% | -9.28% | 10.888 |
-| Muse-Glimmer 30B | WP-10/11 | +14.95% | -20.30% | -5.82% | 12.573 |
-| Qwen2.5-32B-Instruct | WP-10/11 | +11.63% | -16.54% | -7.80% | 15.540 |
+## How it works
 
-See [WP-20](test-results/report-wp20.md), [WP-21](test-results/report-wp21.md), [WP-23](test-results/report-wp23.md), [WP-24](test-results/report-wp24.md), [WP-25](test-results/report-wp25.md), and the [v0.9.0 release notes](docs/RELEASE-NOTES-v0.9.0.md) for full details, or browse the [dense crossover](https://jeff-roche.github.io/ggml-xdna/benchmarks/dense-matrix/) and [MoE & MXFP4 benchmarks](https://jeff-roche.github.io/ggml-xdna/benchmarks/moe-and-mxfp4/).
+<p align="center">
+  <img src="docs/images/architecture-dmabuf.svg" alt="Single-copy unified LPDDR5X dma-buf architecture" width="100%" />
+</p>
 
 ## Install and run
 
-Download the Linux x86-64 archive and `SHA256SUMS` from the same [release](https://github.com/jeff-roche/ggml-xdna/releases). Use your downloaded tag in place of the example:
+Requires a Linux `6.14+` (`6.17+` recommended) Ryzen AI system with a `4×8` XDNA 2 NPU, Mesa RADV, and `glibc >= 2.39`. See [Supported Hardware & Linux Requirements](https://jeff-roche.github.io/ggml-xdna/getting-started/hardware-and-requirements/) for `render` group, `tdr_timeout_ms`, and `memlock` tuning, or [`packaging/README.md`](packaging/README.md) for Arch/CachyOS (`PKGBUILD`) and NixOS (`flake.nix`).
+
+Download the archive and `SHA256SUMS` from the same [release](https://github.com/jeff-roche/ggml-xdna/releases):
 
 ```sh
 sha256sum -c SHA256SUMS
-tar -xf ggml-xdna-v0.9.0-linux-x86_64.tar.gz && sudo env PREFIX=/usr/local ./ggml-xdna-v0.9.0-linux-x86_64/install.sh
-/usr/local/bin/xdna-ctl doctor
-/usr/local/bin/llama-cli -dev Vulkan0 -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0 -m model-Q4_K_M.gguf
+tar -xf ggml-xdna-v0.9.0-linux-x86_64.tar.gz
+sudo env PREFIX=/usr/local ./ggml-xdna-v0.9.0-linux-x86_64/install.sh
+xdna-ctl doctor
 ```
 
-`xdna-ctl doctor` verifies all seven bundled catalogs (`{q4v3,q4,bfp16,mxfp4}-dual4x4-v4-m512` and `{q4v3,q4,bfp16}-4x8-v4-m512`). Start with standard `Q4_K_M`, `Q4_0`, `Q8_0`, or `MXFP4` with no extra setup.
-
-Benchmark any local model or run a same-build stock Vulkan vs. hybrid A/B comparison with `xdna-ctl bench` (see the [benchmarking guide](https://jeff-roche.github.io/ggml-xdna/guides/benchmarking/)):
+Run, serve (with `--jinja` enabled by default), or benchmark local `.gguf` files or Hugging Face repos directly — `xdna-ctl` supplies the optimal `-dev VulkanN -ngl 99 -b 512 -ub 512 --ctx-checkpoints 0` flags automatically:
 
 ```sh
-xdna-ctl bench model-Q4_K_M.gguf --compare --energy --trace
+xdna-ctl run model-Q4_K_M.gguf
+xdna-ctl serve -hf bartowski/Qwen_Qwen3-14B-GGUF:Q8_0 -- --alias local-model
+xdna-ctl bench model-Q4_K_M.gguf --compare --energy --trace --markdown
 ```
 
-Run the bundled `llama-server` on `127.0.0.1:8080` to connect Jan, Open WebUI, or IDE agents through an OpenAI-compatible API. The [integration guide](https://jeff-roche.github.io/ggml-xdna/guides/integrations/) covers configuration and model aliases.
+Enable shell completions for Bash, Zsh, or Fish with `xdna-ctl completions <bash|zsh|fish>`. Upgrade an existing installation atomically with `sudo -- /usr/local/bin/xdna-ctl update` (or `./install.sh --upgrade`).
 
 ## Build from source
 
-Clone recursively and build from the verified Vulkan patch series:
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SETUP.md](SETUP.md) for prerequisites, architecture invariants, and kernel reproduction:
 
 ```sh
+git clone --recursive https://github.com/jeff-roche/ggml-xdna.git
+cd ggml-xdna
 bash scripts/build-release.sh
 install -m 755 target/release/libggml_xdna.so build/release-llama/bin/libggml-xdna.so
+bash scripts/build-v4-catalogs.sh build/release-llama/share/ggml-xdna/kernels
 ```
 
-Reproduce the verified `v4-m512` catalogs (including optional `mxfp4-4x8-v4-m512` and Dual-`4×4` `{q4v3,q4,bfp16,mxfp4}-dual4x4-v4-m512` catalogs) with `bash scripts/build-v4-catalogs.sh build/release-llama/share/ggml-xdna/kernels [catalog...]`, or build kernels using the [host setup](SETUP.md). The [v0.9.0 release notes](docs/RELEASE-NOTES-v0.9.0.md) cover the bundled and optional catalogs.
-
-Licensed under MIT or Apache-2.0, at your option.
+Licensed under **MIT OR Apache-2.0** ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)), at your option.

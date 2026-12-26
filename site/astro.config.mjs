@@ -2,13 +2,23 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 
+const siteUrl = (process.env.ASTRO_SITE || 'https://jeff-roche.github.io').replace(/\/$/, '');
+const basePath = (process.env.ASTRO_BASE || '/ggml-xdna').replace(/\/$/, '');
+const ogImage = `${siteUrl}${basePath}/og-image.png`;
+
 export default defineConfig({
-  site: process.env.ASTRO_SITE || 'https://jeff-roche.github.io',
-  base: process.env.ASTRO_BASE || '/ggml-xdna',
+  site: siteUrl,
+  base: basePath,
   integrations: [
     starlight({
       title: 'ggml-xdna',
       customCss: ['./src/styles/custom.css'],
+      head: [
+        { tag: 'meta', attrs: { property: 'og:image', content: ogImage } },
+        { tag: 'meta', attrs: { property: 'og:image:width', content: '1200' } },
+        { tag: 'meta', attrs: { property: 'og:image:height', content: '630' } },
+        { tag: 'meta', attrs: { name: 'twitter:image', content: ogImage } },
+      ],
       social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/jeff-roche/ggml-xdna' }],
       sidebar: [
         {
@@ -45,14 +55,14 @@ export default defineConfig({
                 'benchmarks/models/phi-4-14b',
                 'benchmarks/models/qwen2.5-32b-instruct',
                 'benchmarks/models/qwen3-14b',
-                'benchmarks/models/qwen3.8-27b',
                 'benchmarks/models/qwen3-8b',
+                'benchmarks/models/qwen3.8-27b',
                 'benchmarks/models/qwen4-35b-a3b',
               ],
             },
           ],
         },
-        { label: 'Reference', items: ['reference/configuration', 'reference/troubleshooting'] },
+        { label: 'Reference', items: ['reference/architecture', 'reference/configuration', 'reference/troubleshooting'] },
       ],
     }),
   ],
