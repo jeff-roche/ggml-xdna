@@ -1,6 +1,6 @@
 # Maintainer: Jeff Roche <https://github.com/jeff-roche/ggml-xdna>
 pkgname=ggml-xdna-bin
-pkgver=0.9.0
+pkgver=0.9.1
 pkgrel=1
 pkgdesc="Single-copy XDNA 2 NPU prefill + RADV Vulkan decode backend and patched llama.cpp bundle"
 arch=('x86_64')
@@ -14,7 +14,7 @@ provides=('ggml-xdna')
 conflicts=('ggml-xdna')
 options=('!strip' '!debug')
 source=("https://github.com/jeff-roche/ggml-xdna/releases/download/v${pkgver}/ggml-xdna-v${pkgver}-linux-x86_64.tar.gz")
-sha256sums=('bff854c88ec6bcbfdd36b897daad1cebc232ecfe46f484006b2fbaa533af94d4')
+sha256sums=('8da89e0af63026f33906b7385f54da5b60fbf23fccf3f728f8af944c9623728b')
 
 package() {
   local src="${srcdir}/ggml-xdna-v${pkgver}-linux-x86_64"
