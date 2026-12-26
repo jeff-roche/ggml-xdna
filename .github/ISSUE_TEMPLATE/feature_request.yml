@@ -1,0 +1,23 @@
+name: Feature Request
+description: Suggest a new model format, kernel optimization, CLI feature, or hardware target.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem or use case does this solve?
+      description: Describe the workflow, model, or hardware you are targeting.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Share how you would like this to work (CLI flags, docs, kernel format, etc.).
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Target hardware / Linux environment (optional)
+      placeholder: "e.g. Ryzen AI Max+ 395 (Strix Halo), Fedora 42, kernel 6.17"

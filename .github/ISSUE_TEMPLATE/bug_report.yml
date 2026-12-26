@@ -1,0 +1,62 @@
+name: Bug Report
+description: Report a crash, wrong output, driver issue, or CLI bug in ggml-xdna.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For setup questions or benchmark sharing, please use [GitHub Discussions](https://github.com/jeff-roche/ggml-xdna/discussions).
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue, expected behavior, and actual behavior.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: xdna-ctl version
+      placeholder: "xdna-ctl v0.9.0"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `xdna-ctl doctor`
+      description: Run `xdna-ctl doctor` and paste the complete output.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: apu
+    attributes:
+      label: APU / CPU & RAM
+      placeholder: "e.g. Ryzen AI 9 HX 370 (Radeon 890M), 32 GB LPDDR5X-7500"
+    validations:
+      required: true
+  - type: input
+    id: os_kernel
+    attributes:
+      label: Linux distro, kernel (`uname -r`), and Mesa RADV version
+      placeholder: "e.g. Arch Linux, 6.17.2-arch1-1, Mesa 25.2.0"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: GGUF model name & quantization
+      placeholder: "e.g. Qwen3-14B-Q8_0.gguf"
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction command & `GGML_XDNA_TRACE=1` stderr
+      description: Include the exact command and relevant stderr output.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: dmesg
+    attributes:
+      label: Relevant `dmesg | grep amdxdna` output (optional)
+      render: shell
