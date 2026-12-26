@@ -1,0 +1,37 @@
+# Maintainer: Jeff Roche <https://github.com/jeff-roche/ggml-xdna>
+pkgname=ggml-xdna-bin
+pkgver=0.9.0
+pkgrel=1
+pkgdesc="Single-copy XDNA 2 NPU prefill + RADV Vulkan decode backend and patched llama.cpp bundle"
+arch=('x86_64')
+url="https://github.com/jeff-roche/ggml-xdna"
+license=('MIT' 'Apache-2.0')
+depends=('glibc>=2.39' 'vulkan-icd-loader' 'vulkan-radeon')
+optdepends=(
+  'linux-firmware-amdgpu: latest amdxdna NPU firmware'
+)
+provides=('ggml-xdna')
+conflicts=('ggml-xdna')
+options=('!strip' '!debug')
+source=("https://github.com/jeff-roche/ggml-xdna/releases/download/v${pkgver}/ggml-xdna-v${pkgver}-linux-x86_64.tar.gz")
+sha256sums=('bff854c88ec6bcbfdd36b897daad1cebc232ecfe46f484006b2fbaa533af94d4')
+
+package() {
+  local src="${srcdir}/ggml-xdna-v${pkgver}-linux-x86_64"
+
+  install -d "${pkgdir}/usr/bin" "${pkgdir}/usr/lib" "${pkgdir}/usr/share/ggml-xdna"
+  cp -a --no-preserve=ownership "${src}/bin/." "${pkgdir}/usr/bin/"
+  cp -a --no-preserve=ownership "${src}/lib/." "${pkgdir}/usr/lib/"
+  cp -a --no-preserve=ownership "${src}/share/ggml-xdna/." "${pkgdir}/usr/share/ggml-xdna/"
+
+  if [[ -f "${src}/LICENSE-MIT" ]]; then
+    install -Dm644 "${src}/LICENSE-MIT" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-MIT"
+  elif [[ -f "${src}/LICENSE" ]]; then
+    install -Dm644 "${src}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-MIT"
+  fi
+  if [[ -f "${src}/LICENSE-APACHE" ]]; then
+    install -Dm644 "${src}/LICENSE-APACHE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-APACHE"
+  fi
+  install -Dm644 "${src}/share/ggml-xdna/llama.cpp-LICENSE" \
+    "${pkgdir}/usr/share/licenses/${pkgname}/llama.cpp-LICENSE"
+}

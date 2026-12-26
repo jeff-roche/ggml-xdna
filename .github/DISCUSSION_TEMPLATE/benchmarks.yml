@@ -1,0 +1,53 @@
+title: "[Benchmark] <APU / System> — <Model>"
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for contributing a real-world Ryzen AI benchmark! Run:
+        ```sh
+        xdna-ctl bench <model.gguf> --compare --energy --trace --markdown
+        ```
+        and paste the generated table below.
+  - type: dropdown
+    id: apu_family
+    attributes:
+      label: APU Family
+      options:
+        - "Krackan Point (8-CU Radeon 860M/840M)"
+        - "Strix Point (12-16 CU Radeon 890M/880M)"
+        - "Strix Halo (32-40 CU Radeon 8060S/8050S)"
+        - "Other"
+    validations:
+      required: true
+  - type: input
+    id: sku_system
+    attributes:
+      label: CPU/APU SKU, laptop/mini-PC model, & RAM speed
+      placeholder: "e.g. Ryzen AI Max+ 395, Framework Desktop, 128 GB LPDDR5X-8000"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Distro, kernel (`uname -r`), Mesa RADV version, & `xdna-ctl --version`
+      placeholder: "e.g. CachyOS, 6.17.1-cachyos, Mesa 25.2.3, xdna-ctl v0.9.0"
+    validations:
+      required: true
+  - type: input
+    id: power_mode
+    attributes:
+      label: Host power profile / NPU power mode
+      placeholder: "e.g. balanced / DEFAULT (0)"
+  - type: textarea
+    id: markdown_output
+    attributes:
+      label: Output of `xdna-ctl bench <model> --compare --energy --trace --markdown`
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional notes (optional)
+      description: Mention any thermal throttling, background load, custom env vars, or `xdna-ctl doctor` warnings.

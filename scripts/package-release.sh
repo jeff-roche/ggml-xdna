@@ -55,7 +55,7 @@ for backend in ggml-cpu ggml-vulkan ggml-xdna; do
 done
 
 install -m 755 scripts/release/install.sh scripts/release/uninstall.sh "$stage/"
-install -m 644 LICENSE "$stage/"
+install -m 644 LICENSE-MIT LICENSE-APACHE "$stage/"
 sed "s/@VERSION@/$version/g" scripts/release/README-RELEASE.txt > "$stage/README-RELEASE.txt"
 install -m 644 third_party/llama.cpp/LICENSE "$stage/share/ggml-xdna/llama.cpp-LICENSE"
 
