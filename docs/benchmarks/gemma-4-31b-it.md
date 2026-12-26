@@ -2,10 +2,10 @@
 title: Gemma 4 31B IT
 ---
 
-[Methodology and model index](https://github.com/jeff-roche/ggml-xdna/tree/main/docs/benchmarks)
+[Dense crossover matrix](../../dense-matrix/) · [MoE & MXFP4 benchmarks](../../moe-and-mxfp4/)
 
 - GGUF: [`google_gemma-4-31B-it-Q4_K_M.gguf`](https://huggingface.co/bartowski/google_gemma-4-31B-it-GGUF/blob/619aca7589c72be65dd968de8602ad23d68b5c14/google_gemma-4-31B-it-Q4_K_M.gguf) (`Q4_K_M`, 19,598,489,952 bytes); SHA-256 `2959c1b0a4f792493bb0092846ea06aec54547e47be979c282634d938d501b75`.
-- Crossover evidence: WP-13, llama.cpp build `b6c1ac264`. Local logs: `~/.cache/ggml-xdna/wp13-evidence/gemma31-*`.
+- Crossover evidence: WP-13, llama.cpp build `b6c1ac264`.
 
 ## Crossover baseline
 

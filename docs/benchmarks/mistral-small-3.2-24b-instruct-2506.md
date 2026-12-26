@@ -2,10 +2,10 @@
 title: Mistral Small 3.2 24B Instruct (2506)
 ---
 
-[Methodology and model index](https://github.com/jeff-roche/ggml-xdna/tree/main/docs/benchmarks)
+[Dense crossover matrix](../../dense-matrix/) · [MoE & MXFP4 benchmarks](../../moe-and-mxfp4/)
 
 - GGUF: [`mistralai_Mistral-Small-3.2-24B-Instruct-2506-Q4_K_M.gguf`](https://huggingface.co/bartowski/mistralai_Mistral-Small-3.2-24B-Instruct-2506-GGUF/blob/b3592d09be469bedab6be51f577824b3b6b76ba1/mistralai_Mistral-Small-3.2-24B-Instruct-2506-Q4_K_M.gguf) (`Q4_K_M`, 14,333,915,264 bytes); SHA-256 `80f5bda68f156f12650ca03a0a2dbfae06a215ac41caa773b8631a479f82415e`.
-- Crossover evidence: WP-13, llama.cpp build `b6c1ac264`. Local logs: `~/.cache/ggml-xdna/wp13-evidence/mistral24-*`.
+- Crossover evidence: WP-13, llama.cpp build `b6c1ac264`.
 
 ## Crossover baseline
 

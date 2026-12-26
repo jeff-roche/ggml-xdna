@@ -16,7 +16,7 @@ sudo env PREFIX=/usr/local ./ggml-xdna-v0.9.0-linux-x86_64/install.sh
 /usr/local/bin/xdna-ctl doctor
 ```
 
-The installer verifies the internal payload and all seven bundled catalog manifests. `xdna-ctl doctor` should report the four Dual-`4×4` catalogs (`q4v3-dual4x4-v4-m512`, `q4-dual4x4-v4-m512`, `bfp16-dual4x4-v4-m512`, `mxfp4-dual4x4-v4-m512`) and three `4×8` catalogs (`q4v3-4x8-v4-m512`, `q4-4x8-v4-m512`, `bfp16-4x8-v4-m512`) as SHA-256 verified, followed by `Auto-PDI readiness: ready for Q4_K, Q4_0, Q8_0, and MXFP4`. The executables find all seven under `share/ggml-xdna/kernels/` relative to their installation prefix.
+The installer verifies the internal payload and all seven bundled catalog manifests. `xdna-ctl doctor` should report the four `Dual-4×4` catalogs (`q4v3-dual4x4-v4-m512`, `q4-dual4x4-v4-m512`, `bfp16-dual4x4-v4-m512`, `mxfp4-dual4x4-v4-m512`) and three `4×8` catalogs (`q4v3-4x8-v4-m512`, `q4-4x8-v4-m512`, `bfp16-4x8-v4-m512`) as SHA-256 verified, followed by `Auto-PDI readiness: ready for Q4_K, Q4_0, Q8_0, and MXFP4`. The executables find all seven under `share/ggml-xdna/kernels/` relative to their installation prefix.
 
 If you are switching from a user-only install, run its `"$HOME/.local/share/ggml-xdna/uninstall.sh"` first so an older copy does not take precedence on your `PATH`.
 

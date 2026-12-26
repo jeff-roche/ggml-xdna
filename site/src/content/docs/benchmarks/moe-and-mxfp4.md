@@ -7,7 +7,7 @@ All measurements below were collected on an 80 GB AMD Ryzen AI 7 PRO 350 (Kracka
 
 ## WP-23: Native `MXFP4_XDNA2` (`4.250 bpw`, `0%` overhead)
 
-`MXFP4_XDNA2` repacks `GGML_TYPE_MXFP4` into `8,704 B` (`64×256`) super-blocks with exact `E2M1 → bfp16ebs8` conversion on AIE2P (**11.623 TOPS** on `4×8` and **11.658 TOPS** on Dual-`4×4` at `5120×17408 M=512`, `+25.2%` over `q4v3`) and a Wave32 LDS LUT Vulkan decode shader (`+0.60%` vs. stock `M = 1` on `4096×14336`).
+`MXFP4_XDNA2` repacks `GGML_TYPE_MXFP4` into `8,704 B` (`64×256`) super-blocks with exact `E2M1 → bfp16ebs8` conversion on AIE2P (**11.623 TOPS** on `4×8` and **11.658 TOPS** on `Dual-4×4` at `5120×17408 M=512`, `+25.2%` over `q4v3`) and a Wave32 LDS LUT Vulkan decode shader (`+0.60%` vs. stock `M = 1` on `4096×14336`).
 
 | Model | Catalog | `pp512` Δ | `pp2048` Δ | `pp2048` PPT J/tok Δ | `tg128` Δ | Peak PRIME (GiB) | Parity |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | :---: |
@@ -30,9 +30,9 @@ WP-25 partitions the 32-core 4×8 array into **two independent `4×4` broadcast 
 | [Mistral 5 Nano 95B-A7B](../models/mistral-5-nano-95b-a7b/) (`49.70 GiB`) | `bfp16-4x8` · **3.897 GiB** (`0 MiB` swap @ 64K ctx) | **+11.30%** *(fresh `-fa 1`)* / -2.84% *(28W)* | -4.32% *(28W)* | +2.9% *(28W)* | **-2.58%** | 3/3 exact (`cos 0.996`) |
 | OLMoE-1B-7B (`3.92 GiB`, control) | Auto-bypass · **0.000 GiB** (`0` NPU ops) | -0.60% | -1.09% | parity | -1.01% | **Byte-identical** |
 
-**Amdahl ceiling on hyper-sparse MoEs:** On `Inkling-2-Mini` (`8.5%` 2D dense), `NemoChonk-Nano-95B` (`18.0%`), and `Qwen4-35B-A3B` (`~19%`), routed `MUL_MAT_ID` experts and linear-attention/loop micro-ops dominate `81–91%` of prefill time. Within that ceiling, Dual-`4×4` spatial co-dispatch and 8-channel activation DMA still deliver consistent PPT energy reductions (`-8%` to `-22%` `J/token`) and `+3%` to `+11%` prefill gains at `<= 3.9 GiB` PRIME.
+**Amdahl ceiling on hyper-sparse MoEs:** On `Inkling-2-Mini` (`8.5%` 2D dense), `Mistral 5 Nano 95B-A7B` (`NemoChonk-Nano-95B-A7B-Preview`, `18.0%`), and `Qwen4-35B-A3B` (`~19%`), routed `MUL_MAT_ID` experts and linear-attention/loop micro-ops dominate `81–91%` of prefill time. Within that ceiling, `Dual-4×4` spatial co-dispatch and 8-channel activation DMA still deliver consistent PPT energy reductions (`-8%` to `-22%` `J/token`) and `+3%` to `+11%` prefill gains at `<= 3.9 GiB` PRIME.
 
-## Standalone Dual-`4×4` Hardware Throughput (WP-25)
+## Standalone `Dual-4×4` Hardware Throughput (WP-25)
 
 | Catalog | Mode 3 `5120×17408` `M=512` | Mode 3 `M=64` | Mode 1 `2304×2304` `M=512` | Mode 1 `4096×2304` `M=512` | Mode 2 `M=64` vs. 2× Seq |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -41,11 +41,11 @@ WP-25 partitions the 32-core 4×8 array into **two independent `4×4` broadcast 
 | `q4-dual4x4-v4-m512` | **9.864 TOPS** | — | 7.379 TOPS | PASS | **+27.7%** |
 | `q4v3-dual4x4-v4-m512` | **9.703 TOPS** (`+4.6%` vs `4×8`) | — | 7.285 TOPS | 8.133 TOPS | **+28.7%** |
 
-All four Dual-`4×4` catalogs compiled with `0` hot-loop stack spills (`data = 0, bss = 0`) and passed 500 alternating Mode 1/2/3 dispatches with `cos = 1.000000000` and `0` TDRs.
+All four `Dual-4×4` catalogs compiled with `0` hot-loop stack spills (`data = 0, bss = 0`) and passed 500 alternating Mode 1/2/3 dispatches with `cos = 1.000000000` and `0` TDRs.
 
 ## Low-`M` Speculative Verification Crossover (Gate G25D)
 
-| Model | Batch (`-ub`) | Stock tok/s | Hybrid Dual-`4×4` tok/s | Throughput Δ | PPT J/tok Δ | Default Routing |
+| Model | Batch (`-ub`) | Stock tok/s | Hybrid `Dual-4×4` tok/s | Throughput Δ | PPT J/tok Δ | Default Routing |
 | --- | :---: | ---: | ---: | ---: | ---: | --- |
 | Qwen4-35B-A3B | `M = 64` | 137.06 | 136.37 | -0.51% | -0.24% | Vulkan (`GGML_XDNA_MIN_TOKENS=64` opts in) |
 | Qwen4-35B-A3B | `M = 128` | 181.18 | **200.76** | **+10.81%** | **-9.88%** | **XDNA 2 (auto default `M >= 128`)** |

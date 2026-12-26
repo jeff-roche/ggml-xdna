@@ -2,10 +2,10 @@
 title: MiMo-V2.6-Distill-Qwen-9B
 ---
 
-[Methodology and model index](https://github.com/jeff-roche/ggml-xdna/tree/main/docs/benchmarks)
+[Dense crossover matrix](../../dense-matrix/) · [MoE & MXFP4 benchmarks](../../moe-and-mxfp4/)
 
 - GGUF: [`MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf`](https://huggingface.co/bartowski/MiMo-V2.6-Distill-Qwen-9B-GGUF/blob/4371da10c84fb26da3592d4cf312d24aa82b7b65/MiMo-V2.6-Distill-Qwen-9B-Q4_K_M.gguf) (`Q4_K_M`, 5,841,049,120 bytes); SHA-256 `4bca6f18c73f72270c7a20c2ea2bea581de8246e318714277120369d34048c81`.
-- Crossover evidence: WP-13, llama.cpp build `b6c1ac264`. Local logs: `~/.cache/ggml-xdna/wp13-evidence/mimo9-*`.
+- Crossover evidence: WP-13, llama.cpp build `b6c1ac264`.
 
 ## Crossover baseline
 

@@ -45,7 +45,7 @@ for (const [index, [link, evidence, ...metrics]] of percentRows.entries()) {
   assert(!linkedReports.has(slug), `Duplicate model report link: ${slug}`);
   linkedReports.add(slug);
   const report = readFileSync(join(reports, `${slug}.md`), 'utf8');
-  const baseline = report.split(/^## Crossover baseline$/m)[1]?.split(/^## /m)[0];
+  const baseline = report.split(/^## Crossover baseline$/m)[1]?.split(/^(?:## |<\/details>)/m)[0];
   assert(baseline, `Missing crossover baseline for ${name}`);
   const workload = '| Workload | Stock tok/s';
   const pp = reportRow(baseline, workload, '`pp2048`');
@@ -63,8 +63,19 @@ for (const row of table(readFileSync('../README.md', 'utf8'), percentHeading)) {
   assert.deepEqual(fields, matrixRows.get(fields[0]), `README row differs from the matrix: ${row}`);
 }
 
+const v09Heading = '| Model | Catalog | `pp512` Δ';
+for (const row of table(matrixPage, v09Heading)) {
+  const [link] = cells(row);
+  const match = link.match(/\]\(\.\.\/models\/([a-z0-9.-]+)\/\)/);
+  assert(match, `Missing v0.9.0 model report link: ${link}`);
+  const slug = match[1];
+  assert(existsSync(join(dist, 'benchmarks', 'models', slug, 'index.html')), `v0.9.0 model report not built: ${slug}`);
+}
+
 for (const filename of readdirSync(reports)) {
   if (filename === 'README.md' || filename.startsWith('_') || !filename.endsWith('.md')) continue;
+  const text = readFileSync(join(reports, filename), 'utf8');
+  assert(!/\.cache\/ggml-xdna\/(?:wp\d+-evidence|benchmarks|kernels)/.test(text), `Local author path leaked in docs/benchmarks/${filename}`);
   const slug = filename.slice(0, -3);
   assert(existsSync(join(dist, 'benchmarks', 'models', slug, 'index.html')), `Model report not built: ${filename}`);
 }
