@@ -364,6 +364,29 @@ fn preferred_catalog_names(mode: ArrayWeights) -> &'static [(&'static str, Array
     }
 }
 
+fn parse_env_bool(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(text) = value.and_then(|v| v.to_str()) else {
+        return false;
+    };
+    matches!(
+        text.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn env_flag_enabled(name: &str) -> bool {
+    parse_env_bool(std::env::var_os(name).as_deref())
+}
+
+fn effective_dispatch_min_tokens(min_tokens: i64) -> i64 {
+    let tile = Q4_XDNA2_TILE_M as i64;
+    if min_tokens <= tile {
+        tile
+    } else {
+        ((min_tokens + tile - 1) / tile) * tile
+    }
+}
+
 fn begin_catalog_inner(histogram: [u64; 6]) -> bool {
     let selection = std::env::var_os("GGML_XDNA_KERNEL_DIR").unwrap_or_else(|| "auto".into());
     if selection.is_empty() {
@@ -422,6 +445,12 @@ fn begin_catalog_inner(histogram: [u64; 6]) -> bool {
             continue;
         }
         eprintln!("[ggml-xdna] kernel catalog: {}", path.display());
+        let state = global_state();
+        let dense_min = effective_dispatch_min_tokens(state.effective_min_prefill_tokens(false));
+        let moe_min = effective_dispatch_min_tokens(state.effective_min_prefill_tokens(true));
+        eprintln!(
+            "[ggml-xdna] prefill threshold: M >= {dense_min} dense / M >= {moe_min} MoE (smaller batches run on Vulkan)"
+        );
         slot.runtime = Some(runtime);
         slot.path = Some(path);
         slot.leases = 1;
@@ -724,8 +753,8 @@ impl Runtime {
             device,
             cache,
             activation_format,
-            profile_prefill: std::env::var_os("GGML_XDNA_PROFILE_PREFILL").is_some(),
-            trace: std::env::var_os("GGML_XDNA_TRACE").is_some(),
+            profile_prefill: env_flag_enabled("GGML_XDNA_PROFILE_PREFILL"),
+            trace: env_flag_enabled("GGML_XDNA_TRACE"),
             trace_prime_peak: 0,
             watchdog: Watchdog::from_env(),
             queue_depth: std::env::var("GGML_XDNA_QUEUE_DEPTH")
@@ -3675,6 +3704,36 @@ mod qd2_retirement_tests {
                 Event::Wait(1, 11),
             ]
         );
+    }
+
+    #[test]
+    fn parse_env_bool_handles_truthy_and_falsy_values() {
+        use super::parse_env_bool;
+        for truthy in [
+            "1", "true", "TRUE", "True", "yes", "YES", "on", " 1 ", "\ttrue\n",
+        ] {
+            assert!(
+                parse_env_bool(Some(std::ffi::OsStr::new(truthy))),
+                "expected {truthy:?} to enable flag"
+            );
+        }
+        for falsy in ["", "   ", "0", "false", "FALSE", "no", "off", "2", "maybe"] {
+            assert!(
+                !parse_env_bool(Some(std::ffi::OsStr::new(falsy))),
+                "expected {falsy:?} to disable flag"
+            );
+        }
+        assert!(!parse_env_bool(None));
+    }
+
+    #[test]
+    fn effective_dispatch_min_tokens_rounds_to_tile_m() {
+        use super::effective_dispatch_min_tokens;
+        assert_eq!(effective_dispatch_min_tokens(0), 64);
+        assert_eq!(effective_dispatch_min_tokens(32), 64);
+        assert_eq!(effective_dispatch_min_tokens(64), 64);
+        assert_eq!(effective_dispatch_min_tokens(65), 128);
+        assert_eq!(effective_dispatch_min_tokens(128), 128);
     }
 
     #[test]

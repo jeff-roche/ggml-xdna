@@ -251,13 +251,14 @@ fn has_flag(args: &[&OsStr], short: &str, long: &str) -> bool {
 
 fn build_llama_bench_args(
     model_path: &Path,
+    vulkan_device: &str,
     extra_args: &[&OsStr],
     structured: bool,
 ) -> Vec<OsString> {
     let mut args = Vec::new();
     if !has_flag(extra_args, "-dev", "--device") {
         args.push(OsString::from("-dev"));
-        args.push(OsString::from("Vulkan0"));
+        args.push(OsString::from(vulkan_device));
     }
     if !has_flag(extra_args, "-ngl", "--n-gpu-layers") {
         args.push(OsString::from("-ngl"));
@@ -581,13 +582,14 @@ fn compute_energy(
 fn run_structured_arm(
     executable: &Path,
     model_path: &Path,
+    vulkan_device: &str,
     extra_args: &[&OsStr],
     mode: BenchMode,
     sensor: Option<&EnergySensor>,
-    sample_pss: bool,
     trace: bool,
 ) -> io::Result<RunReport> {
-    let bench_args = build_llama_bench_args(model_path, extra_args, true);
+    let sample_pss = trace;
+    let bench_args = build_llama_bench_args(model_path, vulkan_device, extra_args, true);
     let mut command = Command::new(executable);
     command.args(&bench_args);
     apply_mode_env(&mut command, mode, trace);
@@ -1222,10 +1224,12 @@ pub(crate) fn execute(action: CommandAction<'_>) -> io::Result<()> {
 
     let (model_path, model_bytes) = models::model_file(opts.model)?;
     let executable = models::resolve_tool("llama-bench");
+    let vulkan_device = crate::detected_vulkan_device();
 
     // Plain default mode: exec llama-bench directly with XDNA-ready defaults.
     if !opts.compare && !opts.energy && !opts.trace && opts.format == OutputFormat::Auto {
-        let bench_args = build_llama_bench_args(&model_path, &opts.extra_args, false);
+        let bench_args =
+            build_llama_bench_args(&model_path, &vulkan_device, &opts.extra_args, false);
         let mut command = Command::new(&executable);
         command.args(&bench_args);
         apply_mode_env(&mut command, BenchMode::Default, false);
@@ -1262,10 +1266,10 @@ pub(crate) fn execute(action: CommandAction<'_>) -> io::Result<()> {
         let stock = run_structured_arm(
             &executable,
             &model_path,
+            &vulkan_device,
             &opts.extra_args,
             BenchMode::Stock,
             sensor.as_ref(),
-            opts.trace,
             opts.trace,
         )?;
 
@@ -1276,10 +1280,10 @@ pub(crate) fn execute(action: CommandAction<'_>) -> io::Result<()> {
         let hybrid = run_structured_arm(
             &executable,
             &model_path,
+            &vulkan_device,
             &opts.extra_args,
             BenchMode::Hybrid,
             sensor.as_ref(),
-            opts.trace,
             opts.trace,
         )?;
 
@@ -1314,10 +1318,10 @@ pub(crate) fn execute(action: CommandAction<'_>) -> io::Result<()> {
         let report = run_structured_arm(
             &executable,
             &model_path,
+            &vulkan_device,
             &opts.extra_args,
             BenchMode::Default,
             sensor.as_ref(),
-            opts.trace,
             opts.trace,
         )?;
         match opts.format {
@@ -1424,7 +1428,7 @@ mod tests {
     #[test]
     fn builds_default_llama_bench_args_without_duplicating_overrides() {
         let model = Path::new("/models/test.gguf");
-        let defaults = build_llama_bench_args(model, &[], false);
+        let defaults = build_llama_bench_args(model, "Vulkan0", &[], false);
         assert_eq!(
             defaults,
             os_vec(&[
@@ -1445,6 +1449,9 @@ mod tests {
             ])
         );
 
+        let multi_gpu = build_llama_bench_args(model, "Vulkan1", &[], false);
+        assert_eq!(&multi_gpu[..2], &os_vec(&["-dev", "Vulkan1"])[..]);
+
         let overrides = [
             OsStr::new("-p"),
             OsStr::new("1024"),
@@ -1454,7 +1461,7 @@ mod tests {
             OsStr::new("-r"),
             OsStr::new("1"),
         ];
-        let built = build_llama_bench_args(model, &overrides, true);
+        let built = build_llama_bench_args(model, "Vulkan0", &overrides, true);
         assert_eq!(
             built,
             os_vec(&[

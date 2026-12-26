@@ -9,8 +9,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use xdna_driver::{
-    catalog, sys::amdxdna_drm_query_clock, PowerMode, XdnaDevice, XdnaError, DEFAULT_DEVICE_PATH,
+    catalog, sys::amdxdna_drm_query_clock, AieMetadata, FirmwareVersion, PowerMode, XdnaDevice,
+    XdnaError, DEFAULT_DEVICE_PATH,
 };
+
+const TDR_TIMEOUT_PATH: &str = "/sys/module/amdxdna/parameters/tdr_timeout_ms";
+const RECOMMENDED_TDR_TIMEOUT_MS: u64 = 60_000;
+const RECOMMENDED_MEMLOCK_BYTES: u64 = 18 * 1024 * 1024 * 1024;
 
 const USAGE: &str = "\
 Usage: xdna-ctl <command>
@@ -101,6 +106,181 @@ fn clock_label(clock: amdxdna_drm_query_clock) -> String {
 
 fn doctor_line(ok: bool, check: &str, detail: &str) -> String {
     format!("[{}] {check}: {detail}", if ok { "OK" } else { "FAIL" })
+}
+
+fn doctor_warn_line(check: &str, detail: &str) -> String {
+    format!("[WARN] {check}: {detail}")
+}
+
+fn format_firmware_version(fw: &FirmwareVersion) -> String {
+    format!("{}.{}.{}.{}", fw.major, fw.minor, fw.patch, fw.build)
+}
+
+fn check_aie_topology(meta: &AieMetadata) -> Result<String, String> {
+    if meta.cols < 8 || meta.core_rows < 4 {
+        return Err(format!(
+            "detected {}x{} AIE array ({} cols, {} core rows, v{}.{}); ggml-xdna requires an 8-column 4x8 XDNA 2 (AIE2P) NPU. Ryzen 7040/8040 (Phoenix / Hawk Point XDNA 1) NPUs are not supported.",
+            meta.core_rows, meta.cols, meta.cols, meta.core_rows, meta.version_major, meta.version_minor
+        ));
+    }
+    Ok(format!(
+        "{}x{} AIE2P array (v{}.{}, core rows {}..{}, {} cols)",
+        meta.core_rows,
+        meta.cols,
+        meta.version_major,
+        meta.version_minor,
+        meta.core_row_start,
+        meta.core_row_start + meta.core_rows.saturating_sub(1),
+        meta.cols
+    ))
+}
+
+fn format_device_open_error(err: &XdnaError) -> String {
+    if let XdnaError::Open { source, .. } = err {
+        if source.kind() == std::io::ErrorKind::PermissionDenied {
+            return format!(
+                "{err}. Hint: check 'ls -l {DEFAULT_DEVICE_PATH}' and 'id'; add your user to the render group with 'sudo usermod -aG render \"$USER\"' and log out/in."
+            );
+        }
+    }
+    err.to_string()
+}
+
+fn check_tdr_timeout(path: &Path) -> Option<(bool, String)> {
+    let raw = fs::read_to_string(path).ok()?;
+    let ms: u64 = raw.trim().parse().ok()?;
+    if ms < RECOMMENDED_TDR_TIMEOUT_MS {
+        Some((
+            false,
+            format!(
+                "{ms} ms (below recommended {RECOMMENDED_TDR_TIMEOUT_MS} ms for long prefills; set 'options amdxdna tdr_timeout_ms=150000' in /etc/modprobe.d/amdxdna-tdr.conf and reload amdxdna)"
+            ),
+        ))
+    } else {
+        Some((true, format!("{ms} ms")))
+    }
+}
+
+fn check_memlock_limit(soft: u64, hard: u64) -> (bool, String) {
+    if soft == libc::RLIM_INFINITY || soft >= RECOMMENDED_MEMLOCK_BYTES {
+        let label = if soft == libc::RLIM_INFINITY {
+            "unlimited".to_owned()
+        } else {
+            format!("{} MiB", soft / (1024 * 1024))
+        };
+        (true, label)
+    } else {
+        let soft_label = format!("{} KiB", soft / 1024);
+        let hard_label = if hard == libc::RLIM_INFINITY {
+            "unlimited".to_owned()
+        } else {
+            format!("{} KiB", hard / 1024)
+        };
+        (
+            false,
+            format!(
+                "soft={soft_label}, hard={hard_label} (recommend 'unlimited' for DMA pinning; add '@render soft memlock unlimited' and '@render hard memlock unlimited' to /etc/security/limits.d/99-xdna.conf and log out/in)"
+            ),
+        )
+    }
+}
+
+fn query_memlock_limit() -> Option<(u64, u64)> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) };
+    (rc == 0).then_some((limit.rlim_cur, limit.rlim_max))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VulkanDeviceInfo {
+    vk_index: usize,
+    name: String,
+    is_radv: bool,
+    is_integrated: bool,
+}
+
+fn select_radv_device(devices: &[VulkanDeviceInfo]) -> Option<&VulkanDeviceInfo> {
+    devices
+        .iter()
+        .find(|d| d.is_radv && d.is_integrated)
+        .or_else(|| devices.iter().find(|d| d.is_radv))
+}
+
+fn enumerate_vulkan_devices() -> Result<Vec<VulkanDeviceInfo>, Box<dyn std::error::Error>> {
+    use ash::{vk, Entry};
+    // Match ggml-vulkan's default device filtering & deduplication (discrete + integrated GPUs only,
+    // skipping CPU/lavapipe devices, deduplicating identical deviceUUIDs while preferring RADV).
+    unsafe {
+        let entry = Entry::load()?;
+        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
+        let instance = entry.create_instance(
+            &vk::InstanceCreateInfo::default().application_info(&app),
+            None,
+        )?;
+        let result = instance.enumerate_physical_devices().map(|physical| {
+            let mut seen_uuids: Vec<[u8; vk::UUID_SIZE]> = Vec::new();
+            let mut selected: Vec<(VulkanDeviceInfo, u8)> = Vec::new();
+            for device in physical {
+                let mut driver = vk::PhysicalDeviceDriverProperties::default();
+                let mut id = vk::PhysicalDeviceIDProperties::default();
+                let mut props = vk::PhysicalDeviceProperties2::default()
+                    .push_next(&mut driver)
+                    .push_next(&mut id);
+                instance.get_physical_device_properties2(device, &mut props);
+                let dev_type = props.properties.device_type;
+                let name = CStr::from_ptr(props.properties.device_name.as_ptr())
+                    .to_string_lossy()
+                    .into_owned();
+                if dev_type != vk::PhysicalDeviceType::DISCRETE_GPU
+                    && dev_type != vk::PhysicalDeviceType::INTEGRATED_GPU
+                {
+                    continue;
+                }
+                let is_radv = driver.driver_id == vk::DriverId::MESA_RADV;
+                let priority = match driver.driver_id {
+                    vk::DriverId::MESA_RADV => 1,
+                    vk::DriverId::AMD_OPEN_SOURCE => 2,
+                    vk::DriverId::AMD_PROPRIETARY => 3,
+                    _ => 10,
+                };
+                let device_uuid = id.device_uuid;
+                let info = VulkanDeviceInfo {
+                    vk_index: 0,
+                    name,
+                    is_radv,
+                    is_integrated: dev_type == vk::PhysicalDeviceType::INTEGRATED_GPU,
+                };
+                if let Some(pos) = seen_uuids.iter().position(|u| *u == device_uuid) {
+                    if priority < selected[pos].1 {
+                        selected[pos] = (info, priority);
+                    }
+                } else {
+                    seen_uuids.push(device_uuid);
+                    selected.push((info, priority));
+                }
+            }
+            selected
+                .into_iter()
+                .enumerate()
+                .map(|(vk_index, (mut info, _))| {
+                    info.vk_index = vk_index;
+                    info
+                })
+                .collect::<Vec<_>>()
+        });
+        instance.destroy_instance(None);
+        Ok(result?)
+    }
+}
+
+pub(crate) fn detected_vulkan_device() -> String {
+    enumerate_vulkan_devices()
+        .ok()
+        .and_then(|devices| select_radv_device(&devices).map(|d| format!("Vulkan{}", d.vk_index)))
+        .unwrap_or_else(|| "Vulkan0".to_owned())
 }
 
 fn resolve_from_candidates(selection: &OsStr, candidates: &[PathBuf]) -> Option<PathBuf> {
@@ -314,33 +494,28 @@ fn print_catalog_checks(selection: &OsStr) -> bool {
 }
 
 fn radv_device() -> Result<String, Box<dyn std::error::Error>> {
-    use ash::{vk, Entry};
-    // The loader library must remain live until the instance is destroyed.
-    unsafe {
-        let entry = Entry::load()?;
-        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
-        let instance = entry.create_instance(
-            &vk::InstanceCreateInfo::default().application_info(&app),
-            None,
-        )?;
-        let result = instance.enumerate_physical_devices().map(|devices| {
-            devices.into_iter().find_map(|device| {
-                let mut driver = vk::PhysicalDeviceDriverProperties::default();
-                let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
-                instance.get_physical_device_properties2(device, &mut props);
-                let name = CStr::from_ptr(props.properties.device_name.as_ptr());
-                (driver.driver_id == vk::DriverId::MESA_RADV)
-                    .then(|| name.to_string_lossy().into_owned())
-            })
-        });
-        instance.destroy_instance(None);
-        result?.ok_or_else(|| "no Mesa RADV device found".into())
-    }
+    let devices = enumerate_vulkan_devices()?;
+    let radv = select_radv_device(&devices).ok_or("no Mesa RADV device found")?;
+    Ok(format!(
+        "Vulkan{}: {} (Mesa RADV)",
+        radv.vk_index, radv.name
+    ))
 }
 
 fn status() -> Result<(), Box<dyn std::error::Error>> {
-    let device = XdnaDevice::open_read_only(DEFAULT_DEVICE_PATH)?;
+    let device = XdnaDevice::open_read_only(DEFAULT_DEVICE_PATH)
+        .map_err(|e| format_device_open_error(&e))?;
     println!("Device: {DEFAULT_DEVICE_PATH}");
+    let fw = device.query_firmware_version()?;
+    println!("Firmware: {}", format_firmware_version(&fw));
+    let meta = device.query_aie_metadata()?;
+    match check_aie_topology(&meta) {
+        Ok(detail) => println!("AIE array: {detail}"),
+        Err(err) => {
+            eprintln!("AIE array: {err}");
+            return Err(err.into());
+        }
+    }
     println!("Power mode: {}", power_label(device.power_mode()?));
     let clocks = device.query_clocks()?;
     println!("MP-NPU clock: {}", clock_label(clocks.mp_npu_clock));
@@ -366,21 +541,42 @@ fn doctor() -> bool {
         println!("{}", doctor_line(ok, label, &detail));
         passed &= ok;
     };
-    check(
-        "NPU device",
-        (|| {
-            // Inference opens the node for read/write. The only ioctl here is GET.
-            let device = XdnaDevice::open_default()?;
-            let power = device.power_mode()?;
-            let meta = fs::metadata(DEFAULT_DEVICE_PATH)?;
-            Ok(format!(
-                "{DEFAULT_DEVICE_PATH}, mode {:04o}, gid {}, power {}",
-                meta.mode() & 0o777,
-                meta.gid(),
-                power_label(power)
-            ))
-        })(),
-    );
+    // Inference opens the node for read/write; reuse the handle for GET queries.
+    let opened = XdnaDevice::open_default();
+    match &opened {
+        Ok(device) => {
+            check(
+                "NPU device",
+                (|| {
+                    let power = device.power_mode()?;
+                    let meta = fs::metadata(DEFAULT_DEVICE_PATH)?;
+                    Ok(format!(
+                        "{DEFAULT_DEVICE_PATH}, mode {:04o}, gid {}, power {}",
+                        meta.mode() & 0o777,
+                        meta.gid(),
+                        power_label(power)
+                    ))
+                })(),
+            );
+            check(
+                "AIE topology",
+                device
+                    .query_aie_metadata()
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
+                    .and_then(|meta| check_aie_topology(&meta).map_err(Into::into)),
+            );
+            check(
+                "Firmware",
+                device
+                    .query_firmware_version()
+                    .map(|fw| format_firmware_version(&fw))
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error>),
+            );
+        }
+        Err(err) => {
+            check("NPU device", Err(format_device_open_error(err).into()));
+        }
+    }
     check(
         "Driver",
         (|| {
@@ -392,6 +588,27 @@ fn doctor() -> bool {
         })(),
     );
     check("Vulkan", radv_device());
+    if let Some((ok, detail)) = check_tdr_timeout(Path::new(TDR_TIMEOUT_PATH)) {
+        println!(
+            "{}",
+            if ok {
+                doctor_line(true, "TDR timeout", &detail)
+            } else {
+                doctor_warn_line("TDR timeout", &detail)
+            }
+        );
+    }
+    if let Some((soft, hard)) = query_memlock_limit() {
+        let (ok, detail) = check_memlock_limit(soft, hard);
+        println!(
+            "{}",
+            if ok {
+                doctor_line(true, "Memlock limit", &detail)
+            } else {
+                doctor_warn_line("Memlock limit", &detail)
+            }
+        );
+    }
     let selection = std::env::var_os("GGML_XDNA_KERNEL_DIR").unwrap_or_else(|| "auto".into());
     passed &= print_catalog_checks(&selection);
     let platform = fs::read_to_string("/sys/firmware/acpi/platform_profile").unwrap_or_default();
@@ -653,5 +870,116 @@ mod tests {
             power_mode_sudo_command("/opt/user's tools/xdna-ctl", PowerMode::Default),
             "sudo -- '/opt/user'\\''s tools/xdna-ctl' set-power-mode default"
         );
+    }
+
+    #[test]
+    fn validates_aie_topology_and_firmware_formatting() {
+        let xd2 = AieMetadata {
+            cols: 8,
+            core_rows: 4,
+            core_row_start: 2,
+            version_major: 1,
+            version_minor: 0,
+            ..Default::default()
+        };
+        let ok = check_aie_topology(&xd2).unwrap();
+        assert!(ok.contains("4x8 AIE2P array"));
+        assert!(ok.contains("8 cols"));
+
+        let xd1 = AieMetadata {
+            cols: 4,
+            core_rows: 4,
+            version_major: 1,
+            version_minor: 0,
+            ..Default::default()
+        };
+        let err = check_aie_topology(&xd1).unwrap_err();
+        assert!(err.contains("XDNA 1"));
+        assert!(err.contains("4x8 XDNA 2"));
+
+        let fw = FirmwareVersion {
+            major: 1,
+            minor: 5,
+            patch: 2,
+            build: 380,
+        };
+        assert_eq!(format_firmware_version(&fw), "1.5.2.380");
+    }
+
+    #[test]
+    fn formats_permission_hint_and_checks_tdr_and_memlock() {
+        let perm = XdnaError::Open {
+            path: DEFAULT_DEVICE_PATH.into(),
+            source: std::io::Error::from_raw_os_error(libc::EACCES),
+        };
+        let msg = format_device_open_error(&perm);
+        assert!(msg.contains("usermod -aG render"));
+
+        let missing = XdnaError::Open {
+            path: DEFAULT_DEVICE_PATH.into(),
+            source: std::io::Error::from_raw_os_error(libc::ENOENT),
+        };
+        assert!(!format_device_open_error(&missing).contains("usermod"));
+
+        let temp = tempfile::tempdir().unwrap();
+        let tdr = temp.path().join("tdr_timeout_ms");
+        fs::write(&tdr, "2000\n").unwrap();
+        let (ok, detail) = check_tdr_timeout(&tdr).unwrap();
+        assert!(!ok);
+        assert!(detail.contains("tdr_timeout_ms=150000"));
+        fs::write(&tdr, "150000\n").unwrap();
+        assert_eq!(check_tdr_timeout(&tdr), Some((true, "150000 ms".into())));
+        assert_eq!(check_tdr_timeout(&temp.path().join("absent")), None);
+
+        let (ok, detail) = check_memlock_limit(64 * 1024 * 1024, libc::RLIM_INFINITY);
+        assert!(!ok);
+        assert!(detail.contains("99-xdna.conf"));
+        assert_eq!(
+            check_memlock_limit(libc::RLIM_INFINITY, libc::RLIM_INFINITY),
+            (true, "unlimited".into())
+        );
+    }
+
+    #[test]
+    fn selects_integrated_mesa_radv_vulkan_index() {
+        let multi = vec![
+            VulkanDeviceInfo {
+                vk_index: 0,
+                name: "AMD Radeon RX 7900 XTX".into(),
+                is_radv: true,
+                is_integrated: false,
+            },
+            VulkanDeviceInfo {
+                vk_index: 1,
+                name: "AMD Radeon 860M Graphics".into(),
+                is_radv: true,
+                is_integrated: true,
+            },
+        ];
+        assert_eq!(select_radv_device(&multi).unwrap().vk_index, 1);
+
+        let non_amd_first = vec![
+            VulkanDeviceInfo {
+                vk_index: 0,
+                name: "NVIDIA RTX 4090".into(),
+                is_radv: false,
+                is_integrated: false,
+            },
+            VulkanDeviceInfo {
+                vk_index: 1,
+                name: "AMD Radeon 890M".into(),
+                is_radv: true,
+                is_integrated: true,
+            },
+        ];
+        assert_eq!(select_radv_device(&non_amd_first).unwrap().vk_index, 1);
+
+        let none_radv = vec![VulkanDeviceInfo {
+            vk_index: 0,
+            name: "NVIDIA RTX 4090".into(),
+            is_radv: false,
+            is_integrated: false,
+        }];
+        assert!(select_radv_device(&none_radv).is_none());
     }
 }

@@ -147,9 +147,14 @@ fn launch(tool: &str, model: &OsStr, args: &[OsString]) -> io::Result<()> {
         _ => args,
     };
     let mut command = Command::new(&executable);
+    if !args.iter().any(|arg| {
+        arg.to_str().is_some_and(|s| {
+            s == "-dev" || s == "--device" || s.starts_with("-dev=") || s.starts_with("--device=")
+        })
+    }) {
+        command.args(["-dev", &crate::detected_vulkan_device()]);
+    }
     command.args([
-        "-dev",
-        "Vulkan0",
         "-ngl",
         "99",
         "-b",
