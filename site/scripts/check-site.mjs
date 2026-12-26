@@ -58,19 +58,33 @@ for (const [index, [link, evidence, ...metrics]] of percentRows.entries()) {
   matrixRows.set(name, [name, evidence, ...metrics]);
 }
 
-for (const row of table(readFileSync('../README.md', 'utf8'), percentHeading)) {
-  const fields = cells(row);
-  assert.deepEqual(fields, matrixRows.get(fields[0]), `README row differs from the matrix: ${row}`);
-}
-
 const v09Heading = '| Model | Catalog | `pp512` Δ';
+const stripLink = (cell) => cell.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+const v09MatrixRows = new Map();
 for (const row of table(matrixPage, v09Heading)) {
-  const [link] = cells(row);
+  const fields = cells(row);
+  const [link] = fields;
   const match = link.match(/\]\(\.\.\/models\/([a-z0-9.-]+)\/\)/);
   assert(match, `Missing v0.9.0 model report link: ${link}`);
   const slug = match[1];
   assert(existsSync(join(dist, 'benchmarks', 'models', slug, 'index.html')), `v0.9.0 model report not built: ${slug}`);
+  v09MatrixRows.set(stripLink(link), [stripLink(link), ...fields.slice(1, -1)]);
 }
+
+const readmeV09 = table(readFileSync('../README.md', 'utf8'), v09Heading);
+assert(readmeV09.length > 0, 'README v0.9.0 dense table is missing');
+for (const row of readmeV09) {
+  const fields = cells(row);
+  assert.deepEqual(fields, v09MatrixRows.get(fields[0]), `README v0.9.0 row differs from dense-matrix.md: ${row}`);
+}
+
+const indexHtml = readFileSync(join(dist, 'index.html'), 'utf8');
+const titleMatch = indexHtml.match(/<title>([^<]+)<\/title>/);
+assert(titleMatch && titleMatch[1].trim() !== 'ggml-xdna | ggml-xdna', `Duplicate landing page <title>: ${titleMatch?.[1]}`);
+assert(/<meta[^>]+property="og:image"[^>]+content="[^"]*og-image\.png"/.test(indexHtml), 'Missing og:image meta tag on landing page');
+assert(existsSync(join(dist, 'og-image.png')), 'Missing dist/og-image.png');
+assert(existsSync(join(dist, 'images', 'benchmark-chart.svg')), 'Missing dist/images/benchmark-chart.svg');
+assert(existsSync(join(dist, 'images', 'architecture-dmabuf.svg')), 'Missing dist/images/architecture-dmabuf.svg');
 
 for (const filename of readdirSync(reports)) {
   if (filename === 'README.md' || filename.startsWith('_') || !filename.endsWith('.md')) continue;

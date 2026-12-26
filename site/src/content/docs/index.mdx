@@ -1,46 +1,61 @@
 ---
-title: ggml-xdna
-description: Single-copy XDNA 2 prefill and RADV Vulkan decode for llama.cpp.
+title: XDNA 2 NPU + RADV Vulkan for llama.cpp
+description: Up to 2x faster prompt processing and ~50% lower energy per token on AMD Ryzen AI Linux systems, with zero weight duplication and no AMD XRT.
 hero:
-  tagline: Automatic XDNA 2 prefill for dense Q4_K, Q4_0, Q8_0, and MXFP4 models plus large hybrid MoEs on AMD Ryzen AI. RADV Vulkan reads the same resident weights for decode. No AMD XRT required.
+  title: ggml-xdna
+  tagline: Up to 2× faster prompt processing (+41% to +105%) and ~50% lower energy per token on AMD Ryzen AI Linux. Zero weight duplication in unified RAM. No AMD XRT required.
+  actions:
+    - text: Get Started
+      link: ./getting-started/installation/
+      icon: right-arrow
+      variant: primary
+    - text: View Benchmarks
+      link: ./benchmarks/dense-matrix/
+      variant: secondary
+    - text: View on GitHub
+      link: https://github.com/jeff-roche/ggml-xdna
+      icon: external
+      variant: minimal
 ---
 
-import { Badge, Card, CardGrid } from '@astrojs/starlight/components';
+import { Card, CardGrid } from '@astrojs/starlight/components';
 
-<Badge text="v0.9.0" variant="tip" /> Bundles **7 audited `v4-m512` catalogs** — **WP-25 `Dual-4×4`** (`q4v3`, `q4`, `bfp16`, and **WP-23 `mxfp4`**, `n_align = 256`, `16.3 TOPS` `bfp16`) + `4×8` compatibility catalogs — with unpinned RADV compute arena, deferred GPU NaN watchdog, and **WP-24 MoE subspace offload** (`1.2B` 2D-dense floor).
+**What you get:** A turnkey patched `llama.cpp` bundle (`xdna-ctl`, `llama-cli`, `llama-server`, `llama-bench`) providing an OpenAI-compatible server for local apps and coding agents (Open WebUI, Jan, Cline, Roo Code, Continue, Zed) — rather than a drop-in `.so` for unpatched Ollama or LM Studio.
 
-## Highlighted results
+**How workloads split:** The XDNA 2 NPU accelerates prompt-processing batches (`M >= 64` dense / `M >= 128` eligible MoE) for RAG, coding agents, and long contexts. Single-token decode (`M = 1`) and small batches run on Mesa RADV Vulkan over the exact same resident `dma-buf` weights.
 
-**Start with standard `Q4_K_M`, `Q4_0`, `Q8_0`, or `MXFP4`.** Mixed `UD-*` and `IQ4_*` files can contain different tensor formats and should be benchmarked separately with [`xdna-ctl bench`](./guides/benchmarking/).
+## Benchmark results (`v0.9.0`)
 
-**WP-19–25 (`v0.9.0`)** accelerates both short (`pp512`) and long (`pp2048`) prompts across dense and large MoE models while holding Vulkan decode near stock parity on Radeon 860M.
+Measured on an **AMD Ryzen AI 7 PRO 350** (Krackan Point, 8-CU Radeon 860M, mainline `amdxdna`, `-b 512 -ub 512`). Seeking community reports from **Strix Point (16 CU)** and **Strix Halo (40 CU)** owners — see [Supported Hardware & Linux Requirements](./getting-started/hardware-and-requirements/).
+
+![Stock Vulkan vs. XDNA 2 Hybrid pp2048 throughput speedup and PPT energy reduction](/ggml-xdna/images/benchmark-chart.svg)
 
 <CardGrid>
-  <Card title="Qwen3 14B Q8_0 — BFP16 v4-m512" icon="rocket">
-    `pp512`: **+105.24%** · `pp2048`: **+100.52%** throughput and **-52.3%** PPT J/token (`bfp16-4x8-v4-m512`).
+  <Card title="Qwen3-14B (Q8_0)" icon="rocket">
+    **+105.24%** `pp512` · **+100.52%** `pp2048` · **-52.3%** PPT J/token (`13.80 GiB` PRIME).
   </Card>
-  <Card title="Devstral Small 2 24B MXFP4 — WP-23" icon="rocket">
-    `pp512`: **+79.52%** · `pp2048`: **+84.92%** throughput, **-50.82% / -48.44%** PPT J/token, steady `tg` within **-0.74%..-1.4%**.
+  <Card title="Devstral Small 2 24B (MXFP4)" icon="rocket">
+    **+79.52%** `pp512` · **+84.92%** `pp2048` · **-48.44%** PPT J/token · steady `tg` **-0.74%..-1.4%**.
   </Card>
-  <Card title="Qwen2.5-32B-Instruct Q4_K_M" icon="rocket">
-    `pp512`: **+41.49%** · `pp2048`: **+63.08%** throughput, **-46.61%** PPT J/token, and **-0.93%** `tg128` (`14.026 GiB` PRIME).
+  <Card title="Qwen2.5-32B-Instruct (Q4_K_M)" icon="rocket">
+    **+41.49%** `pp512` · **+63.08%** `pp2048` · **-46.61%** PPT J/token · `tg128` **-0.93%**.
   </Card>
-  <Card title="Gemma 4 E4B Q4_K_M — WP-24/25" icon="rocket">
-    Unpinned compute arena + `Dual-4×4`: `pp512` **+31.69%+** (`990.6 tok/s`), `pp2048` **+34.33%+**, `tg128` **-2.18%**.
-  </Card>
-  <Card title="Qwen4-35B-A3B MoE — WP-24/25" icon="rocket">
-    `pp512` **+4.46%..+6.07%**, `pp2048` **+3.17%..+5.79%**, **-7.7%..-22.2%** J/tok, `tg128` **-1.35%..+1.98%**, `1.43 GiB` PRIME (`-27.5%` `EXEC_CMD` calls).
-  </Card>
-  <Card title="Inkling-2-Mini Looped MoE — WP-25" icon="rocket">
-    48 looped layers (`N = 2304`, `0.65 GiB` PRIME, `0` re-imports): up to **+11.33%** `pp512`, **-16.43%** PPT J/token, 3/3 exact parity.
+  <Card title="Large MoE Offload" icon="rocket">
+    Auto-routes `Qwen4-35B-A3B` (**+4.46%..+6.07%**, **-7.7%..-22.2%** J/tok) and `Inkling-2-Mini` (**+11.33%** balanced) while bypassing small pure-routed MoEs.
   </Card>
 </CardGrid>
 
-See the [model selection guide](./guides/model-selection/) for quantization and MoE routing details, the [benchmarking guide](./guides/benchmarking/) to test your own models with `xdna-ctl bench`, or explore the [dense crossover matrix](./benchmarks/dense-matrix/) and [MoE & MXFP4 benchmarks](./benchmarks/moe-and-mxfp4/).
+Explore the [Dense crossover matrix](./benchmarks/dense-matrix/) and [MoE & MXFP4 benchmarks](./benchmarks/moe-and-mxfp4/).
+
+## Single-copy unified memory
+
+![Single-copy unified LPDDR5X dma-buf architecture](/ggml-xdna/images/architecture-dmabuf.svg)
+
+Read the deep dive in the [Architecture & Engineering Log](./reference/architecture/) for `AMDXDNA_BO_SHARE`, the 18 GiB LRU PRIME sliding window, GPU activation packing/watchdog, and the full engineering progression.
 
 ## Install and run
 
-Download the verified Linux bundle from [Releases](https://github.com/jeff-roche/ggml-xdna/releases).
+Download the verified Linux x86-64 bundle from [Releases](https://github.com/jeff-roche/ggml-xdna/releases) (Arch/CachyOS `PKGBUILD` and NixOS `flake.nix` are also included in the repository):
 
 ```sh
 tag=v0.9.0
@@ -50,8 +65,15 @@ curl -fLO "$url/$bundle.tar.gz" -fLO "$url/SHA256SUMS"
 sha256sum -c SHA256SUMS
 tar -xzf "$bundle.tar.gz"
 sudo env PREFIX=/usr/local "./$bundle/install.sh"
-/usr/local/bin/xdna-ctl doctor
-/usr/local/bin/xdna-ctl bench model-Q4_K_M.gguf --compare --energy --trace
+xdna-ctl doctor
 ```
 
-Run [`xdna-ctl doctor`](./getting-started/installation/) to confirm the driver, GPU, and all seven bundled `v4-m512` kernel catalogs (`Dual-4×4` + `4×8`). Start with the [quickstart](./getting-started/quickstart/) or connect apps through [llama-server](./guides/integrations/).
+Then run, serve (with `--jinja` enabled by default), or benchmark any local `.gguf` or Hugging Face repo in one command:
+
+```sh
+xdna-ctl run model-Q4_K_M.gguf
+xdna-ctl serve -hf bartowski/Qwen_Qwen3-14B-GGUF:Q8_0 -- --alias local-model
+xdna-ctl bench model-Q4_K_M.gguf --compare --energy --trace
+```
+
+Check [Supported Hardware & Linux Requirements](./getting-started/hardware-and-requirements/) before your first run, browse the [Quickstart](./getting-started/quickstart/), or connect local apps via [Integrations](./guides/integrations/).
